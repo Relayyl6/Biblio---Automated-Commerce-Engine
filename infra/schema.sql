@@ -70,6 +70,9 @@ create table if not exists products (
   primary key (sku, merchant_id)
 );
 
+alter table products add column if not exists tags jsonb not null default '[]';
+alter table products add column if not exists attributes jsonb not null default '{}';
+
 create index if not exists products_name_trgm_idx on products using gin (name gin_trgm_ops);
 -- Trigram index on description too, so the agent can match on selling copy
 -- ("the flowy blue one") not just the product name.

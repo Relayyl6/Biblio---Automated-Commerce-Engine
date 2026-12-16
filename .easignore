@@ -1,0 +1,18 @@
+# Exclude large artifacts & non-mobile workspace directories from EAS Build archives
+*.apk
+*.aab
+*.ipa
+biblio.apk
+node_modules/
+ace-merchant-app/node_modules/
+ace-merchant-app/android/
+ace-merchant-app/ios/
+ace-merchant-app/.expo/
+ace-whatsapp/
+landing-page/
+simulations/
+scripts/
+data/
+docs/
+.git/
+*.log

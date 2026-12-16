@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS source_quotes (
   used_at          TIMESTAMPTZ            -- When this quote was selected and sent to customer
 );
 
+ALTER TABLE source_quotes ADD COLUMN IF NOT EXISTS order_id UUID;
+ALTER TABLE source_quotes ADD COLUMN IF NOT EXISTS query_sent TEXT;
+ALTER TABLE source_quotes ADD COLUMN IF NOT EXISTS used_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS idx_source_quotes_order_id    ON source_quotes (order_id);
 CREATE INDEX IF NOT EXISTS idx_source_quotes_source_id   ON source_quotes (source_id);
 CREATE INDEX IF NOT EXISTS idx_source_quotes_merchant_id ON source_quotes (merchant_id, status);

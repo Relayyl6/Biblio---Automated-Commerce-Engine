@@ -3,6 +3,8 @@ import { redis, sql } from "@ace/shared/clients.js";
 import { DispatchRouter } from "./router.js";
 import { logger } from "@ace/shared/logger.js";
 import type { OrderPayload } from "./types.js";
+import { applyOrderTransition } from "../../state-machine/src/applyOrderTransition.js";
+import { scheduleRiderTimeoutCheck } from "../../event-orchestrator/src/flows/orderExceptionFlow.js";
 
 export async function handleDispatchOrderJob(payload: any) {
   const router = new DispatchRouter();
@@ -46,16 +48,22 @@ export async function handleDispatchOrderJob(payload: any) {
   const result = await router.autoDispatch(fullPayload);
 
   if (result.success && result.trackingNumber) {
-    // Update database state with valid enum value 'shipped'
-    await sql`
-      UPDATE orders 
-      SET state = jsonb_set(COALESCE(state, '{}'::jsonb), '{trackingNumber}', ${JSON.stringify(result.trackingNumber)}::jsonb),
-          status = 'shipped'::order_status,
-          updated_at = NOW()
-      WHERE id = ${payload.orderId}::uuid
-    `.catch(err => {
-      logger.error('Failed to update order status', { err, orderId: payload.orderId });
-    });
+    try {
+      await applyOrderTransition({
+        orderId: payload.orderId,
+        actor: "logistics_worker",
+        event: {
+          type: "RIDER_ASSIGNED",
+          trackingUrl: result.trackingUrl || "",
+          dispatchId: result.trackingNumber,
+          provider: result.provider,
+        },
+        metadata: { provider: result.provider, cost: result.cost },
+      });
+      await scheduleRiderTimeoutCheck(payload.orderId, payload.merchantId, result.trackingNumber).catch(() => {});
+    } catch (err) {
+      logger.error('Failed to transition order state on dispatch', { err, orderId: payload.orderId });
+    }
     logger.log(`[LogisticsWorker] Order ${payload.orderId} dispatched via ${result.provider} (Tracking: ${result.trackingNumber})`);
     
     // Push notification outbox event for customer tracking
@@ -72,6 +80,18 @@ export async function handleDispatchOrderJob(payload: any) {
     });
   } else {
     logger.error(`[LogisticsWorker] Auto-dispatch failed for ${payload.orderId}: ${result.error}`);
+    await sql`
+      INSERT INTO outbox_events (event_type, payload)
+      VALUES ('dispatch.failed', ${JSON.stringify({
+        orderId: payload.orderId,
+        merchantId: payload.merchantId,
+        customerId: fullPayload.customerPhone || "unknown",
+        error: result.error || "auto_dispatch_failed",
+        timestamp: Date.now(),
+      })}::jsonb)
+    `.catch(err => {
+      logger.error('Failed to emit dispatch.failed outbox event', { err, orderId: payload.orderId });
+    });
   }
   return result;
 }

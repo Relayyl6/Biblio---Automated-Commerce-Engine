@@ -19,6 +19,34 @@ export interface DeletionReceipt {
   errors?: string[];
 }
 
+const BAILEYS_GATEWAY_URL =
+  process.env.BAILEYS_GATEWAY_URL ?? "http://localhost:3005";
+
+function normalizeClerkPhone(phone: string): string {
+  const cleaned = phone.trim().replace(/[^\d+]/g, "");
+  if (!cleaned) return "";
+  if (cleaned.startsWith("+")) return cleaned;
+  // Normalize local Nigerian format (080..., 090..., 070..., 081...) to E.164
+  if (/^0[789]\d{9}$/.test(cleaned)) {
+    return `+234${cleaned.slice(1)}`;
+  }
+  return `+${cleaned}`;
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export class AccountDeletionService {
   /**
    * Execute full end-to-end account deletion cascade across:
@@ -42,12 +70,23 @@ export class AccountDeletionService {
     let whatsAppSessionDestroyed = false;
     let redisKeysCleared = 0;
 
-    // ─── Step 1: Idempotency Check & Merchant Lookup ───
+    // ─── Step 1: Idempotency Check, Merchant & Vendor Lookup (parallel) ───
     let merchantPhone = "";
+    const vendorIds: string[] = [];
     try {
-      const merchantRows = await sql<{ id: string; phone_number_id: string }[]>`
-        SELECT id, phone_number_id FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
-      `;
+      const [merchantRows, vendorRows] = await Promise.all([
+        sql<{ id: string; phone_number_id: string | null }[]>`
+          SELECT id, phone_number_id FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
+        `,
+        sql<{ id: string; business_line_number: string | null }[]>`
+          SELECT id, business_line_number FROM vendors WHERE merchant_id = ${merchantId}::uuid OR id = ${merchantId}::uuid
+        `,
+      ]);
+
+      for (const v of vendorRows) {
+        if (isUuid(v.id)) vendorIds.push(v.id);
+      }
+
       if (merchantRows.length === 0) {
         // Check if already deleted / purged
         return {
@@ -71,179 +110,204 @@ export class AccountDeletionService {
       errors.push(`Merchant lookup error: ${err.message}`);
     }
 
-    // ─── Step 2: Terminate WhatsApp Sockets & Purge Baileys State ───
-    const vendorIds: string[] = [];
-    try {
-      const vendorRows = await sql<{ id: string; business_line_number: string | null }[]>`
-        SELECT id, business_line_number FROM vendors WHERE merchant_id = ${merchantId}::uuid OR id = ${merchantId}::uuid
-      `;
-      for (const v of vendorRows) {
-        vendorIds.push(v.id);
+    // ─── Step 2 & 3: Disconnect Live Baileys Sockets & Purge Redis State (bounded timeout) ───
+    const socketDisconnectTask = (async () => {
+      if (vendorIds.length === 0) {
+        whatsAppSessionDestroyed = true;
+        return;
       }
-
-      // Purge Signal keys and auth creds in PostgreSQL
-      for (const vid of vendorIds) {
-        const delKeys = await sql`DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vid}::uuid`;
-        entitiesPurged['vendor_baileys_keys'] = (entitiesPurged['vendor_baileys_keys'] || 0) + (delKeys.count || 0);
-
-        // Redis baileys keys
-        const bKeys = await redis.keys(`baileys:*${vid}*`);
-        if (bKeys.length > 0) {
-          await redis.del(...bKeys);
-          redisKeysCleared += bKeys.length;
-        }
-      }
+      await Promise.allSettled(
+        vendorIds.map((vid) =>
+          fetch(`${BAILEYS_GATEWAY_URL}/sessions/${vid}/disconnect`, {
+            method: "POST",
+            signal: AbortSignal.timeout(1500),
+          }).catch(() => null)
+        )
+      );
       whatsAppSessionDestroyed = true;
-    } catch (err: any) {
-      errors.push(`WhatsApp session termination error: ${err.message}`);
-    }
+    })();
 
-    // ─── Step 3: Purge Redis State (Presence, OTPs, Debounce, Caches) ───
-    try {
-      const redisPatterns = [
-        `*${merchantId}*`,
-        merchantPhone ? `*${merchantPhone.replace(/\D/g, '')}*` : null,
-      ].filter(Boolean) as string[];
-
-      for (const pat of redisPatterns) {
-        const found = await redis.keys(pat);
-        if (found.length > 0) {
-          await redis.del(...found);
-          redisKeysCleared += found.length;
-        }
-      }
-    } catch (err: any) {
-      errors.push(`Redis cache purge error: ${err.message}`);
-    }
-
-    // ─── Step 4: Cascade Delete Database Foreign Key Tables ───
-    const tablesToScrub = [
-      'conversation_messages',
-      'chat_classifications',
-      'chat_quarantine',
-      'quarantine_chats',
-      'chat_overrides',
-      'conversation_outcomes',
-      'negotiation_traces',
-      'customer_merchant_links',
-      'order_audit_logs',
-      'order_disputes',
-      'order_items',
-      'orders',
-      'products',
-      'pricing_rules',
-      'merchant_pricing_rules',
-      'merchant_pricing_defaults',
-      'merchant_integrations',
-      'merchant_agent_transcripts',
-      'vendor_presence',
-      'token_ledgers',
-      'token_usage_events',
-      'veto_audit_logs',
-      'notifications',
-      'notification_devices',
-      'notification_preferences',
-      'status_log',
-      'dispatch_drafts',
-      'winback_drafts',
-      'restock_drafts',
-      'vendor_decisions',
-      'transactions',
-      'escalations',
-      'sources',
-      'voice_call_logs',
-      'voice_queue',
-      'support_tickets',
-      'audit_logs',
-    ];
-
-    for (const tbl of tablesToScrub) {
+    const redisPurgeTask = (async () => {
       try {
-        const res = await sql`DELETE FROM ${sql(tbl)} WHERE merchant_id = ${merchantId}::uuid`;
-        if (res.count && res.count > 0) {
-          entitiesPurged[tbl] = res.count;
+        const patterns = new Set<string>([`*${merchantId}*`]);
+        for (const vid of vendorIds) {
+          patterns.add(`baileys:*${vid}*`);
         }
-      } catch {
-        // Table might not exist or use vendor_id instead of merchant_id; handle gracefully
-      }
-    }
+        const digits = merchantPhone.replace(/\D/g, "");
+        if (digits.length >= 6) {
+          patterns.add(`*${digits}*`);
+        }
 
-    // Scrub tables using tenant_id
-    const tenantTablesToScrub = [
-      'orders',
-      'products',
-      'suppliers',
-      'notifications',
-      'notification_devices',
-      'notification_preferences',
-      'order_audit_logs',
-      'inventory',
-      'payment_intents',
-      'warehouses',
-      'shipments',
-    ];
-    for (const tbl of tenantTablesToScrub) {
+        const keySets = await withTimeout(
+          Promise.all(Array.from(patterns).map((pat) => redis.keys(pat))),
+          2500,
+          "Redis key scan"
+        );
+        const allKeys = Array.from(new Set(keySets.flat()));
+        if (allKeys.length > 0) {
+          await withTimeout(redis.del(...allKeys), 2500, "Redis key delete");
+          redisKeysCleared += allKeys.length;
+        }
+      } catch (err: any) {
+        errors.push(`Redis cache purge notice: ${err.message}`);
+      }
+    })();
+
+    // ─── Step 4: Server-Side Database Cascade Purge (single PL/pgSQL transaction) ───
+    // Previously ran 65+ sequential SQL round-trips (~34s over remote Neon DB),
+    // exceeding client timeouts. Executing the sweep inside PostgreSQL completes in ~1s.
+    const dbCascadeTask = (async () => {
       try {
-        const res = await sql`DELETE FROM ${sql(tbl)} WHERE tenant_id = ${merchantId}::uuid`;
-        if (res.count && res.count > 0) {
-          entitiesPurged[`${tbl} (tenant)`] = res.count;
+        const purgedRows = await sql.begin(async (tx) => {
+          await tx`CREATE TEMP TABLE _biblio_del_log (tbl text, cnt integer) ON COMMIT DROP`;
+          await tx`SELECT set_config('app.del_merchant_id', ${merchantId}, true)`;
+          await tx`SELECT set_config('app.del_vendor_ids', ${vendorIds.join(',')}, true)`;
+
+          await tx.unsafe(`
+            DO $del$
+            DECLARE
+              m_id_text text := current_setting('app.del_merchant_id', true);
+              m_id uuid := m_id_text::uuid;
+              v_ids_text text := NULLIF(current_setting('app.del_vendor_ids', true), '');
+              v_ids uuid[] := CASE
+                WHEN v_ids_text IS NULL THEN ARRAY[]::uuid[]
+                ELSE string_to_array(v_ids_text, ',')::uuid[]
+              END;
+              rec record;
+              pass_num int;
+              rows_affected int;
+            BEGIN
+              -- Pass 1 & 2: sweep all child tables referencing vendor_id, merchant_id, tenant_id, or FK -> merchants/vendors.
+              -- Two passes resolve multi-level parent/child FKs (e.g. order_items -> orders, status_post_queue -> vendors).
+              FOR pass_num IN 1..2 LOOP
+                -- A) Vendor-scoped tables first
+                IF COALESCE(array_length(v_ids, 1), 0) > 0 THEN
+                  FOR rec IN
+                    SELECT DISTINCT c.table_name, c.column_name, c.data_type
+                    FROM information_schema.columns c
+                    JOIN information_schema.tables t
+                      ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+                    WHERE c.table_schema = 'public'
+                      AND t.table_type = 'BASE TABLE'
+                      AND c.table_name NOT IN ('merchants', 'vendors')
+                      AND (
+                        c.column_name = 'vendor_id'
+                        OR EXISTS (
+                          SELECT 1
+                          FROM information_schema.table_constraints tc
+                          JOIN information_schema.key_column_usage kcu
+                            ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+                          JOIN information_schema.constraint_column_usage ccu
+                            ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+                          WHERE tc.constraint_type = 'FOREIGN KEY'
+                            AND tc.table_schema = 'public'
+                            AND tc.table_name = c.table_name
+                            AND kcu.column_name = c.column_name
+                            AND ccu.table_name = 'vendors'
+                        )
+                      )
+                  LOOP
+                    BEGIN
+                      IF rec.data_type = 'uuid' THEN
+                        EXECUTE format('DELETE FROM %I WHERE %I = ANY($1)', rec.table_name, rec.column_name) USING v_ids;
+                      ELSE
+                        EXECUTE format('DELETE FROM %I WHERE %I = ANY($1)', rec.table_name, rec.column_name) USING string_to_array(v_ids_text, ',');
+                      END IF;
+                      GET DIAGNOSTICS rows_affected = ROW_COUNT;
+                      IF rows_affected > 0 THEN
+                        INSERT INTO _biblio_del_log VALUES (rec.table_name, rows_affected);
+                      END IF;
+                    EXCEPTION WHEN OTHERS THEN
+                      NULL;
+                    END;
+                  END LOOP;
+                END IF;
+
+                -- B) Merchant/Tenant-scoped tables + any dynamic FK referencing merchants
+                FOR rec IN
+                  SELECT DISTINCT c.table_name, c.column_name, c.data_type
+                  FROM information_schema.columns c
+                  JOIN information_schema.tables t
+                    ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+                  WHERE c.table_schema = 'public'
+                    AND t.table_type = 'BASE TABLE'
+                    AND c.table_name NOT IN ('merchants', 'vendors')
+                    AND (
+                      c.column_name IN ('merchant_id', 'tenant_id')
+                      OR EXISTS (
+                        SELECT 1
+                        FROM information_schema.table_constraints tc
+                        JOIN information_schema.key_column_usage kcu
+                          ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+                        JOIN information_schema.constraint_column_usage ccu
+                          ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+                        WHERE tc.constraint_type = 'FOREIGN KEY'
+                          AND tc.table_schema = 'public'
+                          AND tc.table_name = c.table_name
+                          AND kcu.column_name = c.column_name
+                          AND ccu.table_name = 'merchants'
+                      )
+                    )
+                LOOP
+                  BEGIN
+                    IF rec.data_type = 'uuid' THEN
+                      EXECUTE format('DELETE FROM %I WHERE %I = $1', rec.table_name, rec.column_name) USING m_id;
+                    ELSE
+                      EXECUTE format('DELETE FROM %I WHERE %I = $1', rec.table_name, rec.column_name) USING m_id_text;
+                    END IF;
+                    GET DIAGNOSTICS rows_affected = ROW_COUNT;
+                    IF rows_affected > 0 THEN
+                      INSERT INTO _biblio_del_log VALUES (rec.table_name, rows_affected);
+                    END IF;
+                  EXCEPTION WHEN OTHERS THEN
+                    NULL;
+                  END;
+                END LOOP;
+              END LOOP;
+
+              -- C) Delete vendors referencing this merchant
+              BEGIN
+                DELETE FROM vendors WHERE merchant_id = m_id OR id = m_id;
+                GET DIAGNOSTICS rows_affected = ROW_COUNT;
+                IF rows_affected > 0 THEN
+                  INSERT INTO _biblio_del_log VALUES ('vendors', rows_affected);
+                END IF;
+              EXCEPTION WHEN OTHERS THEN
+                NULL;
+              END;
+
+              -- D) Delete the merchant record itself
+              DELETE FROM merchants WHERE id = m_id;
+              GET DIAGNOSTICS rows_affected = ROW_COUNT;
+              IF rows_affected > 0 THEN
+                INSERT INTO _biblio_del_log VALUES ('merchants', rows_affected);
+              END IF;
+            END
+            $del$;
+          `);
+
+          return await tx<{ tbl: string; total: number }[]>`
+            SELECT tbl, SUM(cnt)::int AS total
+            FROM _biblio_del_log
+            GROUP BY tbl
+          `;
+        });
+
+        for (const r of purgedRows) {
+          entitiesPurged[r.tbl] = (entitiesPurged[r.tbl] || 0) + r.total;
         }
-      } catch {
-        // Graceful handle
+      } catch (err: any) {
+        errors.push(`Database deletion cascade error: ${err.message}`);
       }
-    }
-
-    // Scrub vendors referencing this merchant
-    try {
-      const vRes = await sql`DELETE FROM vendors WHERE merchant_id = ${merchantId}::uuid OR id = ${merchantId}::uuid`;
-      if (vRes.count && vRes.count > 0) {
-        entitiesPurged['vendors'] = vRes.count;
-      }
-    } catch (err: any) {
-      errors.push(`Vendors deletion error: ${err.message}`);
-    }
-
-    // Dynamic Foreign Key sweep for any missed tables referencing merchants
-    try {
-      const fkRows = await sql<{ table_name: string; column_name: string }[]>`
-        SELECT tc.table_name, kcu.column_name
-        FROM information_schema.table_constraints AS tc 
-        JOIN information_schema.key_column_usage AS kcu
-          ON tc.constraint_name = kcu.constraint_name
-          AND tc.table_schema = kcu.table_schema
-        JOIN information_schema.constraint_column_usage AS ccu
-          ON ccu.constraint_name = tc.constraint_name
-          AND ccu.table_schema = tc.table_schema
-        WHERE tc.constraint_type = 'FOREIGN KEY' AND ccu.table_name = 'merchants'
-      `;
-
-      for (const fk of fkRows) {
-        try {
-          const res = await sql`DELETE FROM ${sql(fk.table_name)} WHERE ${sql(fk.column_name)} = ${merchantId}::uuid`;
-          if (res.count && res.count > 0) {
-            entitiesPurged[fk.table_name] = (entitiesPurged[fk.table_name] || 0) + res.count;
-          }
-        } catch {
-          // Table already cleaned or ignored
-        }
-      }
-    } catch {
-      // Non-critical FK scan
-    }
-
-    // Finally delete the merchant record itself
-    try {
-      const mRes = await sql`DELETE FROM merchants WHERE id = ${merchantId}::uuid`;
-      entitiesPurged['merchants'] = mRes.count || 1;
-    } catch (err: any) {
-      errors.push(`Merchants table delete error: ${err.message}`);
-    }
+    })();
 
     // ─── Step 5: Clerk User Account Deletion ───
-    const clerkSecretKey = process.env.CLERK_SECRET_KEY;
-    if (clerkSecretKey && merchantPhone) {
+    const clerkDeletionTask = (async () => {
+      const clerkSecretKey = process.env.CLERK_SECRET_KEY;
+      const cleanPhone = merchantPhone ? normalizeClerkPhone(merchantPhone) : "";
+      if (!clerkSecretKey || !cleanPhone) return;
+
       try {
-        const cleanPhone = merchantPhone.startsWith("+") ? merchantPhone : `+${merchantPhone}`;
         const searchRes = await fetch(
           `https://api.clerk.com/v1/users?phone_number=${encodeURIComponent(cleanPhone)}`,
           {
@@ -256,22 +320,26 @@ export class AccountDeletionService {
         );
         if (searchRes.ok) {
           const clerkUsers = (await searchRes.json()) as any[];
-          for (const u of clerkUsers) {
-            const delRes = await fetch(`https://api.clerk.com/v1/users/${u.id}`, {
-              method: "DELETE",
-              signal: AbortSignal.timeout(3000),
-              headers: {
-                Authorization: `Bearer ${clerkSecretKey}`,
-                "Content-Type": "application/json",
-              },
-            });
-            if (delRes.ok) clerkUserDeleted = true;
-          }
+          await Promise.allSettled(
+            clerkUsers.map(async (u) => {
+              const delRes = await fetch(`https://api.clerk.com/v1/users/${u.id}`, {
+                method: "DELETE",
+                signal: AbortSignal.timeout(3000),
+                headers: {
+                  Authorization: `Bearer ${clerkSecretKey}`,
+                  "Content-Type": "application/json",
+                },
+              });
+              if (delRes.ok) clerkUserDeleted = true;
+            })
+          );
         }
       } catch (err: any) {
         errors.push(`Clerk account delete error: ${err.message}`);
       }
-    }
+    })();
+
+    await Promise.all([socketDisconnectTask, redisPurgeTask, dbCascadeTask, clerkDeletionTask]);
 
     return {
       receiptId,

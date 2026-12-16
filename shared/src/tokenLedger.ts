@@ -3,7 +3,7 @@
 // Called after every LLM turn so the token ledger is self-updating.
 import { sql } from "@ace/shared/clients";
 import { logger } from "@ace/shared/logger.js";
-import { getLiveUsdNgnRate, convertTokensToNgn } from "./fxService.js";
+import { convertTokensToNgn } from "./fxService.js";
 
 /**
  * Records tokens/naira consumed for a feature and deducts from the merchant's token ledger.
@@ -43,10 +43,12 @@ export async function recordTokenUsage(
 /** Groq's pricing for LLaMA 3.3 70B: $0.59/M input, $0.79/M output. Using blended $0.79/M. */
 export const GROQ_LLAMA_COST_PER_TOKEN_USD = 0.79 / 1_000_000;
 
-/** Converts Groq token count to naira cost synchronously or with live rate */
-export function groqTokensToNaira(tokens: number, liveRate?: number): number {
-  const rate = liveRate && liveRate > 0 ? liveRate : 1450;
-  return Math.max(1, Math.ceil(tokens * GROQ_LLAMA_COST_PER_TOKEN_USD * rate));
+/** Converts Groq token count to naira cost using a live USD/NGN rate (no hardcoded fallback) */
+export function groqTokensToNaira(tokens: number, liveRate: number): number {
+  if (!Number.isFinite(liveRate) || liveRate <= 0) {
+    throw new Error("groqTokensToNaira requires a positive live USD/NGN exchange rate");
+  }
+  return Math.max(1, Math.ceil(tokens * GROQ_LLAMA_COST_PER_TOKEN_USD * liveRate));
 }
 
 /** Converts Groq token count to naira cost using real-time live FX market rate */

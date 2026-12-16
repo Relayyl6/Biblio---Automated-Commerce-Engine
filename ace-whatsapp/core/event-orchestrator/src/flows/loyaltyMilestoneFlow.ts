@@ -37,7 +37,7 @@ export async function handleLoyaltyCheck(merchantId: string, customerId: string)
   const merchantPhone = merchantRows[0]?.contact_phone;
 
   if (merchantPhone) {
-    const outboundQueue = new Queue("outbound-messages", {
+    const outboundQueue = new Queue("outbound_messages", {
       connection: { ...redis.options, maxRetriesPerRequest: null }
     });
     await outboundQueue.add("send-whatsapp", {

@@ -1,14 +1,28 @@
 import nodemailer from 'nodemailer';
 
+function escapeHtml(raw: string): string {
+  return String(raw)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export default async function handler(req: any, res: any) {
-  // CORS Headers for Vercel Serverless
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
-  );
+  // CORS Headers for Vercel Serverless (never pair wildcard '*' with credentials)
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'https://biblio.africa,https://www.biblio.africa')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  const reqOrigin = req.headers?.origin || '';
+  if (allowedOrigins.includes(reqOrigin)) {
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'OPTIONS,POST');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Cache-Control', 'no-store');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -29,19 +43,28 @@ export default async function handler(req: any, res: any) {
     return res.status(400).json({ error: 'Email or phone required' });
   }
 
-  const smtpUser = process.env.SMTP_USER || 'yemuelinc@gmail.com';
-  const smtpPass = process.env.SMTP_PASS || 'jxoe gnwv gorw pajt';
-  const ownerEmail = process.env.OWNER_EMAIL || 'oseghaleleonard39@gmail.com';
+  const smtpUser = process.env.SMTP_USER?.trim();
+  const smtpPass = process.env.SMTP_PASS?.trim();
+  const ownerEmail = process.env.OWNER_EMAIL?.trim();
+  const safeStoreName = escapeHtml(storeName || 'Merchant');
+  const safePlan = escapeHtml(cleanPlan);
+  const safeCategory = escapeHtml(cleanCategory);
+  const safeVolume = escapeHtml(cleanVolume);
+  const safeEmail = cleanEmail ? escapeHtml(cleanEmail) : 'None';
+  const safePhone = cleanPhone ? escapeHtml(cleanPhone) : 'Not provided';
 
-  const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST || 'smtp.gmail.com',
-    port: parseInt(process.env.SMTP_PORT || '465', 10),
-    secure: true,
-    auth: {
-      user: smtpUser,
-      pass: smtpPass,
-    },
-  });
+  const transporter =
+    smtpUser && smtpPass
+      ? nodemailer.createTransport({
+          host: process.env.SMTP_HOST || 'smtp.gmail.com',
+          port: parseInt(process.env.SMTP_PORT || '465', 10),
+          secure: true,
+          auth: {
+            user: smtpUser,
+            pass: smtpPass,
+          },
+        })
+      : null;
 
   const baseOffset = parseInt(process.env.WAITLIST_OFFSET || '0', 10);
   const position = baseOffset > 0 ? (baseOffset + 1) : 1;
@@ -51,43 +74,45 @@ export default async function handler(req: any, res: any) {
   try {
     const waLink = cleanPhone ? `https://wa.me/${cleanPhone.replace(/\D/g, '')}` : null;
 
-    // 1. Alert Owner in real-time
-    await transporter.sendMail({
-      from: `"Biblio Waitlist" <${smtpUser}>`,
-      to: ownerEmail,
-      subject: `🔔 New Biblio Waitlist Signup: ${storeName || 'Merchant'} [${cleanPlan} PLAN] (#${position})`,
-      html: `
-        <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:20px auto;background:#0d0f14;color:#f8fafc;padding:32px;border-radius:20px;border:1px solid #1e293b;">
-          <div style="color:#10b981;font-size:12px;font-weight:bold;text-transform:uppercase;margin-bottom:8px;">🚀 New Waitlist Signup • ${cleanPlan} PLAN</div>
-          <h2 style="color:#ffffff;margin-top:0;font-size:24px;">${storeName || 'New Merchant'} reserved a spot!</h2>
-          <div style="background:#161b22;padding:20px;border-radius:14px;border:1px solid #30363d;margin:20px 0;">
-            <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Waitlist Position:</strong> <span style="color:#10b981;font-weight:bold;font-size:16px;">#${position}</span></p>
-            <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Selected Plan:</strong> <span style="color:#10b981;font-weight:bold;">${cleanPlan} PLAN</span></p>
-            <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Store Name:</strong> <span style="color:#ffffff;">${storeName || 'Lagos Social Store'}</span></p>
-            <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Product Category:</strong> <span style="color:#ffffff;">${cleanCategory}</span></p>
-            <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Monthly Volume:</strong> <span style="color:#ffffff;">${cleanVolume}</span></p>
-            <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Email Address:</strong> <a href="mailto:${cleanEmail}" style="color:#38bdf8;">${cleanEmail || 'None'}</a></p>
-            <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>WhatsApp Phone:</strong> <span style="color:#ffffff;font-family:monospace;">${cleanPhone || 'Not provided'}</span></p>
+    // 1. Alert Owner in real-time (only if SMTP + OWNER_EMAIL configured)
+    if (transporter && ownerEmail && smtpUser) {
+      await transporter.sendMail({
+        from: `"Biblio Waitlist" <${smtpUser}>`,
+        to: ownerEmail,
+        subject: `New Biblio Waitlist Signup: ${safeStoreName} [${safePlan} PLAN] (#${position})`,
+        html: `
+          <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:20px auto;background:#0d0f14;color:#f8fafc;padding:32px;border-radius:20px;border:1px solid #1e293b;">
+            <div style="color:#10b981;font-size:12px;font-weight:bold;text-transform:uppercase;margin-bottom:8px;">New Waitlist Signup • ${safePlan} PLAN</div>
+            <h2 style="color:#ffffff;margin-top:0;font-size:24px;">${safeStoreName} reserved a spot!</h2>
+            <div style="background:#161b22;padding:20px;border-radius:14px;border:1px solid #30363d;margin:20px 0;">
+              <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Waitlist Position:</strong> <span style="color:#10b981;font-weight:bold;font-size:16px;">#${position}</span></p>
+              <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Selected Plan:</strong> <span style="color:#10b981;font-weight:bold;">${safePlan} PLAN</span></p>
+              <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Store Name:</strong> <span style="color:#ffffff;">${safeStoreName}</span></p>
+              <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Product Category:</strong> <span style="color:#ffffff;">${safeCategory}</span></p>
+              <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Monthly Volume:</strong> <span style="color:#ffffff;">${safeVolume}</span></p>
+              <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>Email Address:</strong> <span style="color:#38bdf8;">${safeEmail}</span></p>
+              <p style="margin:6px 0;font-size:14px;color:#94a3b8;"><strong>WhatsApp Phone:</strong> <span style="color:#ffffff;font-family:monospace;">${safePhone}</span></p>
+            </div>
+            ${waLink ? `<a href="${waLink}" style="display:inline-block;padding:12px 24px;border-radius:10px;background:#25d366;color:#000000;font-weight:bold;text-decoration:none;font-size:13px;">Chat with Merchant on WhatsApp →</a>` : ''}
           </div>
-          ${waLink ? `<a href="${waLink}" style="display:inline-block;padding:12px 24px;border-radius:10px;background:#25d366;color:#000000;font-weight:bold;text-decoration:none;font-size:13px;">Chat with Merchant on WhatsApp →</a>` : ''}
-        </div>
-      `,
-    });
+        `,
+      });
+    }
 
     // 2. VIP confirmation pass to subscriber
-    if (cleanEmail && cleanEmail.includes('@')) {
+    if (transporter && smtpUser && cleanEmail && cleanEmail.includes('@')) {
       await transporter.sendMail({
         from: `"Biblio Early Access" <${smtpUser}>`,
         to: cleanEmail,
-        subject: `🎫 Your Biblio Early Access Pass (#${position}) — ${cleanPlan} PLAN`,
+        subject: `Your Biblio Early Access Pass (#${position}) — ${safePlan} PLAN`,
         html: `
           <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:580px;margin:20px auto;background:#090a0f;color:#e2e8f0;padding:36px;border-radius:24px;border:1px solid rgba(255,255,255,0.1);">
             <div style="text-align:center;margin-bottom:24px;">
               <div style="display:inline-block;padding:6px 16px;border-radius:20px;background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.3);color:#10b981;font-size:12px;font-weight:bold;margin-bottom:12px;">
-                ✓ LAGOS BATCH 1 • ${cleanPlan} PLAN RESERVED
+                ✓ LAGOS BATCH 1 • ${safePlan} PLAN RESERVED
               </div>
               <h1 style="color:#ffffff;font-size:26px;margin:0 0 8px 0;">Welcome to Biblio VIP Early Access</h1>
-              <p style="color:#94a3b8;font-size:14px;margin:0;">Your store spot for ${storeName || 'your business'} has been secured.</p>
+              <p style="color:#94a3b8;font-size:14px;margin:0;">Your store spot for ${safeStoreName} has been secured.</p>
             </div>
             <div style="background:#13151c;border:1px solid rgba(255,255,255,0.08);border-radius:18px;padding:24px;text-align:center;margin-bottom:24px;">
               <span style="font-size:11px;color:#94a3b8;text-transform:uppercase;letter-spacing:0.1em;">Your Waitlist Position</span>
@@ -95,7 +120,7 @@ export default async function handler(req: any, res: any) {
                 #${position.toLocaleString()}
               </div>
               <div style="font-size:12px;color:#10b981;font-weight:bold;">
-                Tier: ${cleanPlan} Plan • Lagos Batch 1
+                Tier: ${safePlan} Plan • Lagos Batch 1
               </div>
             </div>
             <div style="text-align:center;font-size:11px;color:#64748b;border-top:1px solid rgba(255,255,255,0.06);padding-top:16px;">
@@ -106,8 +131,8 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    // 3. Dispatch VIP confirmation SMS via Africa's Talking
-    if (cleanPhone) {
+    // 3. Dispatch VIP confirmation SMS via Africa's Talking (only when env vars are set)
+    if (cleanPhone && process.env.AT_API_KEY && process.env.AT_USERNAME) {
       try {
         const rawDigits = cleanPhone.replace(/\D/g, '');
         const normalizedPhone = rawDigits.startsWith('234')
@@ -116,13 +141,13 @@ export default async function handler(req: any, res: any) {
           ? `+234${rawDigits.slice(1)}`
           : `+${rawDigits}`;
 
-        const atApiKey = process.env.AT_API_KEY || 'atsk_e5185c17abbdf071740745499af2e601b8064f90c4f0d5df4b9b6f082bb1203f80433439';
-        const atUsername = process.env.AT_USERNAME || 'yemuel123';
+        const atApiKey = process.env.AT_API_KEY;
+        const atUsername = process.env.AT_USERNAME;
 
         const postBody = new URLSearchParams({
           username: atUsername,
           to: normalizedPhone,
-          message: `[Biblio] VIP Early Access Confirmed! Spot #${position} reserved for ${storeName || 'your store'}. We will notify you once onboarding begins.`,
+          message: `[Biblio] VIP Early Access Confirmed! Spot #${position} reserved for ${String(storeName || 'your store').slice(0, 60)}. We will notify you once onboarding begins.`,
           enqueue: '1',
         }).toString();
 

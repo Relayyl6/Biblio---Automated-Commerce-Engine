@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import Groq from 'groq-sdk';
 import { loadNegotiatorEnv } from '@ace/shared/env.js';
 import { sendCustomerMessage } from '../../../comms-router/src/outbound.js';
+import { meterGroqChatCompletion } from '../../../../../shared/ai-sdk/metering.js';
 
 const env = loadNegotiatorEnv();
 const groq = new Groq({ apiKey: env.GROQ_API_KEY || process.env.GROQ_API_KEY || '' });
@@ -48,12 +49,15 @@ Rules:
 - Return structured JSON: {"headline": "...", "body": "...", "callToAction": "...", "fullCaption": "..."}`;
 
     try {
-      const completion = await groq.chat.completions.create({
-        model: GROQ_MODEL,
-        messages: [{ role: 'system', content: systemPrompt }],
-        response_format: { type: 'json_object' },
-        temperature: 0.3,
-      });
+      const completion = await meterGroqChatCompletion(
+        { merchantId: params.merchantId, feature: 'marketing_broadcast_copy' },
+        () => groq.chat.completions.create({
+          model: GROQ_MODEL,
+          messages: [{ role: 'system', content: systemPrompt }],
+          response_format: { type: 'json_object' },
+          temperature: 0.3,
+        }),
+      );
       const parsed = JSON.parse(completion.choices[0]?.message?.content || '{}');
       return {
         headline: parsed.headline || `🔥 Hot Arrival: ${productName}!`,

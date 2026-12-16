@@ -13,6 +13,7 @@ import { transition } from "../../state-machine/src/orderStateMachine";
 import { sendCustomerMessage } from "../../comms-router/src/outbound";
 import type { OrderState } from "@ace/shared/types";
 import { checkAutoReleaseEscrows } from "./escrowService";
+import { reconcilePaymentsAndDispatches } from "./reconciliationCron";
 
 let timerInterval: NodeJS.Timeout | null = null;
 
@@ -39,6 +40,11 @@ export async function checkExpiredPayments() {
     // 1. Sweep mature micro-escrows (24h post-delivery auto-release)
     await checkAutoReleaseEscrows().catch(err =>
       logger.error("[payment-timer] checkAutoReleaseEscrows failed:", err)
+    );
+
+    // 1b. Scheduled ledger / payment / dispatch reconciliation sweep
+    await reconcilePaymentsAndDispatches(48).catch(err =>
+      logger.error("[payment-timer] reconcilePaymentsAndDispatches failed:", err)
     );
 
     // 2. Query open awaiting_payment orders
@@ -100,13 +106,15 @@ export async function checkExpiredPayments() {
           logger.log(`[payment-timer] Sent payment reminder for order ${order.id}`);
         } else if (alreadyReminded || isExpiredByTimestamp) {
           if (isOlderThan60 || isExpiredByTimestamp) {
-            // Transition state via state machine
+            // Transition state via state machine and sync status + audit + outbox
             const newState = transition(currentState, { type: "PAYMENT_TIMEOUT" });
 
             // ATOMIC CONDITIONAL UPDATE: Only update if still awaiting_payment
             const cancelRows = await sql<{ id: string }[]>`
               update orders
-              set state = ${jsonb(newState)}, updated_at = now()
+              set state = ${jsonb(newState)},
+                  status = 'cancelled'::order_status,
+                  updated_at = now()
               where id = ${order.id}
                 and state->>'status' = 'awaiting_payment'
               returning id
@@ -116,6 +124,16 @@ export async function checkExpiredPayments() {
               logger.log(`[payment-timer] Order ${order.id} was paid right at expiration boundary — cancel aborted`);
               continue;
             }
+
+            await sql`
+              INSERT INTO order_audit_logs (id, order_id, tenant_id, previous_status, new_status, changed_at, metadata)
+              VALUES (gen_random_uuid(), ${order.id}::uuid, ${order.merchant_id}::uuid, 'awaiting_payment', 'cancelled', NOW(), ${jsonb({ actor: 'payment_timer_cron', reason: 'payment_timeout' })})
+            `.catch(() => {});
+
+            await sql`
+              INSERT INTO outbox_events (event_type, payload, status)
+              VALUES ('payment.timeout', ${jsonb({ orderId: order.id, merchantId: order.merchant_id, customerId: order.customer_id, timestamp: Date.now() })}, 'pending')
+            `.catch(() => {});
 
             // Restore reserved inventory stock
             const items = (currentState as any).items ?? [];

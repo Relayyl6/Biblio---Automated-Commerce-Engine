@@ -85,7 +85,7 @@ export default function SearchScreen() {
       className="flex-1"
     >
       <View className="px-4 flex-row items-center mb-3">
-        <Pressable onPress={() => router.back()} hitSlop={10} className="p-2 mr-0 active:opacity-60">
+        <Pressable onPress={() => (router.canGoBack() ? router.back() : router.replace('/(tabs)' as any))} hitSlop={10} className="p-2 mr-0 active:opacity-60">
           <ArrowLeft size={24} color={c.textPrimary} />
         </Pressable>
         <Animated.View entering={FadeIn.delay(100)} className="flex-1">
@@ -145,7 +145,7 @@ export default function SearchScreen() {
               })}
             </Animated.View>
           ) : (
-            <EmptyState icon={SearchIcon} title="No results" subtitle={`Nothing matched "${debouncedQuery}". Try a different term.`} />
+            <EmptyState beanState="emptyBag" title="Nothing matched" subtitle={`I couldn't find "${debouncedQuery}". Try a product name, phone number, or order note.`} />
           )
         ) : (
           <Animated.View entering={FadeInDown.delay(150).springify()}>

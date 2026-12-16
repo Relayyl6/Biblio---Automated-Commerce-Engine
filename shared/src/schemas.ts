@@ -40,9 +40,19 @@ export const OrderEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("PAYMENT_LINK_ISSUED"), virtualAccountNumber: z.string(), expiresAt: z.number().int() }),
   z.object({ type: z.literal("PAYMENT_CONFIRMED"), paidAt: z.number().int(), amount: z.number().int() }),
   z.object({ type: z.literal("PAYMENT_TIMEOUT") }),
-  z.object({ type: z.literal("RIDER_ASSIGNED"), trackingUrl: z.string().url() }),
+  z.object({ type: z.literal("RIDER_ASSIGNED"), trackingUrl: z.string().url(), dispatchId: z.string().optional(), provider: z.string().optional() }),
+  z.object({ type: z.literal("RIDER_CANCELLED"), reason: z.string(), dispatchId: z.string().optional() }),
   z.object({ type: z.literal("DELIVERY_CONFIRMED") }),
-  z.object({ type: z.literal("ORDER_CANCELLED"), reason: z.string() })
+  z.object({ type: z.literal("DELIVERY_FAILED"), reason: z.string().optional() }),
+  z.object({ type: z.literal("ORDER_CANCELLED"), reason: z.string() }),
+  z.object({ type: z.literal("FLAGGED_FOR_REVIEW"), reason: z.string().min(1), flaggedAt: z.number().int().optional() }),
+  z.object({
+    type: z.literal("REVIEW_RESOLVED"),
+    targetStatus: z.enum(["awaiting_payment", "payment_verified", "ready_for_pickup", "out_for_delivery", "delivered", "cancelled"]),
+    resolutionNote: z.string().min(1),
+    trackingUrl: z.string().url().optional(),
+    dispatchId: z.string().optional(),
+  }),
 ]);
 
 // --- API Payloads Boundary ---

@@ -25,6 +25,7 @@ import crypto from "node:crypto";
 
 export type PaymentProvider =
   | "paystack"
+  | "providus"
   | "flutterwave"
   | "monnify"
   | "opay"
@@ -80,6 +81,17 @@ export function verifyWebhookSignature(
       return true;
     }
     return false;
+  }
+
+  // 1b. Providus Bank VPS `X-Auth-Signature` = SHA-512("CLIENT_ID:CLIENT_SECRET")
+  if (provider === "providus") {
+    const provided = trimmedHeader.toLowerCase();
+    const expected = trimmedSecret.includes(":")
+      ? crypto.createHash("sha512").update(trimmedSecret, "utf8").digest("hex").toLowerCase()
+      : trimmedSecret.toLowerCase();
+    const a = Buffer.from(provided, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
   // Clean common prefixes
@@ -250,16 +262,29 @@ export function normalizePaymentEvent(body: unknown): NormalizedPayment | null {
     return { providerRef: ref, virtualAccount: van, amountNgn };
   }
 
-  // (5) Direct Bank Transfer Notification (Providus / Wema / Sterling virtual accounts)
-  if (b.sessionId || (b.tranAmount !== undefined && b.accountNumber)) {
+  // (5) Direct Bank Transfer Notification (Providus Bank VPS / Wema / Sterling virtual accounts)
+  if (
+    b.sessionId ||
+    b.settlementId ||
+    ((b.tranAmount !== undefined || b.settledAmount !== undefined || b.transactionAmount !== undefined) &&
+      b.accountNumber)
+  ) {
     if (!isNgnCurrency(b.currency)) return null;
 
-    const ref = str(b.sessionId ?? b.transactionReference ?? b.reference);
+    const ref = str(b.sessionId ?? b.settlementId ?? b.transactionReference ?? b.reference);
     const van = str(b.accountNumber ?? b.virtual_account ?? b.account_number);
-    const amountNgn = roundToTwoDecimals(b.tranAmount ?? b.amount);
+    const amountNgn = roundToTwoDecimals(
+      b.settledAmount ?? b.transactionAmount ?? b.tranAmount ?? b.amount,
+    );
     if (!ref || !van || amountNgn === null || amountNgn <= 0) return null;
 
-    return { providerRef: ref, virtualAccount: van, amountNgn };
+    const isProvidusShape = Boolean(b.settlementId || b.settledAmount !== undefined || b.transactionAmount !== undefined);
+    return {
+      providerRef: ref,
+      virtualAccount: van,
+      amountNgn,
+      ...(isProvidusShape ? { provider: "providus" as const } : {}),
+    };
   }
 
   // (6) ACE canonical

@@ -19,7 +19,10 @@
 import { sql, redis, jsonb } from "@ace/shared/clients";
 import { logger } from "@ace/shared/logger.js";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
+import { ngnBoundaryToKoboInt } from "@ace/shared/money.js";
 import { ngnToKobo } from "./paymentService";
+import { buildEscrowRefundLegs, buildEscrowReleaseLegs, postLedgerJournal } from "./doubleEntryLedger";
+import { recordSagaForwardStep } from "./orderSaga";
 
 export type EscrowStatus =
   | "held"
@@ -38,8 +41,11 @@ export interface EscrowRecord {
   amount: number;
   status: EscrowStatus;
   held_at: string;
+  delivered_at: string | null;
   auto_release_at: string | null;
   released_at: string | null;
+  transfer_reference: string | null;
+  refund_reference: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -61,7 +67,7 @@ export async function createEscrowHold(
   merchantId: string,
   customerId: string,
   amountNgn: number,
-  holdHours: number = 24
+  _holdHours: number = 24
 ): Promise<EscrowResult> {
   const cleanAmount = Math.round(amountNgn * 100) / 100;
   if (cleanAmount <= 0) {
@@ -83,14 +89,13 @@ export async function createEscrowHold(
       };
     }
 
-    const autoReleaseAt = new Date(Date.now() + holdHours * 3600 * 1000).toISOString();
-
+    // auto_release_at remains NULL until verified delivery calls markEscrowDelivered()
     const rows = await sql<EscrowRecord[]>`
       INSERT INTO escrow_accounts (
         order_id, merchant_id, customer_id, amount, status, held_at, auto_release_at, created_at, updated_at
       )
       VALUES (
-        ${orderId}, ${merchantId}, ${customerId}, ${cleanAmount}, 'held', NOW(), ${autoReleaseAt}, NOW(), NOW()
+        ${orderId}, ${merchantId}, ${customerId}, ${cleanAmount}, 'held', NOW(), NULL, NOW(), NOW()
       )
       RETURNING *
     `;
@@ -106,6 +111,24 @@ export async function createEscrowHold(
     logger.error(`[Escrow] Error creating escrow hold for order ${orderId}:`, err);
     return { success: false, error: err.message };
   }
+}
+
+/**
+ * Starts the 24-hour escrow inspection window ONLY after delivery or pickup is confirmed.
+ */
+export async function markEscrowDelivered(
+  orderId: string,
+  holdHours: number = 24
+): Promise<void> {
+  const safeHours = Math.max(1, Math.min(168, Math.floor(holdHours)));
+  await sql`
+    UPDATE escrow_accounts
+    SET delivered_at = COALESCE(delivered_at, NOW()),
+        auto_release_at = COALESCE(auto_release_at, NOW() + make_interval(hours => ${safeHours})),
+        updated_at = NOW()
+    WHERE order_id = ${orderId}::uuid
+      AND status = 'held'
+  `;
 }
 
 /**
@@ -156,9 +179,45 @@ export async function releaseEscrow(
       return { success: false, error: "Escrow was released or modified concurrently" };
     }
 
-    const payoutAmount = options?.amount ?? Number(escrow.amount);
+    const heldAmount = Number(escrow.amount);
+    const payoutAmount = Math.round((options?.amount ?? heldAmount) * 100) / 100;
+    if (!Number.isFinite(payoutAmount) || payoutAmount <= 0 || payoutAmount > heldAmount + 0.01) {
+      await sql`
+        UPDATE escrow_accounts SET status = ${escrow.status}, updated_at = NOW() WHERE id = ${escrow.id}
+      `;
+      return {
+        success: false,
+        error: `Invalid release amount ₦${payoutAmount}: exceeds held balance ₦${heldAmount}`,
+      };
+    }
+
+    // Hold-and-capture gate: require verified delivery/pickup before release unless resolving a dispute
+    if (options?.triggeredBy !== "dispute_resolution_merchant") {
+      const orderRows = await sql<{ status_text: string }[]>`
+        SELECT state->>'status' AS status_text FROM orders WHERE id = ${orderId}::uuid LIMIT 1
+      `;
+      const orderStateStatus = orderRows[0]?.status_text;
+      if (orderStateStatus !== "delivered" && orderStateStatus !== "ready_for_pickup") {
+        await sql`
+          UPDATE escrow_accounts SET status = ${escrow.status}, updated_at = NOW() WHERE id = ${escrow.id}
+        `;
+        return {
+          success: false,
+          error: `Escrow cannot be released before delivery/pickup confirmation (order status: ${orderStateStatus ?? "unknown"})`,
+        };
+      }
+    }
+
     const merchantId = escrow.merchant_id;
     const priorStatus = escrow.status;
+    const transferRef = escrow.transfer_reference || `escrow_rel_${escrow.id}`;
+
+    // Persist idempotent transfer_reference before external call
+    await sql`
+      UPDATE escrow_accounts
+      SET transfer_reference = COALESCE(transfer_reference, ${transferRef})
+      WHERE id = ${escrow.id}
+    `;
 
     // 3. Fetch merchant recipient code for Paystack sweep
     const merchantRows = await sql<{ paystack_recipient_code: string }[]>`
@@ -180,6 +239,7 @@ export async function releaseEscrow(
             source: "balance",
             amount: koboAmount,
             recipient: recipientCode,
+            reference: transferRef,
             reason: `Biblio Payout for Order ${orderId}`,
           }),
           signal: AbortSignal.timeout(8000),
@@ -212,12 +272,33 @@ export async function releaseEscrow(
       logger.log(`[Escrow] Sandbox or missing recipient code for merchant ${merchantId}; skipping live NUBAN transfer`);
     }
 
-    // 4. Mark released in database
+    // 4. Mark released in database + append balanced double-entry ledger journal in integer kobo
     await sql`
       UPDATE escrow_accounts
       SET status = 'released', released_at = NOW(), updated_at = NOW()
       WHERE id = ${escrow.id}
     `;
+
+    const payoutKobo = ngnBoundaryToKoboInt(payoutAmount);
+    await postLedgerJournal({
+      orderId,
+      currency: "NGN",
+      idempotencyKey: `release:${orderId}:${transferRef}`,
+      description: `Escrow payout to merchant for order ${orderId}`,
+      legs: buildEscrowReleaseLegs({
+        merchantId: escrow.merchant_id,
+        grossHeldKobo: payoutKobo,
+        platformFeeKobo: 0,
+        logisticsFeeKobo: 0,
+      }),
+      metadata: { transferRef, triggeredBy: options?.triggeredBy || "system" },
+    }).catch((err) => {
+      logger.warn(`[Escrow] Ledger release posting warning for order ${orderId}:`, err);
+    });
+    await recordSagaForwardStep(orderId, "CAPTURE_SETTLEMENT", {
+      transferRef,
+      payoutKobo,
+    }).catch(() => {});
 
     logger.log(`[Escrow] Escrow released successfully for order ${orderId} (Amount: ₦${payoutAmount})`);
 
@@ -344,9 +425,11 @@ export async function resolveDispute(
       }
 
       const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY;
+      const splitTransferRef = escrow.transfer_reference || `escrow_split_rel_${escrow.id}`;
+      const splitRefundRef = escrow.refund_reference || `escrow_split_ref_${escrow.id}`;
 
-      // 1. Partial payout to merchant
-      if (merchantAmountNgn > 0 && paystackSecretKey) {
+      // 1. Partial payout to merchant (skip if transfer_reference already persisted as completed)
+      if (merchantAmountNgn > 0 && paystackSecretKey && !escrow.transfer_reference) {
         const merchantRows = await sql<{ paystack_recipient_code: string }[]>`
           SELECT paystack_recipient_code FROM merchants WHERE id = ${escrow.merchant_id} LIMIT 1
         `;
@@ -363,6 +446,7 @@ export async function resolveDispute(
                 source: "balance",
                 amount: ngnToKobo(merchantAmountNgn),
                 recipient: recipientCode,
+                reference: splitTransferRef,
                 reason: `Biblio Dispute Partial Settlement #${orderId}`,
               }),
               signal: AbortSignal.timeout(8000),
@@ -372,6 +456,9 @@ export async function resolveDispute(
               logger.error(`[Escrow] Partial split transfer to merchant rejected (${transferRes.status}): ${errText}`);
               return { success: false, error: `Merchant split payout failed: ${errText}` };
             }
+            await sql`
+              UPDATE escrow_accounts SET transfer_reference = ${splitTransferRef}, updated_at = NOW() WHERE id = ${escrow.id}
+            `;
           } catch (err: any) {
             logger.error(`[Escrow] Network error in merchant split payout:`, err);
             return { success: false, error: `Merchant split payout network error: ${err.message}` };
@@ -380,7 +467,7 @@ export async function resolveDispute(
       }
 
       // 2. Partial refund to customer
-      if (customerAmountNgn > 0 && paystackSecretKey) {
+      if (customerAmountNgn > 0 && paystackSecretKey && !escrow.refund_reference) {
         const txRows = await sql<{ provider_ref: string }[]>`
           SELECT provider_ref FROM transactions WHERE order_id = ${orderId} LIMIT 1
         `;
@@ -396,7 +483,7 @@ export async function resolveDispute(
               body: JSON.stringify({
                 transaction: providerRef,
                 amount: ngnToKobo(customerAmountNgn),
-                merchant_note: `Dispute Split Partial Refund for Order #${orderId}`,
+                merchant_note: `Dispute Split Partial Refund for Order #${orderId} [${splitRefundRef}]`,
               }),
               signal: AbortSignal.timeout(8000),
             });
@@ -405,6 +492,9 @@ export async function resolveDispute(
               logger.error(`[Escrow] Customer split refund rejected (${refRes.status}): ${errText}`);
               return { success: false, error: `Customer split refund failed: ${errText}` };
             }
+            await sql`
+              UPDATE escrow_accounts SET refund_reference = ${splitRefundRef}, updated_at = NOW() WHERE id = ${escrow.id}
+            `;
           } catch (err: any) {
             logger.error(`[Escrow] Customer split refund network error:`, err);
             return { success: false, error: `Customer split refund network error: ${err.message}` };
@@ -475,7 +565,24 @@ export async function refundEscrow(
       return { success: false, error: "Escrow already modified or refunded" };
     }
 
-    const refundAmount = amountNgn ?? Number(escrow.amount);
+    const heldAmount = Number(escrow.amount);
+    const refundAmount = Math.round((amountNgn ?? heldAmount) * 100) / 100;
+    if (!Number.isFinite(refundAmount) || refundAmount <= 0 || refundAmount > heldAmount + 0.01) {
+      await sql`
+        UPDATE escrow_accounts SET status = ${priorStatus}, updated_at = NOW() WHERE id = ${escrow.id}
+      `;
+      return {
+        success: false,
+        error: `Invalid refund amount ₦${refundAmount}: exceeds held balance ₦${heldAmount}`,
+      };
+    }
+
+    const refundRef = escrow.refund_reference || `escrow_ref_${escrow.id}`;
+    await sql`
+      UPDATE escrow_accounts
+      SET refund_reference = COALESCE(refund_reference, ${refundRef})
+      WHERE id = ${escrow.id}
+    `;
 
     // Call provider refund API if configured
     const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY;
@@ -523,26 +630,43 @@ export async function refundEscrow(
       }
     }
 
-    // Finalize refund in DB
+    // Finalize refund in DB + append balanced double-entry refund journal in integer kobo
     await sql`
       UPDATE escrow_accounts
       SET status = 'refunded', updated_at = NOW()
       WHERE id = ${escrow.id}
     `;
 
+    const refundKobo = ngnBoundaryToKoboInt(refundAmount);
+    await postLedgerJournal({
+      orderId,
+      currency: "NGN",
+      idempotencyKey: `refund:${orderId}:${refundRef}`,
+      description: `Escrow refund to customer for order ${orderId}`,
+      legs: buildEscrowRefundLegs({
+        merchantId: escrow.merchant_id,
+        refundKobo,
+      }),
+      metadata: { refundRef, reason },
+    }).catch((err) => {
+      logger.warn(`[Escrow] Ledger refund posting warning for order ${orderId}:`, err);
+    });
+
     logger.log(`[Escrow] Escrow refunded for order ${orderId} (₦${refundAmount})`);
 
-    // Synchronize order state to cancelled if not already cancelled
+    // Synchronize order state + DB status column to cancelled if not already terminal
     try {
       const orderRows = await sql<{ id: string; state: any }[]>`
         SELECT id, state FROM orders WHERE id = ${orderId} LIMIT 1
       `;
-      if (orderRows.length && orderRows[0].state?.status !== "cancelled") {
-        await sql`
-          UPDATE orders
-          SET state = jsonb_set(COALESCE(state, '{}'::jsonb), '{status}', '"cancelled"'), updated_at = NOW()
-          WHERE id = ${orderId}
-        `;
+      const currentStatus = orderRows[0]?.state?.status;
+      if (orderRows.length && currentStatus !== "cancelled" && currentStatus !== "delivered") {
+        const { applyOrderTransition } = await import("../../state-machine/src/applyOrderTransition.js");
+        await applyOrderTransition({
+          orderId,
+          actor: "escrow_refund",
+          event: { type: "ORDER_CANCELLED", reason: reason || "escrow_refunded" },
+        });
       }
     } catch (orderUpdateErr) {
       logger.warn(`[Escrow] Could not update order state to cancelled for order ${orderId}:`, orderUpdateErr);
@@ -568,8 +692,13 @@ export async function refundEscrow(
 export async function checkAutoReleaseEscrows(): Promise<number> {
   try {
     const expiredHolds = await sql<EscrowRecord[]>`
-      SELECT * FROM escrow_accounts
-      WHERE status = 'held' AND auto_release_at IS NOT NULL AND auto_release_at <= NOW()
+      SELECT ea.* FROM escrow_accounts ea
+      JOIN orders o ON o.id = ea.order_id
+      WHERE ea.status = 'held'
+        AND ea.delivered_at IS NOT NULL
+        AND ea.auto_release_at IS NOT NULL
+        AND ea.auto_release_at <= NOW()
+        AND (o.state->>'status') IN ('delivered', 'ready_for_pickup')
       LIMIT 20
     `;
 

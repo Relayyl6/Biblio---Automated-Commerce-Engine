@@ -23,7 +23,7 @@ import { useAlert } from '../src/store/alertStore';
 import { NotificationSkeleton } from '../src/components/PulsingSkeleton';
 import { safeHaptics } from '../src/utils/sanitizers';
 
-type ChannelFilter = 'All' | 'WhatsApp' | 'SMS' | 'In-App';
+type ChannelFilter = 'All' | 'Push' | 'WhatsApp' | 'SMS' | 'In-App';
 
 export default function NotificationHistoryScreen() {
   const { colorScheme } = useColorScheme();
@@ -60,9 +60,10 @@ export default function NotificationHistoryScreen() {
 
   const filteredEvents = useMemo(() => {
     if (activeFilter === 'All') return events;
+    if (activeFilter === 'Push') return events.filter((e) => e.channel === 'push');
     if (activeFilter === 'WhatsApp') return events.filter((e) => e.channel === 'whatsapp');
     if (activeFilter === 'SMS') return events.filter((e) => e.channel === 'sms');
-    return events.filter((e) => e.channel === 'in-app' || e.channel === 'push');
+    return events.filter((e) => e.channel === 'in-app');
   }, [events, activeFilter]);
 
   const handleClearHistory = () => {
@@ -88,6 +89,8 @@ export default function NotificationHistoryScreen() {
         return <MessageCircle size={18} color="#25D366" />;
       case 'sms':
         return <Smartphone size={18} color="#3B82F6" />;
+      case 'push':
+        return <Bell size={18} color={c.accent} />;
       default:
         return <Bell size={18} color="#F59E0B" />;
     }
@@ -99,8 +102,10 @@ export default function NotificationHistoryScreen() {
         return { label: 'WhatsApp', bg: isDark ? 'rgba(37, 211, 102, 0.15)' : '#DCFCE7', text: '#16A34A' };
       case 'sms':
         return { label: 'Direct SMS', bg: isDark ? 'rgba(59, 130, 246, 0.15)' : '#DBEAFE', text: '#2563EB' };
+      case 'push':
+        return { label: 'Push Alert', bg: c.accentSoft, text: c.accent };
       default:
-        return { label: 'System Alert', bg: isDark ? 'rgba(245, 158, 11, 0.15)' : '#FEF3C7', text: '#D97706' };
+        return { label: 'Shop Alert', bg: isDark ? 'rgba(245, 158, 11, 0.15)' : '#FEF3C7', text: '#D97706' };
     }
   };
 
@@ -139,7 +144,7 @@ export default function NotificationHistoryScreen() {
 
       <View className="px-4 pt-4 pb-2">
         <SegmentedControl
-          options={['All', 'WhatsApp', 'SMS', 'In-App']}
+          options={['All', 'Push', 'WhatsApp', 'SMS', 'In-App']}
           value={activeFilter}
           onChange={(val) => setActiveFilter(val as ChannelFilter)}
         />
@@ -159,13 +164,13 @@ export default function NotificationHistoryScreen() {
         ) : filteredEvents.length === 0 ? (
           <View className="py-16">
             <EmptyState
-              title="No Notifications Found"
+              beanState="announcing"
+              title="No alerts yet"
               subtitle={
                 activeFilter === 'All'
-                  ? 'No system notifications or carrier dispatches recorded in this period.'
-                  : `No historical notifications for the ${activeFilter} channel.`
+                  ? "I'll log customer alerts, bank checks, and rider updates here as your shop runs."
+                  : `No ${activeFilter} alerts saved for now.`
               }
-              icon={Bell}
             />
           </View>
         ) : (

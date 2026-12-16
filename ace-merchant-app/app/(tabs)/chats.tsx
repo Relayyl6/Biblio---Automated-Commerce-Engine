@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { View, Text, ScrollView, Pressable } from 'react-native';
 import { useRouter } from 'expo-router';
-import { User, Filter, MessageCircleOff, Bot, ChevronRight, Sparkles } from 'lucide-react-native';
+import { User, Filter, MessageCircleOff, ChevronRight, Sparkles } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { useChats } from '../../src/api/client';
@@ -9,8 +9,9 @@ import { colors, radius, shadows } from '../../theme';
 import { ScreenHeader } from '../../src/components/ScreenHeader';
 import { SearchBar } from '../../src/components/SearchBar';
 import { EmptyState } from '../../src/components/EmptyState';
-import { LoadingScreen } from '../../src/components/LoadingScreen';
+import { SearchSkeleton } from '../../src/components/PulsingSkeleton';
 import { StatusPill } from '../../src/components/StatusPill';
+import { BeanMascot } from '../../src/components/BeanMascot';
 
 export default function ChatsTabScreen() {
   const router = useRouter();
@@ -47,7 +48,13 @@ export default function ChatsTabScreen() {
     });
   }, [chats, query, activeFilter]);
 
-  if (isLoading) return <LoadingScreen />;
+  if (isLoading) {
+    return (
+      <View style={{ backgroundColor: c.bg }} className="flex-1 px-4 pt-12">
+        <SearchSkeleton count={7} />
+      </View>
+    );
+  }
 
   return (
     <View style={{ backgroundColor: c.bg }} className="flex-1">
@@ -58,15 +65,16 @@ export default function ChatsTabScreen() {
             <Pressable
               onPress={() => router.push('/biblio-assistant')}
               style={{
-                backgroundColor: c.signalTint,
-                borderColor: c.signal,
+                backgroundColor: c.accentSoft,
+                borderColor: c.accent,
                 ...shadows.sm,
               }}
-              className="px-2.5 py-1.5 rounded-full border flex-row items-center active:opacity-70"
+              className="pl-1.5 pr-3 py-1 rounded-full border flex-row items-center active:opacity-70 min-h-[44px]"
+              accessibilityLabel="Ask Biblo"
             >
-              <Bot size={15} color={c.signal} />
-              <Text style={{ color: c.signal }} className="text-xs font-bold ml-1.5">
-                ACE Copilot
+              <BeanMascot state="working" size="xs" />
+              <Text style={{ color: c.accent }} className="text-xs font-bold ml-1.5">
+                Ask Biblo
               </Text>
             </Pressable>
 
@@ -77,7 +85,8 @@ export default function ChatsTabScreen() {
                 borderColor: activeFilter !== 'all' ? c.accent : c.border,
                 ...shadows.sm,
               }}
-              className="w-10 h-10 rounded-full border items-center justify-center active:opacity-70"
+              className="w-11 h-11 rounded-full border items-center justify-center active:opacity-70"
+              accessibilityLabel="Filter chats"
             >
               <Filter size={18} color={activeFilter !== 'all' ? c.accent : c.textPrimary} />
             </Pressable>
@@ -88,38 +97,6 @@ export default function ChatsTabScreen() {
       <View className="px-4 mb-2">
         <SearchBar value={query} onChangeText={setQuery} placeholder="Search conversations..." variant="pill" />
       </View>
-
-      {/* Prominent ACE Assistant Entry Card (DESIGN.md Section 10.2) */}
-      <Pressable
-        onPress={() => router.push('/biblio-assistant')}
-        style={{
-          backgroundColor: c.surface,
-          borderColor: c.border,
-          borderRadius: radius.md,
-          ...shadows.sm,
-        }}
-        className="mx-4 mb-3 p-3.5 border flex-row items-center justify-between active:opacity-80"
-      >
-        <View className="flex-row items-center flex-1 pr-2">
-          <View style={{ backgroundColor: c.signalTint }} className="w-10 h-10 rounded-xl items-center justify-center mr-3">
-            <Bot size={20} color={c.signal} />
-          </View>
-          <View className="flex-1">
-            <View className="flex-row items-center">
-              <Text style={{ color: c.textPrimary }} className="font-bold text-xs">
-                Biblio ACE Copilot
-              </Text>
-              <View style={{ backgroundColor: c.settledTint }} className="px-1.5 py-0.5 rounded ml-2">
-                <Text style={{ color: c.settled }} className="text-[9px] font-bold">24/7 ACTIVE</Text>
-              </View>
-            </View>
-            <Text style={{ color: c.textSecondary }} className="text-[11px] mt-0.5" numberOfLines={1}>
-              Ask ACE about live chats, Providus settlement, or store tasks
-            </Text>
-          </View>
-        </View>
-        <ChevronRight size={16} color={c.textTertiary} />
-      </Pressable>
 
       {/* Quick Filter Pills */}
       <View className="px-4 mb-2.5 flex-row items-center gap-2">
@@ -178,9 +155,9 @@ export default function ChatsTabScreen() {
       >
         {filteredChats.length === 0 ? (
           <EmptyState
-            icon={MessageCircleOff}
-            title={query ? 'No matching chats' : 'No active chats'}
-            subtitle={query ? `Nothing matched "${query}".` : "New WhatsApp conversations will show up here as they come in."}
+            beanState={query ? 'emptyBag' : 'allHandled'}
+            title={query ? 'No matching chats' : 'No chats waiting'}
+            subtitle={query ? `Nothing matched "${query}".` : "I'll show WhatsApp conversations here as soon as customers message your shop."}
           />
         ) : (
           filteredChats.map((chat: any, i: number) => (

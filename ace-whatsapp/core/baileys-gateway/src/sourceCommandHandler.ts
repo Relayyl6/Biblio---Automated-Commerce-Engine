@@ -16,6 +16,7 @@ import { sql, jsonb } from "@ace/shared/clients";
 import type { PricingExpression, Source } from "@ace/shared/types";
 import { formatNaira } from "@ace/shared/pricingEngine";
 import Groq from "groq-sdk";
+import { meterGroqChatCompletion } from "../../../../shared/ai-sdk/metering.js";
 
 // ─── Command detection ────────────────────────────────────────────────────────
 
@@ -96,12 +97,15 @@ Output ONLY valid JSON matching this exact structure:
 }`;
 
   try {
-    const completion = await groq.chat.completions.create({
-      messages: [{ role: "user", content: prompt }],
-      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
-      response_format: { type: "json_object" },
-      temperature: 0,
-    });
+    const completion = await meterGroqChatCompletion(
+      { merchantId, feature: "baileys_supplier_command_parse" },
+      () => groq.chat.completions.create({
+        messages: [{ role: "user", content: prompt }],
+        model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+        response_format: { type: "json_object" },
+        temperature: 0,
+      }),
+    );
 
     const parsed = JSON.parse(completion.choices[0]?.message?.content || "{}");
     

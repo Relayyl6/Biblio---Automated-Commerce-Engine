@@ -35,6 +35,70 @@ import makeWASocket, {
   type AuthenticationCreds,
   type CacheStore,
 } from "@whiskeysockets/baileys";
+import { encryptTenantSecret, decryptTenantSecret } from "@ace/shared/crypto/tenantEncryption.js";
+import os from "os";
+
+const WORKER_ID = `${os.hostname()}-${process.pid}`;
+const SESSION_LEASE_TTL_SEC = 60;
+const HEARTBEAT_TTL_SEC = 90;
+const HEARTBEAT_INTERVAL_MS = 20_000;
+const MAX_SESSIONS_PER_WORKER = Number(process.env.BAILEYS_MAX_SESSIONS_PER_WORKER || 50);
+const heartbeatTimers = new Map<string, NodeJS.Timeout>();
+
+async function acquireSessionLease(vendorId: string): Promise<boolean> {
+  const leaseKey = `lease:wa_session:${vendorId}`;
+  try {
+    const acquired = await redis.set(leaseKey, WORKER_ID, "EX", SESSION_LEASE_TTL_SEC, "NX");
+    if (acquired) return true;
+    const holder = await redis.get(leaseKey);
+    if (holder === WORKER_ID) {
+      await redis.expire(leaseKey, SESSION_LEASE_TTL_SEC);
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function startSessionHeartbeat(vendorId: string, merchantId?: string) {
+  stopSessionHeartbeat(vendorId);
+  const pulse = async () => {
+    const leaseKey = `lease:wa_session:${vendorId}`;
+    const hbKey = `heartbeat:wa_session:${vendorId}`;
+    const payload = JSON.stringify({
+      workerId: WORKER_ID,
+      vendorId,
+      merchantId: merchantId || null,
+      state: sessions.has(vendorId) ? "connected" : "reconnecting",
+      ts: Date.now(),
+    });
+    await redis.set(leaseKey, WORKER_ID, "EX", SESSION_LEASE_TTL_SEC).catch(() => {});
+    await redis.set(hbKey, payload, "EX", HEARTBEAT_TTL_SEC).catch(() => {});
+    await sql`
+      UPDATE whatsapp_sessions
+      SET state = 'connected', owner_worker_id = ${WORKER_ID},
+          lease_expires_at = NOW() + INTERVAL '60 seconds',
+          last_heartbeat_at = NOW(), updated_at = NOW()
+      WHERE vendor_id = ${vendorId}::uuid
+    `.catch(() => {});
+  };
+  void pulse();
+  const timer = setInterval(() => void pulse(), HEARTBEAT_INTERVAL_MS);
+  timer.unref?.();
+  heartbeatTimers.set(vendorId, timer);
+}
+
+function stopSessionHeartbeat(vendorId: string) {
+  const existing = heartbeatTimers.get(vendorId);
+  if (existing) {
+    clearInterval(existing);
+    heartbeatTimers.delete(vendorId);
+  }
+}
+
+import { formatWelcomeMessage } from "@ace/shared/channels/channelAdapter.js";
+export { formatWelcomeMessage };
 import { Boom } from "@hapi/boom";
 import P from "pino";
 import { redis, sql } from "@ace/shared/clients";
@@ -99,6 +163,10 @@ const consecutiveConflictCount = new Map<string, number>();
 const pendingPairingRestart = new Set<string>();
 // Track active pairing window (120s TTL) so multi-step handshakes survive restarts
 const pairingActiveUntil = new Map<string, number>();
+// Track latest QR code (data string) during active pairing
+const lastQrCode = new Map<string, string>();
+// Track human-readable live connection status ("Handshake accepted (step 2/2)...", etc.)
+const statusMessages = new Map<string, string>();
 // Track the latest human-actionable connection error
 const lastSessionError = new Map<string, string>();
 // In-memory creds mirror
@@ -117,6 +185,13 @@ function serializeVendorWrite<T>(vendorId: string, task: () => Promise<T>): Prom
   });
   writeQueues.set(vendorId, next);
   return next as Promise<T>;
+}
+
+async function flushCreds(vendorId: string): Promise<void> {
+  const pending = writeQueues.get(vendorId);
+  if (pending) {
+    await pending.catch(() => {});
+  }
 }
 
 function clearReconnectTimer(vendorId: string): void {
@@ -143,12 +218,13 @@ function scheduleReconnect(vendorId: string, delayMs: number, isPairing = false)
 // ─── Dual-Tier Redis + PostgreSQL Durable Auth State ─────────────────────────
 
 async function loadCredsFromRedis(vendorId: string): Promise<AuthenticationCreds | undefined> {
-  // 1. Try Redis fast cache first
+  // 1. Try Redis fast cache first (supports encrypted + legacy plaintext migration)
   try {
     const raw = await redis.get(`baileys:creds:${vendorId}`);
     if (raw) {
       try {
-        const parsed = JSON.parse(raw, BufferJSON.reviver) as AuthenticationCreds;
+        const plain = decryptTenantSecret(vendorId, raw);
+        const parsed = JSON.parse(plain, BufferJSON.reviver) as AuthenticationCreds;
         if (parsed && parsed.noiseKey) {
           return parsed;
         }
@@ -166,13 +242,14 @@ async function loadCredsFromRedis(vendorId: string): Promise<AuthenticationCreds
       SELECT auth_creds FROM vendors WHERE id = ${vendorId}::uuid LIMIT 1
     `;
     if (rows[0]?.auth_creds) {
-      const parsed = JSON.parse(rows[0].auth_creds, BufferJSON.reviver) as AuthenticationCreds;
+      const plain = decryptTenantSecret(vendorId, rows[0].auth_creds);
+      const parsed = JSON.parse(plain, BufferJSON.reviver) as AuthenticationCreds;
       if (parsed && parsed.noiseKey) {
-        // Re-hydrate Redis cache
+        const encrypted = encryptTenantSecret(vendorId, plain);
         await redis.setex(
           `baileys:creds:${vendorId}`,
           60 * 60 * 24 * 30,
-          rows[0].auth_creds
+          encrypted
         ).catch(() => {});
         logger.info({ vendorId }, "[SessionManager] Successfully re-hydrated WhatsApp creds from PostgreSQL");
         return parsed;
@@ -188,18 +265,17 @@ async function loadCredsFromRedis(vendorId: string): Promise<AuthenticationCreds
 async function saveCredsToRedis(vendorId: string, creds: AuthenticationCreds): Promise<void> {
   return serializeVendorWrite(vendorId, async () => {
     const serialized = JSON.stringify(creds, BufferJSON.replacer);
+    const encrypted = encryptTenantSecret(vendorId, serialized);
 
-    // 1. Write to Redis (30-day TTL)
     await redis.setex(
       `baileys:creds:${vendorId}`,
       60 * 60 * 24 * 30,
-      serialized
+      encrypted
     ).catch(err => logger.warn({ err, vendorId }, "[SessionManager] Redis creds write failed"));
 
-    // 2. Write to PostgreSQL durable storage
     await sql`
       UPDATE vendors
-      SET auth_creds = ${serialized}, updated_at = now()
+      SET auth_creds = ${encrypted}, updated_at = now()
       WHERE id = ${vendorId}::uuid
     `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] PostgreSQL creds write failed"));
   });
@@ -288,25 +364,51 @@ function buildKeyStore(vendorId: string) {
           logger.warn({ err, vendorId }, "[SessionManager] Redis key pipeline failed");
         }
 
-        // 2. Persist to PostgreSQL durable storage in batches
+        // 2. Persist to PostgreSQL durable storage in UNNEST chunks of 200
         try {
+          const toUpsert: Array<{ type: string; id: string; data: string }> = [];
+          const toDelete: Array<{ type: string; id: string }> = [];
+
           for (const [type, entries] of Object.entries(data)) {
             for (const [id, value] of Object.entries(entries)) {
               if (value == null) {
-                await sql`
-                  DELETE FROM vendor_baileys_keys
-                  WHERE vendor_id = ${vendorId}::uuid AND key_type = ${type} AND key_id = ${id}
-                `.catch(() => {});
+                toDelete.push({ type, id });
               } else {
-                const serialized = JSON.stringify(value, BufferJSON.replacer);
-                await sql`
-                  INSERT INTO vendor_baileys_keys (vendor_id, key_type, key_id, key_data, updated_at)
-                  VALUES (${vendorId}::uuid, ${type}, ${id}, ${serialized}, now())
-                  ON CONFLICT (vendor_id, key_type, key_id)
-                  DO UPDATE SET key_data = ${serialized}, updated_at = now()
-                `.catch(() => {});
+                toUpsert.push({
+                  type,
+                  id,
+                  data: JSON.stringify(value, BufferJSON.replacer),
+                });
               }
             }
+          }
+
+          const CHUNK_SIZE = 200;
+          for (let i = 0; i < toDelete.length; i += CHUNK_SIZE) {
+            const chunk = toDelete.slice(i, i + CHUNK_SIZE);
+            const types = chunk.map((c) => c.type);
+            const ids = chunk.map((c) => c.id);
+            await sql`
+              DELETE FROM vendor_baileys_keys k
+              USING UNNEST(${types}::text[], ${ids}::text[]) AS d(k_type, k_id)
+              WHERE k.vendor_id = ${vendorId}::uuid
+                AND k.key_type = d.k_type
+                AND k.key_id = d.k_id
+            `.catch(() => {});
+          }
+
+          for (let i = 0; i < toUpsert.length; i += CHUNK_SIZE) {
+            const chunk = toUpsert.slice(i, i + CHUNK_SIZE);
+            const types = chunk.map((c) => c.type);
+            const ids = chunk.map((c) => c.id);
+            const datas = chunk.map((c) => c.data);
+            await sql`
+              INSERT INTO vendor_baileys_keys (vendor_id, key_type, key_id, key_data, updated_at)
+              SELECT ${vendorId}::uuid, u.k_type, u.k_id, u.k_data, now()
+              FROM UNNEST(${types}::text[], ${ids}::text[], ${datas}::text[]) AS u(k_type, k_id, k_data)
+              ON CONFLICT (vendor_id, key_type, key_id)
+              DO UPDATE SET key_data = EXCLUDED.key_data, updated_at = now()
+            `.catch(() => {});
           }
         } catch (err) {
           logger.warn({ err, vendorId }, "[SessionManager] PostgreSQL key write failed");
@@ -465,6 +567,17 @@ export async function createSession(vendorId: string, isPairing = false): Promis
     return sessions.get(vendorId)!;
   }
 
+  if (sessions.size >= MAX_SESSIONS_PER_WORKER && !isPairing) {
+    logger.warn({ vendorId, active: sessions.size, cap: MAX_SESSIONS_PER_WORKER }, "[SessionManager] Worker session cap reached");
+    return null;
+  }
+
+  const leaseOk = await acquireSessionLease(vendorId);
+  if (!leaseOk) {
+    logger.warn({ vendorId, workerId: WORKER_ID }, "[SessionManager] Session lease held by another worker — skipping duplicate start");
+    return null;
+  }
+
   clearReconnectTimer(vendorId);
 
   const isPairingWindow = (pairingActiveUntil.get(vendorId) ?? 0) > Date.now();
@@ -500,7 +613,8 @@ export async function createSession(vendorId: string, isPairing = false): Promis
     browser: ["Ubuntu", "Chrome", "22.04.4"],
     connectTimeoutMs: 60_000,
     keepAliveIntervalMs: 25_000,
-    markOnlineOnConnect: true,
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
     msgRetryCounterCache: globalRetryCounterCache,
     maxMsgRetryCount: 5,
     retryRequestDelayMs: 500,
@@ -535,8 +649,15 @@ export async function createSession(vendorId: string, isPairing = false): Promis
   });
 
   // ── Connection lifecycle ──────────────────────────────────────────────────
+  statusMessages.set(vendorId, effectiveIsPairing ? "Connecting to WhatsApp..." : "Resuming WhatsApp link...");
+
   sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect } = update;
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) {
+      lastQrCode.set(vendorId, qr);
+      statusMessages.set(vendorId, "Scan the QR code or enter your pairing code");
+    }
 
     if (connection === "close") {
       const boomError = lastDisconnect?.error as Boom | undefined;
@@ -600,13 +721,20 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         sock.end(undefined);
       } catch {}
 
-      // 1. FATAL STATES: 401 (logged out), 403 (banned/forbidden), 500 (bad session)
-      if (isLoggedOut || isForbidden || isBadSession) {
+      // 1. FATAL STATES: 401 (logged out), 403 (banned/forbidden), 500 (bad session),
+      //    or 405 pairing failure while unregistered
+      const isUnregistered405 = statusCode === 405 && !credsCache.get(vendorId)?.registered;
+      if (isLoggedOut || isForbidden || isBadSession || isUnregistered405) {
         pairingActiveUntil.delete(vendorId);
         pendingPairingRestart.delete(vendorId);
+        lastQrCode.delete(vendorId);
         credsCache.delete(vendorId);
         reconnectAttempts.delete(vendorId);
         consecutiveConflictCount.delete(vendorId);
+        statusMessages.set(
+          vendorId,
+          isUnregistered405 ? "Pairing expired. Request a new code to try again." : "WhatsApp unlinked."
+        );
 
         await redis.del(`baileys:creds:${vendorId}`).catch(() => {});
         const keys = await redis.keys(`baileys:keys:${vendorId}:*`).catch(() => []);
@@ -618,13 +746,15 @@ export async function createSession(vendorId: string, isPairing = false): Promis
 
         await sql`
           UPDATE vendors
-          SET session_status = 'logged_out', auth_creds = NULL, updated_at = now()
+          SET session_status = ${isUnregistered405 ? 'disconnected' : 'logged_out'}, auth_creds = NULL, updated_at = now()
           WHERE id = ${vendorId}::uuid
         `.catch(() => {});
 
-        await alertVendorReprovision(vendorId).catch(err =>
-          logger.warn({ err, vendorId }, "[SessionManager] alertVendorReprovision failed")
-        );
+        if (!isUnregistered405) {
+          await alertVendorReprovision(vendorId).catch(err =>
+            logger.warn({ err, vendorId }, "[SessionManager] alertVendorReprovision failed")
+          );
+        }
         return;
       }
 
@@ -632,6 +762,8 @@ export async function createSession(vendorId: string, isPairing = false): Promis
       if (isConnectionReplaced) {
         const conflicts = (consecutiveConflictCount.get(vendorId) ?? 0) + 1;
         consecutiveConflictCount.set(vendorId, conflicts);
+        lastQrCode.delete(vendorId);
+        statusMessages.set(vendorId, "WhatsApp opened on another linked slot (440).");
 
         await sql`
           UPDATE vendors
@@ -671,21 +803,24 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         WHERE id = ${vendorId}::uuid
       `.catch(() => {});
 
-      // 4. 515 (restartRequired) or Active Pairing Window: Reconnect immediately
+      // 4. 515 (restartRequired) or Active Pairing Window: Flush creds & reconnect cleanly
       const isPairingActive = (pairingActiveUntil.get(vendorId) ?? 0) > Date.now();
       if (isRestartRequired || isPairingActive) {
         if (!isPairingActive) {
           pendingPairingRestart.delete(vendorId);
         }
-        logger.info({ vendorId, isRestartRequired, isPairingActive }, "Restart required or pairing active — reconnecting immediately");
-        scheduleReconnect(vendorId, 250, true);
+        statusMessages.set(vendorId, "Handshake accepted (step 2/2)...");
+        await flushCreds(vendorId);
+        logger.info({ vendorId, isRestartRequired, isPairingActive }, "Restart required or pairing active — creds flushed, reconnecting immediately");
+        scheduleReconnect(vendorId, 400, true);
         return;
       }
 
-      // 5. TRANSIENT DISCONNECT (408, 428, network drop): Exponential Backoff
+      // 5. TRANSIENT DISCONNECT (408, 428, network drop): Jittered Exponential Backoff
+      stopSessionHeartbeat(vendorId);
       const attempts = reconnectAttempts.get(vendorId) ?? 0;
-      // Cap backoff at 60 seconds
-      const delayMs = Math.min(1000 * 2 ** attempts, 60_000);
+      const baseDelay = Math.min(1000 * 2 ** attempts, 60_000);
+      const delayMs = Math.round(baseDelay * (0.5 + Math.random() * 0.5));
       reconnectAttempts.set(vendorId, attempts + 1);
 
       if (attempts >= 10) {
@@ -705,7 +840,9 @@ export async function createSession(vendorId: string, isPairing = false): Promis
       consecutiveConflictCount.delete(vendorId);
       pairingActiveUntil.delete(vendorId);
       pendingPairingRestart.delete(vendorId);
+      lastQrCode.delete(vendorId);
       lastSessionError.delete(vendorId);
+      statusMessages.set(vendorId, "Connected");
       await redis.del(`baileys:last_error:${vendorId}`).catch(() => {});
       reconnectAttempts.set(vendorId, 0);
 
@@ -716,17 +853,39 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         logger.info({ vendorId, merchantId: vendorCfg.merchant_id }, "Mapped merchantId to vendor session");
       }
 
+      startSessionHeartbeat(vendorId, vendorCfg?.merchant_id);
+
       await sql`
         UPDATE vendors SET session_status = 'connected', last_error = NULL, updated_at = now()
         WHERE id = ${vendorId}::uuid
       `.catch(err => logger.warn({ err }, "[SessionManager] Non-critical DB update failed"));
+      if (vendorCfg?.merchant_id) {
+        await sql`
+          INSERT INTO whatsapp_sessions (vendor_id, merchant_id, channel_type, state, owner_worker_id, connected_at, last_heartbeat_at)
+          VALUES (${vendorId}::uuid, ${vendorCfg.merchant_id}::uuid, 'baileys', 'connected', ${WORKER_ID}, NOW(), NOW())
+          ON CONFLICT (vendor_id) DO UPDATE SET
+            state = 'connected', owner_worker_id = ${WORKER_ID}, last_heartbeat_at = NOW(), updated_at = NOW()
+        `.catch(() => {});
+      }
       logger.info({ vendorId }, "Baileys session connected successfully");
 
-      // Onboarding welcome notification
-      const lockKey = `vendor:${vendorId}:onboarding_cooldown`;
-      const isCooldown = await redis.get(lockKey);
+      // Durable one-time welcome notification (Part 4: sent ONCE ever, never repeated on reconnect)
+      const welcomeRedisKey = `vendor:${vendorId}:welcome_sent_v1`;
+      let shouldSendWelcome = false;
+      try {
+        const claimed = await sql<{ vendor_id: string }[]>`
+          UPDATE whatsapp_sessions
+          SET welcome_sent_at = NOW()
+          WHERE vendor_id = ${vendorId}::uuid AND welcome_sent_at IS NULL
+          RETURNING vendor_id
+        `;
+        shouldSendWelcome = claimed.length > 0;
+      } catch {
+        const nx = await redis.set(welcomeRedisKey, "1", "NX").catch(() => null);
+        shouldSendWelcome = Boolean(nx);
+      }
 
-      if (!isCooldown) {
+      if (shouldSendWelcome) {
         let targetPhone = vendorCfg?.personal_number || "";
         let ownerName = "";
         let businessName = "your store";
@@ -749,19 +908,7 @@ export async function createSession(vendorId: string, isPairing = false): Promis
           } catch {}
         }
         const greetingName = ownerName || businessName;
-
-        const welcomeText =
-          `👋 Hello ${greetingName}! I am Biblio, your autonomous commerce assistant.\n\n` +
-          `Your WhatsApp is now linked and active. Here is how I work for you 24/7:\n\n` +
-          `1. 🛍️ Automated Sales & Negotiation: When buyers message your business line, I handle inquiries, check product stock, and negotiate discounts up to your approved limits.\n` +
-          `2. 💳 Instant Zero-Deduction Settlements: For every order, I generate a Providus Virtual Account Number (VAN). Customers pay, and funds settle directly into your bank account with zero deductions.\n` +
-          `3. ⚡ Store Command Center: You can chat with me right here anytime to manage your store.\n\n` +
-          `Try texting me any of these commands right now:\n` +
-          `• "Show my settlement account"\n` +
-          `• "Show recent customer inquiries"\n` +
-          `• "Add product: [Product Name] [Price]"\n` +
-          `• "Generate WhatsApp status post"\n\n` +
-          `I am live and ready to take sales!`;
+        const welcomeText = formatWelcomeMessage(greetingName);
 
         let targetJid = "";
         if (targetPhone) {
@@ -777,8 +924,8 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         if (targetJid) {
           try {
             await sock.sendMessage(targetJid, { text: welcomeText });
-            await redis.setex(lockKey, 300, "1");
-            logger.info({ vendorId, targetJid }, "Sent Biblio Agent onboarding message to vendor");
+            await redis.set(welcomeRedisKey, "1").catch(() => {});
+            logger.info({ vendorId, targetJid }, "Sent one-time Biblo WhatsApp welcome message to vendor");
 
             const merchantId = vendorCfg?.merchant_id;
             if (merchantId) {
@@ -830,22 +977,40 @@ export async function createSession(vendorId: string, isPairing = false): Promis
 
   // ── Inbound Message Handling & Deduplication ───────────────────────────────
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
+    if (type !== "notify" && type !== "append") return;
+
+    const MAX_APPEND_AGE_MS = 30 * 60 * 1000;
 
     for (const msg of messages) {
       if (!msg.message) continue;
 
+      const remoteJid = msg.key.remoteJid || "";
+      if (
+        !remoteJid ||
+        remoteJid.endsWith("@g.us") ||
+        remoteJid === "status@broadcast" ||
+        remoteJid.endsWith("@newsletter") ||
+        remoteJid.endsWith("@broadcast")
+      ) {
+        continue;
+      }
+
+      // On history 'append' bursts during reconnects, only process messages from the last 30 mins
+      if (type === "append") {
+        const tsMs = Number(msg.messageTimestamp || 0) * 1000;
+        if (!tsMs || Date.now() - tsMs > MAX_APPEND_AGE_MS) {
+          continue;
+        }
+      }
+
       // Vendor manual reply detection
       if (msg.key.fromMe) {
-        const remoteJid = msg.key.remoteJid;
-        if (remoteJid && !remoteJid.endsWith("@g.us") && remoteJid !== "status@broadcast") {
-          await redis.set(`presence:vendor:${vendorId}:chat:${remoteJid}`, "replied", "EX", 600);
-          await redis.set(`presence:vendor:${vendorId}:last_manual_reply`, Date.now().toString());
-          logger.info(
-            { vendorId, remoteJid },
-            "[SessionManager] Vendor manually replied in chat — Biblio silenced for 10 mins."
-          );
-        }
+        await redis.set(`presence:vendor:${vendorId}:chat:${remoteJid}`, "replied", "EX", 600);
+        await redis.set(`presence:vendor:${vendorId}:last_manual_reply`, Date.now().toString());
+        logger.info(
+          { vendorId, remoteJid },
+          "[SessionManager] Vendor manually replied in chat — Biblio silenced for 10 mins."
+        );
       }
 
       // Cache message content for getMessage() retry handling
@@ -882,6 +1047,8 @@ export async function createSession(vendorId: string, isPairing = false): Promis
 
 export interface PairResult {
   code: string;
+  qr?: string | null;
+  statusMessage?: string | null;
   vendorId: string;
   merchantId: string;
 }
@@ -975,11 +1142,69 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
     pendingPairingRestart.add(effectiveVendorId);
     logger.info({ vendorId: effectiveVendorId, phone: normalised }, "Requesting pairing code from WhatsApp servers");
     const code = await sock.requestPairingCode(normalised);
+    statusMessages.set(effectiveVendorId, "Code ready — enter it on WhatsApp Linked Devices");
     logger.info({ vendorId: effectiveVendorId, code }, "Pairing code issued successfully");
-    return { code, vendorId: effectiveVendorId, merchantId: vendor.merchant_id };
+    return {
+      code,
+      qr: lastQrCode.get(effectiveVendorId) ?? null,
+      statusMessage: statusMessages.get(effectiveVendorId) ?? null,
+      vendorId: effectiveVendorId,
+      merchantId: vendor.merchant_id,
+    };
   }
 
-  return { code: "already_registered", vendorId: effectiveVendorId, merchantId: vendor.merchant_id };
+  return {
+    code: "already_registered",
+    qr: null,
+    statusMessage: "Connected",
+    vendorId: effectiveVendorId,
+    merchantId: vendor.merchant_id,
+  };
+}
+
+/**
+ * Cleanly disconnect and clear WhatsApp auth session for a vendor or merchant.
+ */
+export async function disconnectVendorSession(idOrMerchantId: string): Promise<void> {
+  const vendor = await loadVendorConfig(idOrMerchantId).catch(() => null);
+  const vendorId = vendor?.id || idOrMerchantId;
+
+  clearReconnectTimer(vendorId);
+  pairingActiveUntil.delete(vendorId);
+  pendingPairingRestart.delete(vendorId);
+  lastQrCode.delete(vendorId);
+  lastSessionError.delete(vendorId);
+  consecutiveConflictCount.delete(vendorId);
+  credsCache.delete(vendorId);
+  statusMessages.set(vendorId, "Disconnected");
+
+  const sock = sessions.get(vendorId);
+  if (sock) {
+    try {
+      await sock.logout().catch(() => {});
+      sock.ev.removeAllListeners("connection.update");
+      sock.ev.removeAllListeners("creds.update");
+      sock.ev.removeAllListeners("messages.upsert");
+      sock.ev.removeAllListeners("presence.update");
+      sock.end(undefined);
+    } catch {}
+    sessions.delete(vendorId);
+  }
+  if (vendor?.merchant_id) {
+    merchantToVendor.delete(vendor.merchant_id);
+  }
+
+  await redis.del(`baileys:creds:${vendorId}`).catch(() => {});
+  await redis.del(`baileys:last_error:${vendorId}`).catch(() => {});
+  const keys = await redis.keys(`baileys:keys:${vendorId}:*`).catch(() => []);
+  if (keys.length > 0) await redis.del(...keys).catch(() => {});
+
+  await sql`DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vendorId}::uuid`.catch(() => {});
+  await sql`
+    UPDATE vendors
+    SET session_status = 'logged_out', auth_creds = NULL, last_error = NULL, updated_at = now()
+    WHERE id = ${vendorId}::uuid OR merchant_id = ${idOrMerchantId}::uuid
+  `.catch(() => {});
 }
 
 // ─── Public accessors ─────────────────────────────────────────────────────────
@@ -988,7 +1213,6 @@ export function getSession(id: string): WASocket | undefined {
   if (sessions.has(id)) return sessions.get(id);
   const mappedVendorId = merchantToVendor.get(id);
   if (mappedVendorId && sessions.has(mappedVendorId)) return sessions.get(mappedVendorId);
-  if (sessions.size === 1) return [...sessions.values()][0];
   return undefined;
 }
 
@@ -1007,11 +1231,17 @@ export async function getSessionStatus(vendorId: string) {
     SELECT session_status, last_error FROM vendors WHERE id = ${vendorId}::uuid OR merchant_id = ${vendorId}::uuid LIMIT 1
   `.catch(() => []);
 
+  const dbStatus = rows[0]?.session_status ?? (active ? "connected" : "unknown");
+  const isConnected = dbStatus === "connected" || (active && !isPairing && dbStatus !== "logged_out" && dbStatus !== "conflict");
+
   return {
     vendorId,
+    connected: isConnected,
     inMemory: active,
-    dbStatus: rows[0]?.session_status ?? (active ? "connected" : "unknown"),
+    dbStatus,
     isPairing,
+    qr: isPairing ? (lastQrCode.get(vendorId) ?? null) : null,
+    statusMessage: statusMessages.get(vendorId) ?? (isConnected ? "Connected" : isPairing ? "Waiting for link..." : null),
     lastError: lastError || rows[0]?.last_error || null,
   };
 }

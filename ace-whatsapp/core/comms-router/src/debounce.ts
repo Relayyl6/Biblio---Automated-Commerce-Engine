@@ -43,7 +43,7 @@ import { identityEngine } from "@ace/shared/identity-resolution/index.js";
 const DEBOUNCE_MS = Number(process.env.DEBOUNCE_MS ?? 5_000); // 5s default — tune per merchant
 
 const defaultConnection = {
-  connection: { host: redis.options.host || "127.0.0.1", port: redis.options.port || 6381, maxRetriesPerRequest: null }
+  connection: { ...redis.options, maxRetriesPerRequest: null }
 };
 
 export const turnQueue = new Queue<{ customerId: string; merchantId: string }>(
@@ -212,13 +212,23 @@ export async function shouldBiblioTakeTurn(
       return { proceed: false, reason: "global_killswitch_active" };
     }
 
-    // 6. Live Barge-In (Layer 2 Veto: Vendor Typing or Recent Manual Reply)
-    const vendorPresence = await redis.get(`presence:vendor:${resolvedId}:chat:${customerId}`);
+    // 6. Live Barge-In (Layer 2 Veto: Vendor Typing or Recent Manual Reply — 5m window)
+    const [humanOverride, vendorPresence, globalVendorPresence] = await Promise.all([
+      redis.get(`human_override:${customerId}`),
+      redis.get(`presence:vendor:${resolvedId}:chat:${customerId}`),
+      redis.get(`presence:vendor:${resolvedId}:global`),
+    ]);
+    if (humanOverride) {
+      return { proceed: false, reason: "human_override_active" };
+    }
     if (vendorPresence === "typing" || vendorPresence === "recording") {
       return { proceed: false, reason: "vendor_typing_in_chat" };
     }
     if (vendorPresence === "replied") {
       return { proceed: false, reason: "vendor_recently_replied" };
+    }
+    if (globalVendorPresence === "active") {
+      return { proceed: false, reason: "vendor_chat_active_5m_window" };
     }
 
     // 7. Read Grace Window Check
@@ -467,9 +477,17 @@ async function loadOrderState(customerId: string, merchantId: string): Promise<O
   `.catch(() => []);
   return rows[0]?.state ?? { status: "no_order" };
 }
-biblioWorker.on("error", (err) => logger.error("[BiblioWorker] Redis error:", err));
+let lastWorkerRedisErr = 0;
+function logWorkerRedisError(label: string, err: Error) {
+  const now = Date.now();
+  if (now - lastWorkerRedisErr > 60_000) {
+    lastWorkerRedisErr = now;
+    logger.warn(`[${label}] Redis connection notice: ${err.message}`);
+  }
+}
+biblioWorker.on("error", (err) => logWorkerRedisError("BiblioWorker", err));
 biblioWorker.on("failed", (job, err) => logger.error(`[BiblioWorker] Job ${job?.id} failed:`, err));
 
-turnWorker.on("error", (err) => logger.error("[TurnWorker] Redis error:", err));
+turnWorker.on("error", (err) => logWorkerRedisError("TurnWorker", err));
 turnWorker.on("failed", (job, err) => logger.error(`[TurnWorker] Job ${job?.id} failed:`, err));
 

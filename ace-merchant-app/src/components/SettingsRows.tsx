@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, Switch, Pressable, TextInput } from 'react-native';
+import { View, Text, Switch, Pressable, TextInput, type KeyboardTypeOptions } from 'react-native';
 import { useColorScheme } from 'nativewind';
 import { ChevronRight, LucideIcon } from 'lucide-react-native';
 import Animated, { FadeInDown } from 'react-native-reanimated';
@@ -72,7 +72,7 @@ export function ToggleRow({
         <Text style={{ color: c.textPrimary }} className="font-semibold text-base mb-1">
           {title}
         </Text>
-        <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed">
+        <Text style={{ color: c.textSecondary }} className="text-[13px] leading-relaxed">
           {subtitle}
         </Text>
       </View>
@@ -98,6 +98,9 @@ export function InputRow({
   onChangeText,
   placeholder,
   prefix = '',
+  keyboardType = 'numeric',
+  autoCapitalize = 'none',
+  autoCorrect = false,
   isLast = false,
 }: {
   title: string;
@@ -106,6 +109,9 @@ export function InputRow({
   onChangeText: (t: string) => void;
   placeholder?: string;
   prefix?: string;
+  keyboardType?: KeyboardTypeOptions;
+  autoCapitalize?: 'none' | 'sentences' | 'words' | 'characters';
+  autoCorrect?: boolean;
   isLast?: boolean;
 }) {
   const c = useThemeColors();
@@ -115,7 +121,7 @@ export function InputRow({
         <Text style={{ color: c.textPrimary }} className="font-semibold text-base mb-1">
           {title}
         </Text>
-        <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed">
+        <Text style={{ color: c.textSecondary }} className="text-[13px] leading-relaxed">
           {subtitle}
         </Text>
       </View>
@@ -143,7 +149,9 @@ export function InputRow({
           onChangeText={onChangeText}
           placeholder={placeholder}
           placeholderTextColor={c.textTertiary}
-          keyboardType="numeric"
+          keyboardType={keyboardType}
+          autoCapitalize={autoCapitalize}
+          autoCorrect={autoCorrect}
         />
       </View>
     </View>
@@ -177,7 +185,7 @@ export function NavigationRow({
         <Text style={{ color: c.textPrimary }} className="font-semibold text-base mb-0.5">
           {title}
         </Text>
-        <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed">
+        <Text style={{ color: c.textSecondary }} className="text-[13px] leading-relaxed">
           {subtitle}
         </Text>
       </View>

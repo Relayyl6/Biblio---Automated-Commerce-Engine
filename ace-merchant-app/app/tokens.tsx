@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Pressable, TextInput, Modal, Alert } from 'react-native';
+import { View, Text, ScrollView, Pressable, TextInput, Modal, RefreshControl } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useColorScheme } from 'nativewind';
 import {
@@ -33,7 +33,7 @@ const TOP_UP_TIERS = [
   { naira: 25000, tokens: 250000, label: 'Enterprise' },
 ];
 
-export default function TokensScreen() {
+export default function TokensScreen({ isTab = false }: { isTab?: boolean }) {
   const router = useRouter();
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
@@ -41,7 +41,7 @@ export default function TokensScreen() {
   const merchantId = useAuthStore(state => state.merchantId);
   const alert = useAlert();
 
-  const { data: tokenData, isLoading, isError, error, refetch } = useTokens(merchantId || '');
+  const { data: tokenData, isLoading, isError, error, refetch, isRefetching } = useTokens(merchantId || '');
   const updateCapsMutation = useUpdateSpendCaps();
   const topUpMutation = useTopUpTokens();
 
@@ -139,18 +139,33 @@ export default function TokensScreen() {
     <View style={{ backgroundColor: c.bg }} className="flex-1">
       <ScreenHeader
         title="Token & Compute Ledger"
+        onBack={isTab ? () => router.navigate('/(tabs)' as any) : undefined}
         rightAction={
           <Pressable
             onPress={handleOpenCaps}
             style={{ backgroundColor: c.surface, borderColor: c.border, ...shadows.sm }}
-            className="w-10 h-10 rounded-full border items-center justify-center active:opacity-70"
+            className="w-11 h-11 rounded-full border items-center justify-center active:opacity-70"
+            accessibilityLabel="Adjust spend caps"
           >
             <Sliders size={18} color={c.textPrimary} />
           </Pressable>
         }
       />
 
-      <ScrollView className="flex-1 px-4" contentContainerStyle={{ paddingBottom: 120 }}>
+      <ScrollView
+        className="flex-1 px-4"
+        contentContainerStyle={{ paddingBottom: 120 }}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefetching}
+            onRefresh={() => {
+              refetch();
+            }}
+            tintColor={c.accent}
+            colors={[c.accent]}
+          />
+        }
+      >
         {/* Connection or Query Error Banner */}
         {isError && (
           <View style={{ backgroundColor: c.dangerSoft, borderColor: c.danger }} className="p-4 rounded-2xl border mb-4 flex-row items-center justify-between">

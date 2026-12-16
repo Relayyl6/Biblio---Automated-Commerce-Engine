@@ -47,7 +47,7 @@ const autonomousTaskHandlers: Record<string, (merchantId: string, args: any) => 
   },
 };
 
-export const toolHandlers: Record<string, (merchantId: string, args: any) => Promise<any>> = {
+const rawToolHandlers: Record<string, (merchantId: string, args: any) => Promise<any>> = {
   ...analyticsHandlers,
   ...bookingHandlers,
   ...crmHandlers,
@@ -62,3 +62,36 @@ export const toolHandlers: Record<string, (merchantId: string, args: any) => Pro
   ...autonomousTaskHandlers,
   ...watchTaskHandlers,
 };
+
+export const BLOCKED_AGENT_FINANCIAL_TOOLS = new Set([
+  'verify_payment_receipt',
+  'refund_customer',
+  'cancel_order',
+  'resolve_dispute',
+  'create_subaccount',
+  'generate_api_key',
+  'request_payout',
+  'log_cash_payment',
+  'flag_fraudulent_order',
+  'dispatch_rider',
+  'mark_order_shipped',
+]);
+
+export const toolHandlers: Record<string, (merchantId: string, args: any) => Promise<any>> = Object.fromEntries(
+  Object.entries(rawToolHandlers).map(([name, fn]) => {
+    if (BLOCKED_AGENT_FINANCIAL_TOOLS.has(name)) {
+      return [
+        name,
+        async (merchantId: string) => {
+          logger.warn(`[SecurityGate] Blocked unsafe AI tool call '${name}' for merchant ${merchantId}`);
+          return {
+            ok: false,
+            success: false,
+            error: `Tool '${name}' is blocked for autonomous AI execution. Use the authenticated dashboard or webhook flow.`,
+          };
+        },
+      ];
+    }
+    return [name, fn];
+  }),
+);

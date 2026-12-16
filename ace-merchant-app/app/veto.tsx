@@ -220,9 +220,9 @@ export default function VetoPowerScreen() {
           <View>
             {actions.length === 0 ? (
               <EmptyState
-                icon={CheckCircle2}
-                title="Hold queue is clear"
-                subtitle="All autonomous actions are within safety guardrails. When high-value discounts or uncertain chats require approval, they show up here."
+                beanState="gotIt"
+                title="All handled"
+                subtitle="Every reply and price stayed within your rules. Anything I hold for your call will show up here."
               />
             ) : (
               actions.map((item, idx) => (

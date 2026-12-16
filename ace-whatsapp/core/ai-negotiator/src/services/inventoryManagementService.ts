@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import Groq from 'groq-sdk';
 import { loadNegotiatorEnv } from '@ace/shared/env.js';
 import { WatchTaskService } from './watchTaskService.js';
+import { meterGroqChatCompletion } from '../../../../../shared/ai-sdk/metering.js';
 
 const env = loadNegotiatorEnv();
 const groq = new Groq({ apiKey: env.GROQ_API_KEY || process.env.GROQ_API_KEY || '' });
@@ -614,12 +615,15 @@ Extract structured JSON strictly with:
 
     let extracted: any = {};
     try {
-      const completion = await groq.chat.completions.create({
-        model: GROQ_MODEL,
-        messages: [{ role: 'system', content: systemPrompt }],
-        response_format: { type: 'json_object' },
-        temperature: 0.1,
-      });
+      const completion = await meterGroqChatCompletion(
+        { merchantId, feature: 'inventory_extract' },
+        () => groq.chat.completions.create({
+          model: GROQ_MODEL,
+          messages: [{ role: 'system', content: systemPrompt }],
+          response_format: { type: 'json_object' },
+          temperature: 0.1,
+        }),
+      );
       extracted = JSON.parse(completion.choices[0]?.message?.content || '{}');
     } catch {
       extracted = {
@@ -700,12 +704,15 @@ Extract structured JSON strictly with:
       const prodCat = category || pRows[0]?.category || 'General';
 
       const prompt = `Write a compelling 2-sentence Nigerian social commerce description and 4 tags for product: ${prodName} (Category: ${prodCat}). Return JSON: {"description": "...", "tags": ["tag1", "tag2"]}`;
-      const completion = await groq.chat.completions.create({
-        model: GROQ_MODEL,
-        messages: [{ role: 'system', content: prompt }],
-        response_format: { type: 'json_object' },
-        temperature: 0.3,
-      });
+      const completion = await meterGroqChatCompletion(
+        { merchantId, feature: 'inventory_description_enrichment' },
+        () => groq.chat.completions.create({
+          model: GROQ_MODEL,
+          messages: [{ role: 'system', content: prompt }],
+          response_format: { type: 'json_object' },
+          temperature: 0.3,
+        }),
+      );
 
       const parsed = JSON.parse(completion.choices[0]?.message?.content || '{}');
       return {

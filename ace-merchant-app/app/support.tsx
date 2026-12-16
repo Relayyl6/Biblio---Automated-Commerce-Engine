@@ -15,6 +15,7 @@ import { useColorScheme } from 'nativewind';
 import { useRouter } from 'expo-router';
 import { useAlert } from '../src/store/alertStore';
 import { useAuthStore } from '../src/store/authStore';
+import { API_URL } from '../src/api/client';
 import {
   Mail,
   PhoneCall,
@@ -530,10 +531,7 @@ export default function SupportScreen() {
             iconBg="#10B9811A"
             title="Privacy Policy"
             subtitle="NDPA 2023 & statutory data disclosures"
-            onPress={() => {
-              const base = process.env.EXPO_PUBLIC_API_URL || 'http://192.168.100.75:3004';
-              Linking.openURL(`${base}/legal/privacy`);
-            }}
+            onPress={() => Linking.openURL(`${API_URL}/legal/privacy`)}
             c={c}
           />
           <ContactRow
@@ -541,10 +539,7 @@ export default function SupportScreen() {
             iconBg="#3B82F61A"
             title="Terms of Service"
             subtitle="Commercial AI dataset licensing, 6-Layer Veto & acceptable use"
-            onPress={() => {
-              const base = process.env.EXPO_PUBLIC_API_URL || 'http://192.168.100.75:3004';
-              Linking.openURL(`${base}/legal/terms`);
-            }}
+            onPress={() => Linking.openURL(`${API_URL}/legal/terms`)}
             c={c}
           />
           <ContactRow
@@ -552,10 +547,7 @@ export default function SupportScreen() {
             iconBg="#EF44441A"
             title="Account & Data Deletion"
             subtitle="Public deletion form (App Store 5.1.1(v))"
-            onPress={() => {
-              const base = process.env.EXPO_PUBLIC_API_URL || 'http://192.168.100.75:3004';
-              Linking.openURL(`${base}/legal/deletion`);
-            }}
+            onPress={() => Linking.openURL(`${API_URL}/legal/deletion`)}
             last
             c={c}
           />

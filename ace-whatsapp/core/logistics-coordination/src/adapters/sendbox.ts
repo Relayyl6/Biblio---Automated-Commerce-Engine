@@ -1,5 +1,6 @@
 import { LogisticsProvider, OrderPayload, DispatchResult, TrackingUpdate } from '../types.js';
 import { getMerchantApiKey } from '@ace/shared/integrations/credentials.js';
+import { verifyHmacSha256Signature } from '../verifyHmacSignature.js';
 
 export class SendboxAdapter implements LogisticsProvider {
   private explicitApiKey?: string;
@@ -87,7 +88,8 @@ export class SendboxAdapter implements LogisticsProvider {
   }
 
   verifyWebhook(signature: string, payload: any): boolean {
-    return true; 
+    const secret = process.env.SENDBOX_WEBHOOK_SECRET || process.env.LOGISTICS_WEBHOOK_SECRET;
+    return verifyHmacSha256Signature(secret, signature, payload);
   }
 
   parseWebhook(payload: any): TrackingUpdate | null {

@@ -306,8 +306,31 @@ function extractMessages(body: unknown): InboundMessage[] {
 // ─── Vendor SMS Webhook (Communiqué Engine) ──────────────────────────────────
 import { vendorCommunique } from "../../comms-router/src/vendorCommunique.js";
 
-app.post("/sms/webhook", async (req, reply) => {
-  const b = req.body as { from: string; text: string };
+app.post("/sms/webhook", { config: { rawBody: true } }, async (req, reply) => {
+  const signature = req.headers["africastalking-signature"] as string | undefined;
+  const apiKey = process.env.AT_API_KEY?.trim();
+  const rawStr = typeof req.rawBody === "string"
+    ? req.rawBody
+    : Buffer.isBuffer(req.rawBody)
+    ? req.rawBody.toString("utf8")
+    : JSON.stringify(req.body || {});
+
+  let signatureValid = false;
+  if (apiKey && signature) {
+    const expected = crypto.createHmac("sha256", apiKey).update(rawStr).digest("hex");
+    const a = Buffer.from(signature.trim(), "utf8");
+    const b = Buffer.from(expected, "utf8");
+    signatureValid = a.length === b.length && crypto.timingSafeEqual(a, b);
+  } else if (!apiKey && process.env.NODE_ENV !== "production" && process.env.ALLOW_UNSIGNED_DEV_WEBHOOKS === "true") {
+    signatureValid = true;
+  }
+
+  if (!signatureValid) {
+    app.log.warn("Rejected unsigned or invalid /sms/webhook request");
+    return reply.code(401).send({ error: "Unauthorized: invalid signature" });
+  }
+
+  const b = (req.body || {}) as { from?: string; text?: string };
   if (!b.from || !b.text) return reply.send({ ok: false });
 
   const rows = await sql<{ id: string }[]>`

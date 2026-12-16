@@ -1,5 +1,6 @@
-import { sql, redis } from "@ace/shared/clients";
+import { sql, redis, jsonb } from "@ace/shared/clients";
 import { logger } from "@ace/shared/logger.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
 import crypto from "crypto";
 import { FinanceSettlementService } from "../services/financeSettlementService.js";
 
@@ -101,20 +102,69 @@ export const financeTools = [
     "type": "function",
     "function": {
       "name": "generate_invoice",
-      "description": "Create and send a PDF invoice",
+      "description": "Create and send a visual PNG invoice or requested-service card image to the customer instead of plain text",
       "parameters": {
         "type": "object",
         "properties": {
           "customerId": {
             "type": "string"
           },
+          "customerName": {
+            "type": "string"
+          },
+          "serviceTitle": {
+            "type": "string"
+          },
+          "shippingFee": {
+            "type": "number"
+          },
+          "documentType": {
+            "type": "string",
+            "enum": ["invoice", "service_request"]
+          },
           "items": {
-            "type": "array"
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "quantity": { "type": "number" },
+                "price": { "type": "number" },
+                "unitPrice": { "type": "number" }
+              }
+            }
           }
         },
         "required": [
           "customerId"
         ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "generate_receipt",
+      "description": "Create and send a visual PNG payment receipt image for a confirmed order",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "orderId": { "type": "string" },
+          "customerId": { "type": "string" },
+          "amount": { "type": "number" },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "quantity": { "type": "number" },
+                "price": { "type": "number" }
+              }
+            }
+          }
+        },
+        "required": ["customerId", "amount"]
       }
     }
   },
@@ -344,30 +394,68 @@ export const financeHandlers: Record<string, (merchantId: string, args: any) => 
     }
   },
   generate_invoice: async (merchantId: string, args: any) => {
-    if (!args.customerId) return "Customer ID required.";
-    // 1. Generate Invoice Number
-    const invoiceNo = 'INV-' + Date.now().toString().slice(-6);
-    let total = 0;
-    const items = Array.isArray(args.items) ? args.items : [];
-    for (const item of items) {
-      const p = Number(item.price || 0);
-      const q = Number(item.quantity || 1);
-      if (Number.isFinite(p) && Number.isFinite(q)) {
-        total += Math.round(p * q);
-      }
+    if (!args.customerId && !args.customerPhone) return "Customer ID or phone is required.";
+    const items = (Array.isArray(args.items) ? args.items : []).map((it: any) => ({
+      name: String(it.name || args.serviceTitle || "Requested Item / Service"),
+      quantity: Number(it.quantity || 1),
+      unitPrice: Number(it.unitPrice ?? it.price ?? 0),
+    }));
+
+    const inv = await FinanceSettlementService.generateInvoice({
+      merchantId,
+      customerName: String(args.customerName || args.customerId || "Customer"),
+      customerPhone: String(args.customerPhone || args.customerId || ""),
+      items,
+      shippingFee: args.shippingFee !== undefined ? Number(args.shippingFee) : 0,
+      vatRatePercent: args.vatRatePercent !== undefined ? Number(args.vatRatePercent) : 0,
+      documentType: args.documentType === "service_request" ? "service_request" : "invoice",
+      serviceTitle: args.serviceTitle ? String(args.serviceTitle) : undefined,
+      sendToCustomer: args.sendToCustomer !== false,
+    });
+
+    return {
+      ok: true,
+      invoiceNumber: inv.invoiceNumber,
+      totalAmount: inv.totalAmount,
+      imageUrl: inv.imageUrl,
+      localPath: inv.localPath,
+      paymentLink: inv.paymentLink,
+      message: `Visual PNG ${args.documentType === "service_request" ? "service request card" : "invoice"} ${inv.invoiceNumber} generated for ₦${inv.totalAmount.toLocaleString("en-NG")}. Image URL: ${inv.imageUrl}`,
+    };
+  },
+  generate_receipt: async (merchantId: string, args: any) => {
+    const amount = Number(args.amount || 0);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return "A positive payment amount is required to issue a receipt image.";
     }
-    
-    // 2. Store in DB
-    const res = await sql`
-        INSERT INTO invoices (merchant_id, customer_id, invoice_number, total_amount, status, due_date)
-        VALUES (${merchantId}::uuid, ${args.customerId}, ${invoiceNo}, ${total}, 'unpaid', now() + INTERVAL '7 days')
-        RETURNING id
-    `.catch(() => [{ id: crypto.randomUUID() }]);
-    
-    // 3. Trigger PDF Generation Job
-    await redis.lpush('jobs:pdf_generation', JSON.stringify({ invoiceId: res[0].id })).catch(() => {});
-    
-    return `Invoice ${invoiceNo} generated for ₦${total.toLocaleString()}. PDF generation queued.`;
+    const orderId = String(args.orderId || crypto.randomUUID());
+    const items = (Array.isArray(args.items) && args.items.length > 0
+      ? args.items
+      : [{ name: args.serviceTitle || "Confirmed Order", quantity: 1, price: amount }]
+    ).map((it: any) => ({
+      name: String(it.name || "Order Item"),
+      quantity: Number(it.quantity || 1),
+      unitPriceNgn: Number(it.unitPrice ?? it.price ?? amount),
+    }));
+
+    const receipt = await FinanceSettlementService.generateReceiptImage({
+      merchantId,
+      orderId,
+      customerPhoneOrName: String(args.customerId || args.customerName || "Customer"),
+      items,
+      amountPaidNgn: amount,
+      sendToCustomer: args.sendToCustomer !== false,
+    });
+
+    return {
+      ok: true,
+      receiptNumber: receipt.receiptNumber,
+      orderId,
+      amountPaidNgn: amount,
+      imageUrl: receipt.imageUrl,
+      localPath: receipt.localPath,
+      message: `Visual PNG receipt ${receipt.receiptNumber} generated for ₦${amount.toLocaleString("en-NG")}. Image URL: ${receipt.imageUrl}`,
+    };
   },
   refund_customer: async (merchantId: string, args: any) => {
     try {
@@ -440,17 +528,11 @@ export const financeHandlers: Record<string, (merchantId: string, args: any) => 
       }
       await sql`
         UPDATE merchants
-        SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{tax_rate}', ${rate}::jsonb),
+        SET tax_rate_percent = ${rate},
+            metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{tax_rate}', ${jsonb(rate)}),
             updated_at = NOW()
         WHERE id = ${merchantId}::uuid
-      `.catch(async () => {
-        await sql`
-          UPDATE merchants
-          SET business_policies = CONCAT(COALESCE(business_policies, ''), ' [VAT Rate: ', ${rate}::text, '%]'),
-              updated_at = NOW()
-          WHERE id = ${merchantId}::uuid
-        `;
-      });
+      `;
       return `Store VAT / Sales Tax rate configured to ${rate}%. Applied to applicable customer checkouts.`;
     } catch (e: any) {
       logger.error("[set_tax_rate error]", e);
@@ -733,30 +815,67 @@ ${breakdowns.slice(0, 5).join('\n')}`;
 
   set_settlement_account: async (merchantId: string, args: any) => {
     try {
-      const bankName = args.bankName || args.bank_name;
-      const accountNumber = args.accountNumber || args.account_number;
-      const accountName = args.accountName || args.account_name || '';
+      const bankNameInput = args.bankName || args.bank_name;
+      const accountNumberInput = args.accountNumber || args.account_number;
+      const accountNameInput = args.accountName || args.account_name;
 
-      if (!bankName || !accountNumber) {
-        return "Please provide both the bank name and the 10-digit account number to set up your Providus VAN settlement account.";
+      const existingRows = await sql<{ bank_details: any; bank_account_number: string | null }[]>`
+        SELECT bank_details, bank_account_number
+        FROM merchants
+        WHERE id = ${merchantId}::uuid
+        LIMIT 1
+      `;
+      if (existingRows.length === 0) {
+        return "Merchant account not found.";
+      }
+      let existingBank: any = {};
+      if (typeof existingRows[0]?.bank_details === "string") {
+        try { existingBank = JSON.parse(existingRows[0].bank_details); } catch { existingBank = {}; }
+      } else if (existingRows[0]?.bank_details && typeof existingRows[0].bank_details === "object") {
+        existingBank = existingRows[0].bank_details;
+      }
+
+      const resolvedBankName = String(bankNameInput ?? existingBank.bankName ?? existingBank.bank_name ?? '').trim();
+      const rawAccountNumber = accountNumberInput ?? existingBank.accountNumber ?? existingBank.account_number ?? existingRows[0]?.bank_account_number ?? '';
+      const resolvedAccountNumber = String(rawAccountNumber).replace(/\s+/g, '');
+      const resolvedAccountName = String(accountNameInput ?? existingBank.accountName ?? existingBank.account_name ?? '').trim();
+
+      if (accountNumberInput !== undefined && !/^\d{10}$/.test(resolvedAccountNumber)) {
+        return `Invalid account number '${resolvedAccountNumber}'. Nigerian NUBAN settlement account numbers must be exactly 10 digits.`;
+      }
+
+      if (!resolvedAccountNumber || (!resolvedBankName && !resolvedAccountName)) {
+        return "Please provide the bank name, 10-digit account number, and account name to set up your Providus VAN settlement account.";
       }
 
       const bankDetails = {
-        bankName: String(bankName).trim(),
-        accountNumber: String(accountNumber).trim(),
-        accountName: String(accountName).trim(),
+        ...existingBank,
+        bankName: resolvedBankName,
+        accountNumber: resolvedAccountNumber,
+        accountName: resolvedAccountName,
         configuredAt: new Date().toISOString()
       };
 
       await sql`
         UPDATE merchants
-        SET bank_details = ${JSON.stringify(bankDetails)}::jsonb,
-            bank_account_number = ${String(accountNumber).trim()},
+        SET bank_details = ${jsonb(bankDetails)},
+            bank_account_number = ${resolvedAccountNumber},
             updated_at = NOW()
         WHERE id = ${merchantId}::uuid
       `;
 
-      return `Settlement destination account successfully linked to ${String(bankName).trim()} (${String(accountNumber).trim()}${accountName ? ` - ${String(accountName).trim()}` : ''}). Customer payments via Providus Virtual Accounts will instantly auto-settle directly to this account with zero deductions.`;
+      dataIntelligence.auditLog({
+        service: "biblio-assistant",
+        merchantId,
+        action: "settlement_account_updated",
+        metadata: {
+          bankName: resolvedBankName,
+          accountNumberMasked: `******${resolvedAccountNumber.slice(-4)}`,
+          hasAccountName: Boolean(resolvedAccountName),
+        },
+      }).catch(() => {});
+
+      return `Settlement destination account successfully linked to ${resolvedBankName || 'Bank'} (${resolvedAccountNumber}${resolvedAccountName ? ` - ${resolvedAccountName}` : ''}). Customer payments via Providus Virtual Accounts will instantly auto-settle directly to this account.`;
     } catch (e: any) {
       await logger.error("[set_settlement_account error]", e);
       return `Failed to update settlement account: ${e.message}`;

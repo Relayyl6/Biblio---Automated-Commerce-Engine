@@ -32,7 +32,7 @@ import {
   useStatusSettings,
   useVendorStatus,
 } from '../src/api/client';
-import { LoadingScreen } from '../src/components/LoadingScreen';
+import { InventorySkeleton } from '../src/components/PulsingSkeleton';
 import { InlineLoadingDots } from '../src/components/PulsingSkeleton';
 import { sanitizeCurrencyInput, sanitizeIntegerInput } from '../src/utils/sanitizers';
 
@@ -105,9 +105,9 @@ export default function CRMScreen() {
     setForm({
       sku: item.sku || item.id || '',
       name: item.name || '',
-      price: item.price ? String(item.price) : '',
-      floor: item.floor ? String(item.floor) : '',
-      stock: item.stock !== undefined ? String(item.stock) : '0',
+      price: item.price !== undefined && item.price !== null ? String(item.price) : '',
+      floor: item.floor !== undefined && item.floor !== null ? String(item.floor) : '',
+      stock: item.stock !== undefined && item.stock !== null ? String(item.stock) : '0',
       category: item.category || '',
       description: item.description || '',
     });
@@ -126,13 +126,13 @@ export default function CRMScreen() {
       return;
     }
 
-    const cleanFloor = form.floor ? sanitizeCurrencyInput(form.floor, 0) : Math.round(numPrice * 0.85);
+    const cleanFloor = form.floor.trim() ? sanitizeCurrencyInput(form.floor, 0) : Math.round(numPrice * 0.85);
     if (cleanFloor > numPrice) {
       alert.warning('Invalid Floor Price', 'Floor price cannot exceed the retail price.');
       return;
     }
 
-    const numStock = sanitizeIntegerInput(form.stock, 0);
+    const numStock = Math.max(0, sanitizeIntegerInput(form.stock, 0));
 
     try {
       if (editingSku) {
@@ -140,8 +140,10 @@ export default function CRMScreen() {
           sku: editingSku,
           name: form.name.trim(),
           price: numPrice,
+          floor: cleanFloor,
           stock: numStock,
           category: form.category.trim() || 'General',
+          description: form.description.trim(),
         });
       } else {
         await addMutation.mutateAsync({
@@ -177,17 +179,16 @@ export default function CRMScreen() {
     if (!pendingDeleteSku) return;
     try {
       const itemToArchive = inventory?.find((i: any) => (i.sku || i.id) === pendingDeleteSku);
-      if (itemToArchive) {
-        await addMutation.mutateAsync({
-          ...itemToArchive,
-          stock: 0,
-          description: `[ARCHIVED] ${itemToArchive.description || ''}`.trim(),
-        });
-      }
+      await updateMutation.mutateAsync({
+        sku: pendingDeleteSku,
+        stock: 0,
+        active: false,
+        description: `[ARCHIVED] ${itemToArchive?.description || ''}`.trim(),
+      });
       setPendingDeleteSku(null);
       alert.success('Product Archived', 'Item has been soft-deleted and hidden from live WhatsApp negotiation.');
     } catch (err: any) {
-      alert.error('Archive Failed', err?.message || 'Could not archive product.');
+      alert.error('Archive Failed', err?.response?.data?.error || err?.message || 'Could not archive product.');
     }
   };
 
@@ -201,7 +202,13 @@ export default function CRMScreen() {
     }
   };
 
-  if (isLoading) return <LoadingScreen />;
+  if (isLoading) {
+    return (
+      <View style={{ backgroundColor: c.bg }} className="flex-1 pt-10">
+        <InventorySkeleton count={6} />
+      </View>
+    );
+  }
 
   const safeInventory = Array.isArray(inventory) ? inventory : [];
   const q = searchQuery.toLowerCase();
@@ -392,6 +399,7 @@ export default function CRMScreen() {
             value={form.price}
             onChangeText={(v) => setForm((f) => ({ ...f, price: v }))}
             placeholder="e.g. 25000"
+            keyboardType="numeric"
             helper="The standard customer-facing price."
           />
 
@@ -400,6 +408,7 @@ export default function CRMScreen() {
             value={form.floor}
             onChangeText={(v) => setForm((f) => ({ ...f, floor: v }))}
             placeholder="e.g. 20000"
+            keyboardType="numeric"
             helper="The lowest price AI Negotiator can grant VIP customers."
           />
 
@@ -408,6 +417,7 @@ export default function CRMScreen() {
             value={form.stock}
             onChangeText={(v) => setForm((f) => ({ ...f, stock: v }))}
             placeholder="e.g. 15"
+            keyboardType="numeric"
             helper="Available units. At 0, AI marks item as out-of-stock."
           />
 

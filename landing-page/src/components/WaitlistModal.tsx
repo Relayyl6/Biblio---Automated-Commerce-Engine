@@ -149,34 +149,24 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
       if (response && response.ok) {
         const data = await response.json();
         setWaitlistData({
-          position: data.position || 1,
-          cohort: data.cohort || 'Lagos Early Access Batch 1',
-          referralCode: data.referralCode || `BIBLIO-${data.position || 1}`,
-          referralLink: data.referralLink || `https://biblio.africa?ref=${data.referralCode || 'BIB-1'}`,
+          position: data.position,
+          cohort: data.cohort,
+          referralCode: data.referralCode,
+          referralLink: data.referralLink,
           plan: selectedPlan,
         });
+        setStep('success');
       } else {
-        // Fallback so user is never blocked
-        const fallbackPos = 1;
-        setWaitlistData({
-          position: fallbackPos,
-          cohort: 'Lagos Early Access Batch 1',
-          referralCode: `BIBLIO-${fallbackPos}`,
-          referralLink: `https://biblio.africa?ref=BIBLIO-${fallbackPos}`,
-          plan: selectedPlan,
-        });
+        const errPayload = response ? await response.json().catch(() => ({})) : {};
+        setErrorMsg(
+          errPayload.error ||
+            'Could not register you on the live waitlist right now. Please try again shortly.'
+        );
       }
-      setStep('success');
     } catch {
-      const fallbackPos = 1;
-      setWaitlistData({
-        position: fallbackPos,
-        cohort: 'Lagos Early Access Batch 1',
-        referralCode: `BIBLIO-${fallbackPos}`,
-        referralLink: `https://biblio.africa?ref=BIBLIO-${fallbackPos}`,
-        plan: selectedPlan,
-      });
-      setStep('success');
+      setErrorMsg(
+        'Unable to reach the Biblio waitlist service. Please check your connection and try again.'
+      );
     } finally {
       setIsLoading(false);
     }

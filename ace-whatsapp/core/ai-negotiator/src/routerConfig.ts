@@ -115,20 +115,38 @@ export const routerTools = [
   }
 ];
 
+const BLOCKED_LLM_TOOLS = new Set([
+  "verify_payment_receipt",
+  "refund_customer",
+  "cancel_order",
+  "resolve_dispute",
+  "create_subaccount",
+  "generate_api_key",
+  "request_payout",
+  "log_cash_payment",
+  "flag_fraudulent_order",
+  "dispatch_rider",
+  "mark_order_shipped",
+]);
+
+function filterSafeTools(tools: any[]): any[] {
+  return tools.filter((t) => !BLOCKED_LLM_TOOLS.has(t?.function?.name));
+}
+
 // Map router tool names to the actual sub-agent toolsets
 export const subAgentToolsets: Record<string, any[]> = {
-  route_to_autonomous_tasks: autonomousTaskToolDefinitions,
-  route_to_inventory: inventoryTools,
-  route_to_orders: orderTools,
-  route_to_crm: crmTools,
-  route_to_negotiation: negotiationTools,
-  route_to_finance: financeTools,
-  route_to_marketing: marketingTools,
-  route_to_analytics: analyticsTools,
-  route_to_settings: settingsTools,
-  route_to_integrations: integrationTools,
-  route_to_admin: adminTools,
-  route_to_booking: bookingTools,
+  route_to_autonomous_tasks: filterSafeTools(autonomousTaskToolDefinitions),
+  route_to_inventory: filterSafeTools(inventoryTools),
+  route_to_orders: filterSafeTools(orderTools),
+  route_to_crm: filterSafeTools(crmTools),
+  route_to_negotiation: filterSafeTools(negotiationTools),
+  route_to_finance: filterSafeTools(financeTools),
+  route_to_marketing: filterSafeTools(marketingTools),
+  route_to_analytics: filterSafeTools(analyticsTools),
+  route_to_settings: filterSafeTools(settingsTools),
+  route_to_integrations: filterSafeTools(integrationTools),
+  route_to_admin: filterSafeTools(adminTools),
+  route_to_booking: filterSafeTools(bookingTools),
 };
 
 // Map router tool names to specific system prompts for the sub-agents

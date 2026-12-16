@@ -13,6 +13,10 @@ import { handleWebhookFanning } from "./flows/webhookDispatcher.js";
 import { setupLogisticsWorker, handleDispatchOrderJob } from "../../logistics-coordination/src/index.js";
 import { sendEscalationSms, sendCustomerMessage, setupOutboundWorker } from "../../comms-router/src/index.js";
 import { setupOutboxRelay } from "./workers/outboxRelay.js";
+import {
+  handleOrderExceptionEvent,
+  setupOrderActionExecutorWorker,
+} from "./flows/orderExceptionFlow.js";
 
 async function main() {
   logger.log("[EventOrchestrator] Starting event orchestrator...");
@@ -52,6 +56,16 @@ async function main() {
               text: job.data.text
             }, undefined, job.data.merchantId);
             break;
+          case "payment.soft_failed":
+          case "payment.expired_paid":
+          case "dispatch.failed":
+          case "dispatch.rider_timeout":
+          case "dispatch.rider_cancelled":
+            await handleOrderExceptionEvent(job.name, job.data);
+            break;
+          case "order.needs_review":
+            logger.warn(`[EventOrchestrator] Order flagged for needs_review: ${job.data?.orderId}`);
+            break;
           default:
             logger.warn(`[EventOrchestrator] Unhandled domain event: ${job.name}`);
         }
@@ -71,7 +85,15 @@ async function main() {
   const logisticsWorker = await setupLogisticsWorker();
   const watchTaskWorker = await setupWatchTaskSchedulerFlow();
   const outboundWorkers = setupOutboundWorker();
-  const allWorkers = [domainWorker, retentionWorker, logisticsWorker, watchTaskWorker, ...outboundWorkers];
+  const orderActionExecutorWorker = setupOrderActionExecutorWorker();
+  const allWorkers = [
+    domainWorker,
+    retentionWorker,
+    logisticsWorker,
+    watchTaskWorker,
+    orderActionExecutorWorker,
+    ...outboundWorkers,
+  ];
   await setupOutboxRelay();
 
   logger.log("[EventOrchestrator] All flows initialized and listening.");

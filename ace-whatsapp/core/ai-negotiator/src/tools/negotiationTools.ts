@@ -1,4 +1,4 @@
-import { sql, redis } from "@ace/shared/clients";
+import { sql, redis, jsonb } from "@ace/shared/clients";
 import { logger } from "@ace/shared/logger.js";
 import crypto from "crypto";
 import { NegotiationStrategyService } from "../services/negotiationStrategyService.js";
@@ -277,23 +277,30 @@ export const negotiationHandlers: Record<string, (merchantId: string, args: any)
   },
   set_floor_price: async (merchantId: string, args: any) => {
     try {
-      const { sku, floorPrice } = args;
-      if (!sku) return "SKU is required to set floor price.";
-      const numFloor = Number(floorPrice);
+      const skuOrName = String(args.sku || args.productName || args.name || '').trim();
+      if (!skuOrName) return "SKU or product name is required to set floor price.";
+      const numFloor = Number(args.floorPrice);
       if (!Number.isFinite(numFloor) || numFloor <= 0) {
         return "Invalid floor price. Please provide a positive number.";
       }
-      await sql`
+      const updated = await sql<{ sku: string; name: string }[]>`
         UPDATE products 
         SET metadata = jsonb_set(
-              jsonb_set(COALESCE(metadata, '{}'::jsonb), '{floor_price}', ${numFloor}::jsonb),
-              '{floor}', ${numFloor}::jsonb
+              jsonb_set(COALESCE(metadata, '{}'::jsonb), '{floor_price}', ${jsonb(numFloor)}),
+              '{floor}', ${jsonb(numFloor)}
             ),
             updated_at = NOW()
-        WHERE (sku = ${sku}) AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+        WHERE (sku = ${skuOrName} OR name ILIKE ${skuOrName} OR id::text = ${skuOrName})
+          AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+        RETURNING sku, name
       `;
-      return `Floor price for ${sku} locked at ₦${numFloor.toLocaleString()}. Biblio will never discount below this floor.`;
+      if (updated.length === 0) {
+        return `No product found matching '${skuOrName}'. Please check the SKU or product name.`;
+      }
+      const target = updated[0];
+      return `Floor price for ${target.name} (${target.sku || skuOrName}) locked at ₦${numFloor.toLocaleString()}. Biblio will never discount below this floor.`;
     } catch (e: any) {
+      logger.error("[set_floor_price error]", e);
       return "Failed to set floor price.";
     }
   },

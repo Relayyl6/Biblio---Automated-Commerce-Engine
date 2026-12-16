@@ -2,6 +2,7 @@ import { Groq, toFile } from "groq-sdk";
 import { logger } from "@ace/shared/logger.js";
 import { sql } from "@ace/shared/clients.js";
 import { runBiblioAgentTurn } from "../biblioAgentLoop.js";
+import { meterGroqChatCompletion, recordLlmCall } from "../../../../../shared/ai-sdk/metering.js";
 
 const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
 const groq = new Groq({ apiKey: GROQ_API_KEY });
@@ -190,6 +191,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
     const audioBuffer = Buffer.from(cleanBase64, "base64");
     const file = await toFile(audioBuffer, "voice-note.m4a", { type: mimeType });
 
+    const whisperStarted = Date.now();
     const transcriptionRes = await groq.audio.transcriptions.create({
       file,
       model: "whisper-large-v3",
@@ -199,6 +201,17 @@ Respond ONLY with valid, raw JSON with this exact schema:
     });
 
     const transcription = transcriptionRes.text?.trim() || "";
+    if (transcription) {
+      await recordLlmCall({
+        merchantId,
+        feature: "multimodal_whisper_audio",
+        provider: "groq",
+        modelId: "whisper-large-v3",
+        inputTokens: Math.max(20, Math.ceil(audioBuffer.length / 4096)),
+        outputTokens: Math.max(10, Math.ceil(transcription.length / 4)),
+        latencyMs: Date.now() - whisperStarted,
+      }).catch(() => {});
+    }
     if (!transcription) {
       throw new Error("Whisper returned empty transcription.");
     }
@@ -212,19 +225,22 @@ Respond ONLY with valid, raw JSON with this exact schema:
 
     try {
       const groqChatModel = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
-      const extraction = await groq.chat.completions.create({
-        model: groqChatModel,
-        messages: [
-          {
-            role: "system",
-            content: `You are an intent extractor for African merchant audio. Analyze this transcription and return JSON only:
+      const extraction = await meterGroqChatCompletion(
+        { merchantId, feature: "multimodal_audio_intent_extract" },
+        () => groq.chat.completions.create({
+          model: groqChatModel,
+          messages: [
+            {
+              role: "system",
+              content: `You are an intent extractor for African merchant audio. Analyze this transcription and return JSON only:
 {"intent": "book_appointment" | "catalog_product" | "update_payout" | "logistics_quote" | "check_van" | "general_inquiry", "entities": {}, "action_summary": "..."}`,
-          },
-          { role: "user", content: transcription },
-        ],
-        temperature: 0.1,
-        response_format: { type: "json_object" },
-      });
+            },
+            { role: "user", content: transcription },
+          ],
+          temperature: 0.1,
+          response_format: { type: "json_object" },
+        }),
+      );
 
       const parsedExtract = JSON.parse(extraction.choices[0]?.message?.content || "{}");
       intent = parsedExtract.intent || intent;

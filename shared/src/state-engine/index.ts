@@ -24,6 +24,8 @@ function mapStateToOrderStatus(status: string): string {
       return 'delivered';
     case 'cancelled':
       return 'cancelled';
+    case 'needs_review':
+      return 'needs_review';
     default:
       return 'pending';
   }

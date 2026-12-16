@@ -230,3 +230,50 @@ describe("transition — representative illegal pairings", () => {
     );
   });
 });
+
+describe("transition — Phase 1 exception & review states", () => {
+  it("RIDER_CANCELLED reverts out_for_delivery back to payment_verified preserving financials", () => {
+    const dispatched = transition(verified, {
+      type: "RIDER_ASSIGNED",
+      trackingUrl: "https://track.fez/123",
+      dispatchId: "disp_1",
+      provider: "fez",
+    });
+    expect(dispatched.status).toBe("out_for_delivery");
+
+    const reverted = transition(dispatched, {
+      type: "RIDER_CANCELLED",
+      reason: "rider_no_show",
+      dispatchId: "disp_1",
+    });
+    expect(reverted.status).toBe("payment_verified");
+    if (reverted.status === "payment_verified") {
+      expect(reverted.total).toBe(28500);
+      expect(reverted.items).toHaveLength(1);
+    }
+  });
+
+  it("FLAGGED_FOR_REVIEW moves non-terminal states to needs_review and REVIEW_RESOLVED restores cleanly", () => {
+    const flagged = transition(verified, {
+      type: "FLAGGED_FOR_REVIEW",
+      reason: "quote_variance_exceeded",
+      flaggedAt: 999999,
+    });
+    expect(flagged.status).toBe("needs_review");
+    if (flagged.status === "needs_review") {
+      expect(flagged.previousStatus).toBe("payment_verified");
+      expect(flagged.total).toBe(28500);
+    }
+
+    expect(() =>
+      transition(flagged, { type: "RIDER_ASSIGNED", trackingUrl: "https://track.me" }),
+    ).toThrow(TransitionError);
+
+    const resolved = transition(flagged, {
+      type: "REVIEW_RESOLVED",
+      targetStatus: "payment_verified",
+      resolutionNote: "Operator approved budget bump",
+    });
+    expect(resolved.status).toBe("payment_verified");
+  });
+});

@@ -29,13 +29,24 @@ export function ScreenHeader({ title, subtitle, variant = 'floating', rightActio
   const insets = useSafeAreaInsets();
   const topPad = Math.max(insets.top, StatusBar.currentHeight || 0) + 2;
 
+  const handleBack =
+    onBack ??
+    (() => {
+      if (router.canGoBack()) {
+        router.back();
+      } else {
+        router.replace('/(tabs)' as any);
+      }
+    });
+
   const content = (
     <View className="flex-row items-center justify-between">
       <View className="flex-row items-center flex-1">
         <Pressable
-          onPress={onBack ?? (() => router.back())}
+          onPress={handleBack}
           hitSlop={10}
-          className="w-10 h-10 items-center justify-center -ml-2 mr-1 active:opacity-60"
+          className="w-11 h-11 items-center justify-center -ml-2 mr-1 active:opacity-60"
+          accessibilityLabel="Back"
         >
           <ArrowLeft size={24} color={c.textPrimary} />
         </Pressable>

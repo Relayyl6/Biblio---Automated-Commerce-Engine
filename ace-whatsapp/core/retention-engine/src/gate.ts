@@ -4,7 +4,7 @@ import { redis } from '@ace/shared/clients.js';
 import { logger } from '@ace/shared/logger.js';
 
 export const outboundQueue = new Queue('outbound_messages', {
-  connection: { host: redis.options.host || "127.0.0.1", port: redis.options.port || 6381, maxRetriesPerRequest: null }
+  connection: { ...redis.options, maxRetriesPerRequest: null }
 });
 
 export class RetentionApprovalGate {

@@ -4,6 +4,7 @@ import crypto from "crypto";
 import Groq from "groq-sdk";
 import { loadNegotiatorEnv } from "@ace/shared/env.js";
 import { InventoryManagementService } from "../services/inventoryManagementService.js";
+import { meterGroqChatCompletion } from "../../../../../shared/ai-sdk/metering.js";
 
 const env = loadNegotiatorEnv();
 const groq = new Groq({ apiKey: env.GROQ_API_KEY || process.env.GROQ_API_KEY || "" });
@@ -436,12 +437,15 @@ Extract structured JSON strictly with these fields:
 
     let extracted: any = {};
     try {
-      const completion = await groq.chat.completions.create({
-        model: GROQ_MODEL,
-        messages: [{ role: "system", content: systemPrompt }],
-        response_format: { type: "json_object" },
-        temperature: 0.1,
-      });
+      const completion = await meterGroqChatCompletion(
+        { merchantId, feature: "tool_extract_and_enrich_product" },
+        () => groq.chat.completions.create({
+          model: GROQ_MODEL,
+          messages: [{ role: "system", content: systemPrompt }],
+          response_format: { type: "json_object" },
+          temperature: 0.1,
+        }),
+      );
       extracted = JSON.parse(completion.choices[0]?.message?.content || "{}");
     } catch (err: any) {
       await logger.error("[extract_and_enrich_product] Groq inference error, attempting deterministic parsing as last resort", err);
@@ -739,7 +743,7 @@ Extract structured JSON strictly with these fields:
   },
   archive_product: async (merchantId: string, args: any) => {
     try {
-      await sql`UPDATE products SET active = false WHERE (sku = ${args.sku}) AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)`;
+      await sql`UPDATE products SET active = false, available = false, updated_at = NOW() WHERE (sku = ${args.sku} OR id::text = ${args.sku}) AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)`;
       return `Product ${args.sku} archived.`;
     } catch (e) {
       return "Archive failed.";
@@ -747,7 +751,7 @@ Extract structured JSON strictly with these fields:
   },
   unarchive_product: async (merchantId: string, args: any) => {
     try {
-      await sql`UPDATE products SET active = true WHERE (sku = ${args.sku}) AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)`;
+      await sql`UPDATE products SET active = true, available = true, updated_at = NOW() WHERE (sku = ${args.sku} OR id::text = ${args.sku}) AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)`;
       return `Product ${args.sku} restored to active catalog.`;
     } catch (e) {
       return "Unarchive failed.";

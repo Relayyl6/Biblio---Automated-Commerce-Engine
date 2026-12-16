@@ -24,14 +24,24 @@ import { logger } from "@ace/shared/logger";
 import type { ConversationTurn } from "@ace/shared/types";
 import type { NegotiationArc } from "../../ai-negotiator/src/negotiationArc.js";
 
-// Lazy-import the Baileys adapter so this file doesn't hard-depend on the
-// baileys-gateway package at startup (the gateway is an optional service).
-async function getBaileysAdapter() {
-  if (process.env.USE_BAILEYS !== "true") return null;
+// Route Baileys escalation sends over HTTP to the isolated baileys-gateway service
+// (never import in-memory session Maps across process boundaries).
+async function sendEscalationViaBaileysHttp(merchantId: string, toPhone: string, text: string): Promise<boolean> {
+  if (process.env.USE_BAILEYS !== "true") return false;
+  const gatewayUrl = (process.env.BAILEYS_GATEWAY_URL || "http://127.0.0.1:3005").replace(/\/+$/, "");
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const internalSecret = process.env.INTERNAL_SERVICE_SECRET?.trim();
+  if (internalSecret) headers["x-internal-secret"] = internalSecret;
   try {
-    return await import("../../baileys-gateway/src/outboundAdapter.js");
+    const res = await fetch(`${gatewayUrl}/send`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ merchantId, toPhone, text }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    return res.ok;
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -72,34 +82,8 @@ export class VendorCommuniqueEngine {
       `*2* — Hold firm at your floor\n` +
       `*3* — Offer a bundle pivot`;
 
-    // ── Try Baileys first (Biblio Agent) ───────────────────────────────────────────────────
-    let sentViaBaileys = false;
-    const adapter = await getBaileysAdapter();
-
-    if (adapter) {
-      const vendorRows = await sql<{ id: string }[]>`
-        SELECT id FROM vendors
-        WHERE merchant_id = ${merchantId}
-          AND session_status = 'connected'
-        LIMIT 1
-      `.catch((err) => { console.error('[VendorCommunique] DB error:', err); return []; });
-
-      const vendorId = vendorRows[0]?.id;
-
-      if (vendorId && adapter.canSendViaBaileys(vendorId)) {
-        try {
-          await adapter.sendViaBaileys(
-            { toPhone: merchantPhone, text },
-            vendorId
-          );
-          sentViaBaileys = true;
-        } catch (err) {
-          logger.warn(
-            `[VendorCommunique] Baileys send failed for merchant ${merchantId}, falling back to SMS:`
-          );
-        }
-      }
-    }
+    // ── Try Baileys first via HTTP to baileys-gateway ───────────────────────────────────────
+    const sentViaBaileys = await sendEscalationViaBaileysHttp(merchantId, merchantPhone, text);
 
     if (!sentViaBaileys) {
       // Send SMS immediately if Baileys is offline
@@ -140,6 +124,17 @@ export class VendorCommuniqueEngine {
   }
 
   public async sendSms(merchantId: string, merchantPhone: string, text: string) {
+    // 1. Primary (free Android SIM gateway): TextBee if configured
+    const { isTextBeeConfigured, sendViaTextBee } = await import("@ace/shared/smsService.js");
+    if (isTextBeeConfigured()) {
+      const tb = await sendViaTextBee(merchantPhone, text);
+      if (tb.sent) {
+        await logger.log(`[VendorCommunique] SMS sent successfully via TextBee`, { merchantId });
+        return;
+      }
+      await logger.warn(`[VendorCommunique] TextBee failed (${tb.error}), trying Africa's Talking fallback...`, { merchantId });
+    }
+
     if (!process.env.AT_API_KEY) {
       logger.warn("[VendorCommunique] AT_API_KEY missing, skipping real SMS send.");
       return;

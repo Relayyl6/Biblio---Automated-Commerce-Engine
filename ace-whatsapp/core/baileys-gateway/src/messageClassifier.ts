@@ -94,17 +94,17 @@ export async function classifyAndRoute(
     return;
   }
 
-  const senderJid = resolveSenderJid(msg);
+  const senderJid = await resolveSenderJid(msg, sock, vendor.id);
   logger.log(`[MessageClassifier] Received message from JID: ${senderJid}, fromMe: ${isFromMe}`);
   if (!senderJid) {
     logger.log(`[MessageClassifier] NULL JID MESSAGE:`, JSON.stringify(msg, null, 2));
     return; // Cannot determine sender — skip
   }
 
-  // Ignore group messages and status broadcasts entirely
+  // Ignore group messages, newsletters, and status broadcasts entirely
   const rawJid = msg.key.remoteJid || "";
-  if (rawJid.endsWith("@g.us") || rawJid === "status@broadcast") {
-    logger.log(`[MessageClassifier] Ignoring group/status message from ${rawJid}`);
+  if (rawJid.endsWith("@g.us") || rawJid === "status@broadcast" || rawJid.endsWith("@newsletter") || rawJid.endsWith("@broadcast")) {
+    logger.log(`[MessageClassifier] Ignoring group/status/newsletter message from ${rawJid}`);
     return;
   }
 
@@ -138,7 +138,7 @@ async function routeToBiblioAgent(
   vendor: VendorConfig,
   sock: WASocket
 ): Promise<void> {
-  const senderJid = resolveSenderJid(msg);
+  const senderJid = await resolveSenderJid(msg, sock, vendor.id);
   if (!senderJid) return;
 
   const fromPhone = jidToPhone(senderJid);
@@ -170,7 +170,7 @@ async function routeToNegotiator(
   vendor: VendorConfig,
   sock: WASocket
 ): Promise<void> {
-  const senderJid = resolveSenderJid(msg);
+  const senderJid = await resolveSenderJid(msg, sock, vendor.id);
   if (!senderJid) return;
 
   const fromPhone = jidToPhone(senderJid);
@@ -219,9 +219,9 @@ async function routeToNegotiator(
 /**
  * Resolve the effective sender JID from a WAMessage, handling v7.0.0 LIDs and senderPn.
  * For DMs: remoteJid is the sender.
- * If remoteJid is a LID, extract senderPn, participantPn, or remoteJidAlt.
+ * If remoteJid is a LID, extract senderPn, participantPn, remoteJidAlt, lidMapping, or DB reverse map.
  */
-function resolveSenderJid(msg: WAMessage): string | null {
+async function resolveSenderJid(msg: WAMessage, sock?: WASocket, vendorId?: string): Promise<string | null> {
   const key = msg.key as Record<string, unknown>;
   const jid = msg.key.remoteJid;
   if (!jid) return null;
@@ -245,7 +245,37 @@ function resolveSenderJid(msg: WAMessage): string | null {
       return msg.key.participant;
     }
 
-    // 5. Fallback to the LID JID itself rather than dropping the message
+    // 5. Check Baileys signalRepository lidMapping if available
+    try {
+      const lidMapper = (sock as any)?.signalRepository?.lidMapping;
+      if (lidMapper && typeof lidMapper.getPNForLID === "function") {
+        const resolvedPn = await lidMapper.getPNForLID(jid);
+        if (typeof resolvedPn === "string" && resolvedPn && !resolvedPn.endsWith("@lid")) {
+          return resolvedPn.includes("@") ? resolvedPn : `${resolvedPn}@s.whatsapp.net`;
+        }
+      }
+    } catch {}
+
+    // 6. Check persisted reverse LID mapping in vendor_baileys_keys
+    if (vendorId) {
+      try {
+        const lidBare = jid.split("@")[0].split(":")[0];
+        const rows = await sql<{ key_data: string }[]>`
+          SELECT key_data FROM vendor_baileys_keys
+          WHERE vendor_id = ${vendorId}::uuid
+            AND key_type = 'lid-mapping'
+            AND key_id = ${`${lidBare}_reverse`}
+          LIMIT 1
+        `.catch(() => []);
+        if (rows[0]?.key_data) {
+          const parsed = JSON.parse(rows[0].key_data);
+          const phoneDigits = String(typeof parsed === "string" ? parsed : parsed?.pn || "").replace(/\D/g, "");
+          if (phoneDigits) return `${phoneDigits}@s.whatsapp.net`;
+        }
+      } catch {}
+    }
+
+    // 7. Fallback to the LID JID itself rather than dropping the message
     return jid;
   }
 

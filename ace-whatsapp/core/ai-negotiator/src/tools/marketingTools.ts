@@ -307,7 +307,7 @@ export const marketingHandlers: Record<string, (merchantId: string, args: any) =
     try {
       const { recipients, message } = args;
       const { Queue } = await import("bullmq");
-      const outboundQueue = new Queue("outbound-messages", {
+      const outboundQueue = new Queue("outbound_messages", {
         connection: { ...redis.options, maxRetriesPerRequest: null }
       });
       

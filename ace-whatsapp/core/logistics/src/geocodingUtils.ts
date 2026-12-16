@@ -52,26 +52,25 @@ const NIGERIAN_CENTROIDS: Record<string, GeoCoordinates> = {
 
 const DEFAULT_COORDINATES: GeoCoordinates = { latitude: 6.5244, longitude: 3.3792 }; // Lagos Central
 
+export interface AddressInput {
+  street?: string;
+  city?: string;
+  state?: string;
+  latitude?: number | string;
+  longitude?: number | string;
+  lat?: number | string;
+  lng?: number | string;
+  lon?: number | string;
+  coordinates?: { latitude?: number | string; longitude?: number | string };
+}
+
 /**
  * Resolves address text or structured address to geographical coordinates.
  * Supports direct lat/lng objects, comma-separated coordinates, and Nigerian city/hub centroids.
  * Guarantees valid coordinates are always returned (prevents HTTP 422 courier rejections).
  */
 export function resolveCoordinates(
-  address:
-    | string
-    | {
-        street?: string;
-        city?: string;
-        state?: string;
-        latitude?: number | string;
-        longitude?: number | string;
-        lat?: number | string;
-        lng?: number | string;
-        coordinates?: { latitude?: number | string; longitude?: number | string };
-      }
-    | null
-    | undefined
+  address: string | AddressInput | null | undefined
 ): GeoCoordinates {
   if (!address) return DEFAULT_COORDINATES;
 
@@ -126,4 +125,60 @@ export function resolveCoordinates(
   }
 
   return DEFAULT_COORDINATES;
+}
+
+/**
+ * Resolves coordinates via OpenStreetMap Nominatim when exact coordinates aren't already known,
+ * falling back to synchronous centroid resolution if offline or rate-limited.
+ */
+export async function resolveCoordinatesWithOSM(
+  address?: AddressInput | string | null
+): Promise<GeoCoordinates> {
+  if (!address) return DEFAULT_COORDINATES;
+
+  // Return immediately if structured/string coords were supplied
+  if (typeof address !== "string") {
+    const lat = Number(address.latitude ?? address.lat);
+    const lng = Number(address.longitude ?? address.lng ?? address.lon);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      return { latitude: lat, longitude: lng };
+    }
+  }
+
+  const query =
+    typeof address === "string"
+      ? address.trim()
+      : [address.street, address.city, address.state, "Nigeria"]
+          .filter(Boolean)
+          .join(", ");
+
+  if (query.length >= 3) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(query)}`;
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "BibloLogistics/1.0 (https://biblo.app)",
+          Accept: "application/json",
+        },
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const rows = (await res.json()) as Array<{ lat: string; lon: string }>;
+        if (Array.isArray(rows) && rows.length > 0) {
+          const lat = Number(rows[0].lat);
+          const longitude = Number(rows[0].lon);
+          if (Number.isFinite(lat) && Number.isFinite(longitude)) {
+            return { latitude: lat, longitude };
+          }
+        }
+      }
+    } catch {
+      // Fall back safely to centroid resolution below
+    }
+  }
+
+  return resolveCoordinates(address);
 }

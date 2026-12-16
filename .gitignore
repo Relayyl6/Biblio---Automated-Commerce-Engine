@@ -43,3 +43,10 @@ waitlist.json
 
 .vite/
 */.vite/
+
+# Native binary artifacts & TS incremental caches
+*.apk
+*.aab
+*.ipa
+*.tsbuildinfo
+

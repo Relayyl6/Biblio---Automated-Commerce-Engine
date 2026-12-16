@@ -5,7 +5,7 @@ import { Queue } from "bullmq";
 const defaultConnection = {
   connection: { host: redis.options.host || "127.0.0.1", port: redis.options.port || 6381, maxRetriesPerRequest: null }
 };
-const outboundQueue = new Queue("outbound-messages", defaultConnection);
+const outboundQueue = new Queue("outbound_messages", defaultConnection);
 
 export async function handleCartRecovery(orderId: string, merchantId: string, customerId: string) {
 

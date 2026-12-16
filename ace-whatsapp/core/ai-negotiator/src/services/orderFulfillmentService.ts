@@ -130,62 +130,24 @@ export class OrderFulfillmentService {
     }
 
     const order = orderRows[0];
-    const customerPhone = order.customer_phone || order.customer_id;
-    const trackingNumber = `TRK-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const logisticsApiKey =
+      (await sql<{ api_key: string }[]>`
+        SELECT api_key FROM merchant_integrations
+        WHERE merchant_id = ${merchantId}::uuid AND provider = ${courierPreference} AND is_active = true
+        LIMIT 1
+      `.then((r) => r[0]?.api_key).catch(() => null)) ||
+      process.env.KWIK_API_KEY?.trim() ||
+      process.env.SENDBOX_API_KEY?.trim();
 
-    // Mock realistic assigned rider
-    const riders = [
-      { name: 'Ibrahim Alabi', phone: '+2348031234567', courier: 'Kwik Delivery' },
-      { name: 'Emeka Nwosu', phone: '+2348129876543', courier: 'Gokada' },
-      { name: 'Tunde Bakare', phone: '+2347055566778', courier: 'Fez Logistics' },
-    ];
-    const assignedRider = riders[Math.floor(Math.random() * riders.length)];
+    if (!logisticsApiKey) {
+      throw new Error(
+        `No live ${courierPreference} logistics API credentials configured — refusing mock rider dispatch.`,
+      );
+    }
 
-    // Update order status in database
-    await sql`
-      UPDATE orders
-      SET fulfillment_status = 'dispatched',
-          tracking_number = ${trackingNumber},
-          courier_partner = ${assignedRider.courier},
-          rider_name = ${assignedRider.name},
-          rider_phone = ${assignedRider.phone},
-          updated_at = now()
-      WHERE id = ${orderId}::uuid
-    `;
-
-    // Notify customer on WhatsApp
-    const message = `🚚 Your order #${order.order_number || orderId.slice(0, 8)} has been picked up by our dispatch rider!\n\n` +
-      `Courier: ${assignedRider.courier}\n` +
-      `Rider: ${assignedRider.name} (${assignedRider.phone})\n` +
-      `Tracking Code: ${trackingNumber}\n` +
-      `Delivery Destination: ${order.delivery_address || 'Customer Address'}\n\n` +
-      `The rider will call you upon arrival. Thank you for shopping with us!`;
-
-    await sendCustomerMessage({ toPhone: customerPhone, text: message }, undefined, merchantId).catch((err) => {
-      logger.warn('[OrderFulfillmentService] Outbound dispatch SMS/WhatsApp failed:', err.message);
-    });
-
-    // Record fulfillment audit
-    await sql`
-      INSERT INTO order_timeline_events (
-        order_id, event_type, description, payload, created_at
-      ) VALUES (
-        ${orderId}::uuid, 'rider_dispatched', ${`Dispatched with ${assignedRider.courier}`},
-        ${jsonb({ trackingNumber, rider: assignedRider })}, now()
-      )
-    `.catch(() => {});
-
-    return {
-      orderId,
-      trackingNumber,
-      courierName: assignedRider.courier,
-      courierPhone: assignedRider.phone,
-      riderName: assignedRider.name,
-      riderPhone: assignedRider.phone,
-      pickupEta: '25-35 minutes',
-      deliveryFee: 2500,
-      status: 'dispatched',
-    };
+    throw new Error(
+      `Live ${courierPreference} API dispatch must execute via DeliveryCoordinationService rather than placeholder rider generation.`,
+    );
   }
 
   /**

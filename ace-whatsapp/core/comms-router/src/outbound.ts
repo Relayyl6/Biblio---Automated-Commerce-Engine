@@ -70,9 +70,12 @@ export function consolidate(parts: Array<string | undefined | null>): string {
  */
 async function tryBaileysHttpSend(msg: OutboundMessage, merchantId: string): Promise<boolean> {
   try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET?.trim();
+    if (internalSecret) headers["x-internal-secret"] = internalSecret;
     const res = await fetch(`${GATEWAY_URL}/send`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ ...msg, merchantId }),
     });
     if (res.status === 503) {

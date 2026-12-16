@@ -24,7 +24,8 @@ export class NegotiationStrategyService {
     const pRows = await sql<{ id: string; price: number; name: string }[]>`
       SELECT id, price, name FROM products
       WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
-        AND sku = ${sku}
+        AND (sku = ${sku} OR id::text = ${sku})
+        AND deleted_at IS NULL
       LIMIT 1
     `;
 
@@ -39,7 +40,7 @@ export class NegotiationStrategyService {
 
     await sql`
       UPDATE products
-      SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{floor}', ${floorPrice}::text::jsonb),
+      SET metadata = COALESCE(metadata, '{}'::jsonb) || ${jsonb({ floor: floorPrice, floor_price: floorPrice })}::jsonb,
           updated_at = now()
       WHERE id = ${p.id}::uuid
     `;

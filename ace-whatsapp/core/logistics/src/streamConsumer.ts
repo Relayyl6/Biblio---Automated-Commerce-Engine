@@ -103,39 +103,40 @@ async function handlePaymentVerifiedEvent(payload: Record<string, string>) {
 
     const providerRes = await bookRider(orderId, merchantId, customerId);
 
-    const newState = transition(orderState, { 
-      type: "RIDER_ASSIGNED", 
-      trackingUrl: providerRes.trackingUrl 
-    });
-
-    await sql`
-      UPDATE orders 
-      SET state = ${jsonb(newState)}, status = 'processing'::order_status, updated_at = now() 
-      WHERE id = ${orderId}::uuid
-    `.catch(err => {
-      logger.error({ err, orderId }, "Failed to update order in DB");
-    });
-
     if (providerRes.trackingUrl === "MANUAL_DISPATCH") {
+      // Keep order in payment_verified and emit dispatch.failed for OrderExceptionSupervisor
+      await sql`
+        INSERT INTO outbox_events (event_type, payload)
+        VALUES ('dispatch.failed', ${jsonb({
+          orderId,
+          merchantId,
+          customerId,
+          error: "all_primary_couriers_unavailable_manual_fallback",
+          timestamp: Date.now(),
+        })})
+      `.catch(err => {
+        logger.error({ err, orderId }, "Failed to emit dispatch.failed outbox event");
+      });
+
       await sendCustomerMessage({
         toPhone: customerId,
-        text: `📦 Good news! Your payment is confirmed. The store is packaging your order and arranging direct delivery. You will receive dispatch updates shortly! 🎉`
+        text: `📦 Good news! Your payment is confirmed. We are assigning a courier for your order now and will send tracking details shortly! 🎉`
       }, phoneNumberId, merchantId);
-
-      try {
-        const vendor = await sql<{ contact_phone: string }[]>`
-          SELECT contact_phone FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
-        `.catch(() => []);
-        if (vendor.length && vendor[0].contact_phone) {
-          await sendCustomerMessage({
-            toPhone: vendor[0].contact_phone,
-            text: `⚠️ *Biblio Logistics Alert:* Automated courier dispatch was unavailable for Order #${orderId.slice(0, 8)} (Customer: ${customerId}). Please arrange direct courier dispatch for this package.`
-          }, phoneNumberId, merchantId);
-        }
-      } catch (alertErr) {
-        logger.error({ alertErr, orderId }, "Failed to alert vendor of manual dispatch");
-      }
     } else {
+      const newState = transition(orderState, {
+        type: "RIDER_ASSIGNED",
+        trackingUrl: providerRes.trackingUrl,
+        provider: providerRes.provider,
+      });
+
+      await sql`
+        UPDATE orders
+        SET state = ${jsonb(newState)}, status = 'shipped'::order_status, updated_at = now()
+        WHERE id = ${orderId}::uuid
+      `.catch(err => {
+        logger.error({ err, orderId }, "Failed to update order in DB");
+      });
+
       await sendCustomerMessage({
         toPhone: customerId,
         text: `🏍️ Good news! Your order has been dispatched.\n\nRider: ${providerRes.riderName}\nTracking Link: ${providerRes.trackingUrl}\n\nThank you for shopping with us! 🎉`

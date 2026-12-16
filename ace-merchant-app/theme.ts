@@ -1,62 +1,62 @@
 /**
  * theme.ts
  * Single source of truth design system tokens for Biblio ACE Mobile App
- * Strictly conforms to DESIGN.md v1.0
+ * Aligned with Biblio Foundations (Figma Spec)
  */
 
-import { TextStyle } from 'react-native';
+import { Platform, TextStyle } from 'react-native';
 
 export const colors = {
   light: {
-    bg: '#FAF8F4',          // paper-50 (warm off-white, Airbnb-inspired warmth)
-    surface: '#FFFFFF',     // paper-0 (card surface)
-    surfaceAlt: '#F2EEE7',  // paper-100 (wells, grouped sections)
-    wellBg: '#F2EEE7',
-    border: 'rgba(15,17,21,0.08)',
-    textPrimary: '#0F1115', // ink-950 (primary text, high-contrast UI)
-    textSecondary: '#3B404A', // ink-700
-    textTertiary: '#8A909C',  // ink-400
+    bg: '#F8F6F0',          // paper-50 warm cream canvas ("bg/page")
+    surface: '#FFFFFF',     // pure white card surface ("bg/surface")
+    surfaceAlt: '#EFECE4',  // warm sand well ("bg/well")
+    wellBg: '#EFECE4',
+    border: 'rgba(15,17,21,0.09)',
+    textPrimary: '#16181D', // ink-950 primary text
+    textSecondary: '#4B515C', // ink-700
+    textTertiary: '#818794',  // ink-400
 
-    // Brand Accent (Ember)
-    accent: '#E8552D',      // ember-500 (primary action, brand accent)
-    accentPressed: '#C94420', // ember-600
-    accentTint: '#FDEEE9',  // ember-50
-    accentSoft: '#FDEEE9',
+    // Brand Accent (Biblo Cobalt Blue from Figma Foundations)
+    accent: '#1B55E2',        // primary cobalt blue (buttons, active nav, Bean)
+    accentPressed: '#1543B5', // pressed state
+    accentTint: '#E9F0FD',    // soft sky blue tint
+    accentSoft: '#E9F0FD',
 
     // Semantic Colours (Never used decoratively)
-    settled: '#14865B',     // settled-600 (payment verified, order complete, healthy)
-    settledTint: '#E7F5EE', // settled-50
+    settled: '#14865B',       // green (PAID stamp, verified, delivered, settled)
+    settledTint: '#E7F5EE',
     success: '#14865B',
     successSoft: '#E7F5EE',
 
-    review: '#B7791F',      // review-600 (needs human decision, amber)
-    reviewTint: '#FBF3E4',  // review-50
-    warning: '#B7791F',
+    review: '#A96A12',        // amber (Needs you, HELD stamp, held funds)
+    reviewTint: '#FBF3E4',
+    warning: '#A96A12',
     warningSoft: '#FBF3E4',
 
-    alert: '#C8322B',       // alert-600 (failed, rejected, overdue, danger)
-    alertTint: '#FBE9E8',   // alert-50
-    danger: '#C8322B',
+    alert: '#B93832',         // red (Problem, destructive actions, failed)
+    alertTint: '#FBE9E8',
+    danger: '#B93832',
     dangerSoft: '#FBE9E8',
 
-    signal: '#2F6FDB',      // signal-600 (information, AI-generated suggestion, link)
-    signalTint: '#E9F0FD',  // signal-50
+    signal: '#1B55E2',        // information / Biblo active / HANDLED stamp
+    signalTint: '#E9F0FD',
   },
   dark: {
-    bg: '#0B0C0F',          // Base dark (deep near-black, OLED battery saver)
-    surface: '#15171C',     // Elevated card surface
-    surfaceAlt: '#1C1F26',  // Well background
+    bg: '#0B0C0F',            // OLED deep near-black
+    surface: '#15171C',       // elevated card surface
+    surfaceAlt: '#1C1F26',    // well background
     wellBg: '#1C1F26',
-    border: 'rgba(255,255,255,0.08)',
+    border: 'rgba(255,255,255,0.09)',
     textPrimary: '#F4F5F7',
     textSecondary: '#B5BAC4',
     textTertiary: '#7C828E',
 
-    // Brand Accent (Lifted Ember for dark-background contrast)
-    accent: '#F26A45',
-    accentPressed: '#E8552D',
-    accentTint: 'rgba(242,106,69,0.16)',
-    accentSoft: 'rgba(242,106,69,0.16)',
+    // Brand Accent (Lifted Cobalt Blue for dark contrast)
+    accent: '#4B7BF5',
+    accentPressed: '#3464E0',
+    accentTint: 'rgba(75,123,245,0.18)',
+    accentSoft: 'rgba(75,123,245,0.18)',
 
     // Semantics
     settled: '#3DC58A',
@@ -75,16 +75,16 @@ export const colors = {
     dangerSoft: 'rgba(240,116,108,0.14)',
 
     signal: '#6A9DFF',
-    signalTint: 'rgba(106,157,255,0.14)',
+    signalTint: 'rgba(106,157,255,0.16)',
   },
 };
 
 export type ThemeColors = typeof colors.light;
 
 export const radii = {
-  xs: 6,
-  sm: 10,
-  md: 16,
+  xs: 8,
+  sm: 12,
+  md: 18,
   lg: 24,
   pill: 999,
 };
@@ -95,37 +95,76 @@ export const spacing = (n: number) => n * 4;
 
 export const space = { 0: 0, 1: 4, 2: 8, 3: 12, 4: 16, 5: 20, 6: 24, 8: 32, 10: 40, 12: 48, 16: 64 };
 
+export const motion = {
+  micro: 150,     // blink, press
+  standard: 300,  // state swap, toast
+  emphasis: 450,  // hop, peek, stamp
+  countUp: 600,   // money count-up & receipt reveal
+  stepMin: 400,   // minimum readable work step interval
+};
+
+export type GlassTier = 'full' | 'medium' | 'lite' | 'off';
+
+/**
+ * Shared floating-layer glass tokens (Part 1B):
+ * - iOS 26+ uses native Liquid Glass on navigation/floating controls; iOS <26 falls back to translucent tint.
+ * - Android uses Biblo Glass on top of Material 3 Expressive floating surfaces with 4 runtime quality tiers.
+ */
 export const glass = {
   blur: 24,
   blurLite: 0,
-  tintLight: 'rgba(255,255,255,0.62)',
-  tintDark: 'rgba(28,31,38,0.56)',
-  borderLight: 'rgba(255,255,255,0.55)',
+  tintLight: 'rgba(255,255,255,0.94)',
+  tintDark: 'rgba(21,23,28,0.94)',
+  brandTintLight: 'rgba(27,85,226,0.06)',
+  brandTintDark: 'rgba(75,123,245,0.12)',
+  edgeHighlightLight: 'rgba(255,255,255,0.85)',
+  edgeHighlightDark: 'rgba(255,255,255,0.14)',
+  borderLight: 'rgba(15,17,21,0.08)',
   borderDark: 'rgba(255,255,255,0.10)',
   saturate: 1.6,
 };
+
+export function resolveBibloGlassTier(options: {
+  reduceEffects?: boolean;
+  reduceTransparency?: boolean;
+  frameJankDowngraded?: boolean;
+}): GlassTier {
+  if (options.reduceEffects || options.reduceTransparency) return 'off';
+  if (options.frameJankDowngraded) return 'lite';
+  if (Platform.OS === 'ios') {
+    const major = Number(String(Platform.Version).split('.')[0] || 0);
+    return major >= 26 ? 'full' : 'medium';
+  }
+  if (Platform.OS === 'android') {
+    const apiLevel = Number(Platform.Version || 0);
+    if (apiLevel >= 33) return 'full';   // Android 13+: blur + edge highlight + subtle refraction
+    if (apiLevel >= 31) return 'medium'; // Android 12: blur + edge highlight
+    return 'lite';                       // Android <=11: tinted translucent surface, zero blur
+  }
+  return 'medium';
+}
 
 export const shadows = {
   none: {},
   sm: {
     shadowColor: '#0F1115',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.06,
-    shadowRadius: 2,
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 6,
     elevation: 1,
   },
   md: {
     shadowColor: '#0F1115',
     shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.10,
-    shadowRadius: 24,
+    shadowOpacity: 0.08,
+    shadowRadius: 20,
     elevation: 3,
   },
   lg: {
     shadowColor: '#0F1115',
-    shadowOffset: { width: 0, height: 16 },
-    shadowOpacity: 0.16,
-    shadowRadius: 48,
+    shadowOffset: { width: 0, height: 14 },
+    shadowOpacity: 0.14,
+    shadowRadius: 32,
     elevation: 6,
   },
 };
@@ -134,5 +173,8 @@ export const typography = {
   tabularNums: {
     fontVariant: ['tabular-nums'],
   } as TextStyle,
+  mono: {
+    fontFamily: Platform.select({ ios: 'Menlo', android: 'monospace', default: 'monospace' }),
+    fontVariant: ['tabular-nums'],
+  } as TextStyle,
 };
-

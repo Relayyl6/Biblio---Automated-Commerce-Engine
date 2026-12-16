@@ -1,25 +1,30 @@
 # UI Registry — ACE / Biblio
 
-> Last updated: 2026-06-23. Inventory of every screen and reusable UI element that
+> Last updated: 2026-12-16. Inventory of every screen and reusable UI element that
 > exists today, plus where it lives and its status. Update this in the same change
 > whenever you add/rename a screen or component. See `ui-rules.md` + `ui-tokens.md`.
 
-## Merchant App — React Native + Expo (`ace-whatsapp/apps/merchant-app/`)
+## Merchant App — React Native + Expo (`ace-merchant-app/`)
 
-Routing: `expo-router` (file-based). `MERCHANT_ID` is currently hard-coded in
-`app/_layout.tsx` (no auth yet — Phase 2 = phone OTP via Firebase, per the doc).
+Routing: `expo-router` (file-based). Hardened Custom Auth via `expo-secure-store` (`src/store/authStore.ts`), zero-box `/hub` (`app/(tabs)/more.tsx`), and 4-tier Biblo Glass (`BibloGlassSurface`).
 
 | Screen / file | Route | Purpose | Status |
 |---|---|---|---|
-| `app/_layout.tsx` | root | Nav/tab setup; exports `MERCHANT_ID` constant. | ✅ foundation |
-| `app/index.tsx` | `/` | **Command Center** (home). Order velocity, cash flow, daily briefing, exception queue. | 🟡 placeholder layout — needs real exception data |
-| `app/catalog.tsx` | `/catalog` | **Inventory Oracle**: product list + WhatsApp catalog sync trigger. | 🟡 foundation, lists products |
-| `app/settings.tsx` | `/settings` | **Seller Voice**: edit name, tone_guide, business_policies, delivery_info, dialect → PATCH merchant-api. | ✅ functional |
-| `src/api/client.ts` | — | Typed HTTP client for merchant-api; exports `api`, `Dialect`, `Merchant`. | ✅ works |
+| `app/_layout.tsx` | root | Nav/tab setup, theme provider, SecureStore auth + scoped offline persistence (`30m` maxAge), full cache wipe on logout. | ✅ hardened |
+| `app/(tabs)/_layout.tsx` | `/(tabs)` | Dual tab sets: Set 1 (Home, Chats, Orders, Hub) and Set 2 (Inbox, CRM, Finance, Profile). | ✅ updated |
+| `app/(tabs)/index.tsx` | `/` | **Command Center** (home). Order velocity, cash flow, daily briefing, exception queue. | 🟡 functional (needs Phase 4 no-boxes polish) |
+| `app/(tabs)/more.tsx` | `/hub` | **Hub** (no-box architecture). Inline profile header, 3-tab quick tools, `ChannelConnectionsList`, `BibloGlassSurface` feature rows. | ✅ redesigned |
+| `app/(tabs)/profile.tsx` | `/profile` | **Profile** tab (replaces Tokens). Photo upload/remove (`exif: false` + 2MB magic-byte API), identity metadata, account/wallet/channels links. | ✅ built |
+| `app/settings.tsx` | `/settings` | **Settings**. Reorganized in Part 2 order: Account & Security, AI & Automation, Channels & Integrations, Notifications & Alerts, Appearance (Biblo Glass), Support & Legal (`consent_records`). | ✅ redesigned & wired |
+| `app/(tabs)/catalog.tsx` | `/catalog` | **Inventory Oracle**: product list + WhatsApp catalog sync trigger. | ✅ functional |
+| `src/components/Avatar.tsx` | — | Photo + deterministic brand-tinted initials rendered immediately (no blank state). | ✅ reusable |
+| `src/components/BibloGlassSurface.tsx` | — | 4-tier glass container (`full`/`medium`/`lite`/`off`) + OS Reduce Transparency / `reduceEffects` fallback. | ✅ reusable |
+| `src/components/ChannelConnectionsList.tsx` | — | Shared Channels list (WhatsApp Quick Connect + ToS consent modal, Email forwarding, Business API waitlist). | ✅ reusable |
+| `src/components/PulsingSkeleton.tsx` | — | Single shared Reanimated opacity + `useReducedMotion()` + custom skeletons (`HubSkeleton`, `InboxSkeleton`, `ProfileSkeleton`, `FinanceSkeleton`, etc.). | ✅ reusable |
+| `src/components/SettingsRows.tsx` | — | Reusable typed `NavRow`, `ToggleRow`, `StepRow`, `ThemePicker` with `>=13px` readable typography & icon+text semantics. | ✅ reusable |
+| `src/api/client.ts` | — | Typed HTTP client for merchant-api with SecureStore bearer auth and Zod-safe settings/profile/consent mutations. | ✅ hardened |
 
-**Not built (spec'd in BIBLO):** Conversation Hub (unified timeline, AI confidence per
-chat), Financial Dashboard (reconciliation, receivables, margins), Autonomous Settings
-(autonomy boundaries, connected accounts), exception-resolution one-tap cards.
+**Planned (Phases 4–6):** Email Lead Inbox UI (Part 5), Home no-boxes polish, native Dev Build for Biblo Floating Assistant / iOS Live Activities & Widgets (Part 5B).
 
 ## Admin Portal — Vite + React (`ace-whatsapp/apps/admin-portal/`)
 

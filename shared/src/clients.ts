@@ -1,8 +1,12 @@
 import { logger } from "@ace/shared/logger.js";
 import dns from "node:dns";
+import net from "node:net";
 
 if (typeof dns.setDefaultResultOrder === "function") {
   dns.setDefaultResultOrder("ipv4first");
+}
+if (typeof net.setDefaultAutoSelectFamily === "function") {
+  net.setDefaultAutoSelectFamily(false);
 }
 // Override DNS servers to use Google DNS — the WSL bridge (172.x.x.x) used by
 // Windows as its default DNS resolver intermittently fails to resolve external
@@ -25,7 +29,8 @@ export const sql = postgres(connectionString, {
   // for PgBouncer transaction mode compatibility.
   max: 10,
   idle_timeout: 20,
-  connect_timeout: 15,
+  connect_timeout: 25,
+  max_lifetime: 60 * 15,
   prepare: false, // Required for PgBouncer / Neon transaction pooler
 });
 
@@ -43,6 +48,8 @@ export function jsonb(value: unknown): ReturnType<typeof sql.json> {
 const redisUrl = process.env.REDIS_URL ?? "redis://127.0.0.1:6381";
 export const redis = new Redis(redisUrl, {
   maxRetriesPerRequest: null,
+  enableReadyCheck: false,
+  keepAlive: 10000,
   connectTimeout: 10000,
   lazyConnect: false,
   retryStrategy(times) {

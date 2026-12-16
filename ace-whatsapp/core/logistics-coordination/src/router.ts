@@ -1,6 +1,7 @@
 import { OrderPayload, LogisticsProvider, DispatchResult } from './types.js';
 import { KwikAdapter } from './adapters/kwik.js';
 import { SendboxAdapter } from './adapters/sendbox.js';
+import { FezAdapter } from './adapters/fez.js';
 import P from 'pino';
 
 const logger = P({ level: process.env.LOG_LEVEL || 'info' });
@@ -8,10 +9,12 @@ const logger = P({ level: process.env.LOG_LEVEL || 'info' });
 export class DispatchRouter {
   private kwik: KwikAdapter;
   private sendbox: SendboxAdapter;
+  private fez: FezAdapter;
 
   constructor() {
     this.kwik = new KwikAdapter();
     this.sendbox = new SendboxAdapter();
+    this.fez = new FezAdapter();
   }
 
   /**
@@ -71,7 +74,8 @@ export class DispatchRouter {
     }
   }
 
-  getProvider(name: 'kwik' | 'sendbox'): LogisticsProvider {
+  getProvider(name: 'kwik' | 'sendbox' | 'fez'): LogisticsProvider {
+    if (name === 'fez') return this.fez;
     return name === 'kwik' ? this.kwik : this.sendbox;
   }
 }

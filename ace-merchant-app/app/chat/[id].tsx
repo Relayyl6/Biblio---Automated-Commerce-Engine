@@ -4,7 +4,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { ArrowLeft, Bot, MoreVertical, Phone, UserCheck, ShieldAlert, CreditCard, Copy, X, RefreshCw, AlertCircle } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useChatDetails, useTakeoverChat, useReleaseTakeoverChat, useSendChatMessage } from '../../src/api/client';
+import { useChatDetails, useTakeoverChat, useReleaseTakeoverChat, useSendChatMessage, useReportChatVendorTyping } from '../../src/api/client';
 import { useAlert } from '../../src/store/alertStore';
 import { colors } from '../../theme';
 import { Avatar } from '../../src/components/Avatar';
@@ -14,7 +14,9 @@ import { ChatInputBar } from '../../src/components/ChatInputBar';
 import { TypingIndicator } from '../../src/components/TypingIndicator';
 import { ChatLoadSkeleton, InlineLoadingDots } from '../../src/components/PulsingSkeleton';
 import { EmptyState } from '../../src/components/EmptyState';
+import { BeanMascot } from '../../src/components/BeanMascot';
 import { decodeRouteParam, safeHaptics, normalizePhoneNumber } from '../../src/utils/sanitizers';
+import { useKeyboardBottomInset } from '../../src/hooks/useKeyboardBottomInset';
 
 export default function ChatDetailScreen() {
   const { id } = useLocalSearchParams();
@@ -29,17 +31,70 @@ export default function ChatDetailScreen() {
   const takeoverMutation = useTakeoverChat();
   const releaseTakeoverMutation = useReleaseTakeoverChat();
   const sendMutation = useSendChatMessage();
+  const reportVendorTypingMutation = useReportChatVendorTyping();
 
   const [replyText, setReplyText] = useState('');
   const [showOptionsModal, setShowOptionsModal] = useState(false);
+  const [localVendorChatActive, setLocalVendorChatActive] = useState(false);
+  const [remainingTakeoverSec, setRemainingTakeoverSec] = useState(0);
+  const lastTypingPingRef = useRef(0);
   const scrollRef = useRef<any>(null);
+  const {
+    containerRef: chatRootRef,
+    onContainerLayout: handleChatLayout,
+    bottomPadding: chatBottomPadding,
+  } = useKeyboardBottomInset({
+    closedMinPadding: 0,
+    openPadding: 6,
+    onKeyboardShow: () => {
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 60);
+    },
+  });
 
-  const isHumanOverride = chatData?.isHumanOverride || false;
+  const isHumanOverride = Boolean(chatData?.isHumanOverride || localVendorChatActive);
   const messages: ChatMessage[] = Array.isArray(chatData?.messages) ? chatData.messages : [];
   const customerName = chatData?.customerName || (customerId ? `Customer ${customerId}` : 'Customer');
   const customerPhone = chatData?.customerPhone || (customerId && (customerId.startsWith('+') || /^\d+$/.test(customerId)) ? customerId : undefined);
-  const isAiComposing = chatData?.isAiComposing || false;
+  const isAiComposing = !isHumanOverride && Boolean(chatData?.isAiComposing);
   const aiDraftMessage = chatData?.aiDraftMessage || '';
+
+  useEffect(() => {
+    const serverSec = Number(chatData?.vendorTakeoverRemainingSec || 0);
+    if (chatData?.vendorChatActive && serverSec > 0) {
+      setLocalVendorChatActive(true);
+      setRemainingTakeoverSec(serverSec);
+    } else if (!chatData?.isHumanOverride) {
+      setLocalVendorChatActive(false);
+      setRemainingTakeoverSec(0);
+    }
+  }, [chatData?.vendorChatActive, chatData?.vendorTakeoverRemainingSec, chatData?.isHumanOverride]);
+
+  // 5-minute countdown: if vendor stops replying for 300s, Biblo automatically regains precedence
+  useEffect(() => {
+    if (!localVendorChatActive || remainingTakeoverSec <= 0) return;
+    const timer = setInterval(() => {
+      setRemainingTakeoverSec((prev) => {
+        if (prev <= 1) {
+          setLocalVendorChatActive(false);
+          refetch();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [localVendorChatActive, remainingTakeoverSec > 0]);
+
+  const handleVendorTypingStart = () => {
+    if (!customerId) return;
+    setLocalVendorChatActive(true);
+    setRemainingTakeoverSec(300); // 5-minute vendor chat window
+    const now = Date.now();
+    if (now - lastTypingPingRef.current > 4000) {
+      lastTypingPingRef.current = now;
+      reportVendorTypingMutation.mutate({ customerId, active: true });
+    }
+  };
 
   const grouped = groupMessagesByDay(messages as any);
 
@@ -93,6 +148,8 @@ export default function ChatDetailScreen() {
     try {
       await sendMutation.mutateAsync({ customerId, text });
       setReplyText('');
+      setLocalVendorChatActive(true);
+      setRemainingTakeoverSec(300); // Refresh 5-min window after vendor reply
       refetch();
     } catch (e: any) {
       alert.error('Failed to Send', e?.message || 'Could not deliver message to customer.');
@@ -100,7 +157,17 @@ export default function ChatDetailScreen() {
   };
 
   return (
-    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, backgroundColor: c.bg }} keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 0}>
+    <KeyboardAvoidingView
+      ref={chatRootRef as any}
+      onLayout={handleChatLayout}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      style={{
+        flex: 1,
+        backgroundColor: c.bg,
+        paddingBottom: Platform.OS === 'android' ? chatBottomPadding : 0,
+      }}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 0}
+    >
       <View
         style={{
           backgroundColor: c.surface,
@@ -109,7 +176,7 @@ export default function ChatDetailScreen() {
         }}
         className="px-4 pb-3 border-b flex-row items-center"
       >
-        <Pressable onPress={() => router.back()} hitSlop={10} className="mr-2 active:opacity-60 p-1">
+        <Pressable onPress={() => (router.canGoBack() ? router.back() : router.replace('/(tabs)/chats' as any))} hitSlop={10} className="mr-2 active:opacity-60 p-1">
           <ArrowLeft size={24} color={c.textPrimary} />
         </Pressable>
 
@@ -147,9 +214,14 @@ export default function ChatDetailScreen() {
 
       {!isHumanOverride ? (
         <View style={{ backgroundColor: c.accentSoft }} className="px-4 py-2.5 flex-row items-center justify-between">
-          <Text style={{ color: c.textPrimary }} className="text-xs flex-1 mr-3">
-            Biblo AI is replying automatically. Take over any time to respond yourself.
-          </Text>
+          <View className="flex-row items-center flex-1 mr-3">
+            <View className="mr-2">
+              <BeanMascot state="working" size="xs" />
+            </View>
+            <Text style={{ color: c.textPrimary }} className="text-xs flex-1 font-medium">
+              Biblo is handling replies automatically. Step in anytime.
+            </Text>
+          </View>
           <Pressable onPress={handleTakeover} disabled={takeoverMutation.isPending} className="active:opacity-70">
             {takeoverMutation.isPending ? (
               <InlineLoadingDots color={c.accent} />
@@ -161,16 +233,21 @@ export default function ChatDetailScreen() {
           </Pressable>
         </View>
       ) : (
-        <View style={{ backgroundColor: '#22C55E1A' }} className="px-4 py-2.5 flex-row items-center justify-between">
-          <Text style={{ color: c.textPrimary }} className="text-xs flex-1 mr-3">
-            Manual takeover active. AI responses paused.
-          </Text>
+        <View style={{ backgroundColor: c.settledTint }} className="px-4 py-2.5 flex-row items-center justify-between">
+          <View className="flex-row items-center flex-1 mr-3">
+            <View className="mr-2">
+              <BeanMascot state="stepped_back" size="xs" />
+            </View>
+            <Text style={{ color: c.textPrimary }} className="text-xs flex-1 font-medium">
+              You’re replying. I’ll stay quiet.
+            </Text>
+          </View>
           <Pressable onPress={handleReleaseTakeover} disabled={releaseTakeoverMutation.isPending} className="active:opacity-70">
             {releaseTakeoverMutation.isPending ? (
-              <InlineLoadingDots color="#22C55E" />
+              <InlineLoadingDots color={c.settled} />
             ) : (
-              <Text style={{ color: '#22C55E' }} className="text-xs font-bold">
-                Hand back to AI
+              <Text style={{ color: c.settled }} className="text-xs font-bold">
+                Hand back to Biblo
               </Text>
             )}
           </Pressable>
@@ -203,11 +280,11 @@ export default function ChatDetailScreen() {
           <ChatLoadSkeleton />
         ) : !customerId ? (
           <EmptyState
-            icon={AlertCircle}
-            title="Conversation Not Found"
-            subtitle="The chat route did not provide a valid customer identifier."
-            actionLabel="Return to Chats"
-            onAction={() => router.back()}
+            beanState="problem"
+            title="I couldn't open this chat"
+            subtitle="This conversation link didn't include a customer number. Tap below to head back."
+            actionLabel="Back to Chats"
+            onAction={() => (router.canGoBack() ? router.back() : router.replace('/(tabs)/chats' as any))}
           />
         ) : (
           <>
@@ -242,6 +319,9 @@ export default function ChatDetailScreen() {
         isSending={sendMutation.isPending}
         onRequestTakeover={handleTakeover}
         isTakingOver={takeoverMutation.isPending}
+        aiGhostDraft={aiDraftMessage}
+        onVendorTypingStart={handleVendorTypingStart}
+        remainingTakeoverSec={remainingTakeoverSec}
       />
 
       {/* Options Sheet Modal */}

@@ -10,7 +10,7 @@ export async function handleReviewRequest(appointmentId: string, merchantId: str
 
   const text = `Hi! We hope you loved your session with ${merchantName}.\n\nCould you leave us a quick review? ${reviewLink}\n\nThank you for supporting us!`;
 
-  const outboundQueue = new Queue("outbound-messages", {
+  const outboundQueue = new Queue("outbound_messages", {
     connection: { ...redis.options, maxRetriesPerRequest: null }
   });
 

@@ -17,6 +17,8 @@ function mapStateToOrderStatus(status: string): string {
       return 'delivered';
     case 'cancelled':
       return 'cancelled';
+    case 'needs_review':
+      return 'needs_review';
     default:
       return 'pending';
   }
@@ -108,10 +110,24 @@ export function transition(
       if (event.type === "ORDER_CANCELLED") {
         return { status: "cancelled", orderId: state.orderId, reason: event.reason };
       }
+      if (event.type === "FLAGGED_FOR_REVIEW") {
+        return {
+          status: "needs_review",
+          orderId: state.orderId,
+          previousStatus: "draft",
+          reason: event.reason,
+          flaggedAt: event.flaggedAt ?? Date.now(),
+          items: state.items,
+          total: state.quotedTotal,
+          fulfillmentType: state.fulfillmentType,
+          deliveryAddress: state.deliveryAddress,
+          pickupAddress: state.pickupAddress,
+        };
+      }
       throw new TransitionError(
         state.status,
         event.type,
-        "draft orders can only get a payment link or be cancelled",
+        "draft orders can only get a payment link, be cancelled, or be flagged for review",
       );
     }
 
@@ -145,10 +161,26 @@ export function transition(
       if (event.type === "ORDER_CANCELLED") {
         return { status: "cancelled", orderId: state.orderId, reason: event.reason };
       }
+      if (event.type === "FLAGGED_FOR_REVIEW") {
+        return {
+          status: "needs_review",
+          orderId: state.orderId,
+          previousStatus: "awaiting_payment",
+          reason: event.reason,
+          flaggedAt: event.flaggedAt ?? Date.now(),
+          items: state.items,
+          total: state.total,
+          virtualAccountNumber: state.virtualAccountNumber,
+          expiresAt: state.expiresAt,
+          fulfillmentType: state.fulfillmentType,
+          deliveryAddress: state.deliveryAddress,
+          pickupAddress: state.pickupAddress,
+        };
+      }
       throw new TransitionError(
         state.status,
         event.type,
-        "awaiting_payment can only resolve to payment_verified, timeout, or cancellation",
+        "awaiting_payment can only resolve to payment_verified, timeout, cancellation, or needs_review",
       );
     }
 
@@ -173,10 +205,31 @@ export function transition(
           orderId: state.orderId,
           items: state.items,
           riderTrackingUrl: event.trackingUrl,
+          total: state.total,
+          paidAt: state.paidAt,
+          fulfillmentType: state.fulfillmentType,
+          deliveryAddress: state.deliveryAddress,
+          pickupAddress: state.pickupAddress,
+          dispatchId: event.dispatchId,
         };
       }
       if (event.type === "ORDER_CANCELLED") {
         return { status: "cancelled", orderId: state.orderId, reason: event.reason };
+      }
+      if (event.type === "FLAGGED_FOR_REVIEW") {
+        return {
+          status: "needs_review",
+          orderId: state.orderId,
+          previousStatus: "payment_verified",
+          reason: event.reason,
+          flaggedAt: event.flaggedAt ?? Date.now(),
+          items: state.items,
+          total: state.total,
+          paidAt: state.paidAt,
+          fulfillmentType: state.fulfillmentType,
+          deliveryAddress: state.deliveryAddress,
+          pickupAddress: state.pickupAddress,
+        };
       }
       throw new TransitionError(
         state.status,
@@ -192,10 +245,24 @@ export function transition(
       if (event.type === "ORDER_CANCELLED") {
         return { status: "cancelled", orderId: state.orderId, reason: event.reason };
       }
+      if (event.type === "FLAGGED_FOR_REVIEW") {
+        return {
+          status: "needs_review",
+          orderId: state.orderId,
+          previousStatus: "ready_for_pickup",
+          reason: event.reason,
+          flaggedAt: event.flaggedAt ?? Date.now(),
+          items: state.items,
+          total: state.total,
+          paidAt: state.paidAt,
+          fulfillmentType: "pickup",
+          pickupAddress: state.pickupAddress,
+        };
+      }
       throw new TransitionError(
         state.status,
         event.type,
-        "ready_for_pickup orders can only transition to delivered via PICKUP_CONFIRMED or cancelled",
+        "ready_for_pickup orders can only transition to delivered via PICKUP_CONFIRMED, cancelled, or needs_review",
       );
     }
 
@@ -203,8 +270,102 @@ export function transition(
       if (event.type === "DELIVERY_CONFIRMED") {
         return { status: "delivered", orderId: state.orderId };
       }
+      if (event.type === "RIDER_CANCELLED") {
+        return {
+          status: "payment_verified",
+          orderId: state.orderId,
+          items: state.items,
+          total: state.total ?? 0,
+          paidAt: state.paidAt ?? Date.now(),
+          fulfillmentType: state.fulfillmentType || "delivery",
+          deliveryAddress: state.deliveryAddress,
+          pickupAddress: state.pickupAddress,
+        };
+      }
       if (event.type === "DELIVERY_FAILED") {
         return { status: "cancelled", orderId: state.orderId, reason: event.reason || "delivery_failed" };
+      }
+      if (event.type === "ORDER_CANCELLED") {
+        return { status: "cancelled", orderId: state.orderId, reason: event.reason };
+      }
+      if (event.type === "FLAGGED_FOR_REVIEW") {
+        return {
+          status: "needs_review",
+          orderId: state.orderId,
+          previousStatus: "out_for_delivery",
+          reason: event.reason,
+          flaggedAt: event.flaggedAt ?? Date.now(),
+          items: state.items,
+          total: state.total,
+          paidAt: state.paidAt,
+          fulfillmentType: state.fulfillmentType,
+          deliveryAddress: state.deliveryAddress,
+          pickupAddress: state.pickupAddress,
+          riderTrackingUrl: state.riderTrackingUrl,
+          dispatchId: state.dispatchId,
+        };
+      }
+      throw new TransitionError(
+        state.status,
+        event.type,
+        "out_for_delivery can only resolve to delivered, rider_cancelled, delivery_failed, cancelled, or needs_review",
+      );
+    }
+
+    case "needs_review": {
+      if (event.type === "REVIEW_RESOLVED") {
+        switch (event.targetStatus) {
+          case "awaiting_payment":
+            return {
+              status: "awaiting_payment",
+              orderId: state.orderId,
+              items: state.items ?? [],
+              total: state.total ?? 0,
+              virtualAccountNumber: state.virtualAccountNumber ?? "manual_review",
+              expiresAt: state.expiresAt ?? Date.now() + 30 * 60_000,
+              fulfillmentType: state.fulfillmentType,
+              deliveryAddress: state.deliveryAddress,
+              pickupAddress: state.pickupAddress,
+            };
+          case "payment_verified":
+            return {
+              status: "payment_verified",
+              orderId: state.orderId,
+              items: state.items ?? [],
+              total: state.total ?? 0,
+              paidAt: state.paidAt ?? Date.now(),
+              fulfillmentType: state.fulfillmentType,
+              deliveryAddress: state.deliveryAddress,
+              pickupAddress: state.pickupAddress,
+            };
+          case "ready_for_pickup":
+            return {
+              status: "ready_for_pickup",
+              orderId: state.orderId,
+              items: state.items ?? [],
+              total: state.total ?? 0,
+              paidAt: state.paidAt ?? Date.now(),
+              pickupCode: "REVIEW",
+              pickupAddress: state.pickupAddress ?? "Merchant Store Location",
+            };
+          case "out_for_delivery":
+            return {
+              status: "out_for_delivery",
+              orderId: state.orderId,
+              items: state.items ?? [],
+              riderTrackingUrl: event.trackingUrl ?? state.riderTrackingUrl ?? "",
+              total: state.total,
+              paidAt: state.paidAt,
+              fulfillmentType: state.fulfillmentType,
+              deliveryAddress: state.deliveryAddress,
+              pickupAddress: state.pickupAddress,
+              dispatchId: event.dispatchId ?? state.dispatchId,
+            };
+          case "delivered":
+            return { status: "delivered", orderId: state.orderId };
+          case "cancelled":
+            return { status: "cancelled", orderId: state.orderId, reason: event.resolutionNote };
+        }
       }
       if (event.type === "ORDER_CANCELLED") {
         return { status: "cancelled", orderId: state.orderId, reason: event.reason };
@@ -212,7 +373,7 @@ export function transition(
       throw new TransitionError(
         state.status,
         event.type,
-        "out_for_delivery can only resolve to delivered, delivery_failed, or cancelled",
+        "needs_review orders can only transition via REVIEW_RESOLVED or ORDER_CANCELLED",
       );
     }
 

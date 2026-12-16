@@ -35,6 +35,7 @@ import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
 import type { VendorConfig } from "./sessionManager.js";
 import { postProductToStatus } from "./statusPoster.js";
 import { downloadBuffer, transcribeBuffer, unwrapWAMessage, isValidImageBuffer } from "./mediaProcessor.js";
+import { meterGroqChatCompletion } from "../../../../shared/ai-sdk/metering.js";
 
 // ─── Cloudinary config ────────────────────────────────────────────────────────
 // Configured once at module load. If any credential is absent, uploadImage()
@@ -215,7 +216,7 @@ export async function parseVendorSubmission(
       const audioBuffer = await downloadBuffer(msg, sock, 15_000);
       if (audioBuffer) {
         const mimetype = msgContent?.audioMessage?.mimetype;
-        audioTranscript = await transcribeBuffer(audioBuffer, mimetype);
+        audioTranscript = await transcribeBuffer(audioBuffer, mimetype, vendor.id);
       }
     } catch (err) {
       logger.warn({ err, vendorId: vendor.id }, "Audio transcription failed — proceeding without it");
@@ -321,7 +322,7 @@ async function processGroupedVendorSubmission(
   // ── Groq extraction with full consolidated context ────────────────────────
   let parsed: ParsedProduct;
   try {
-    parsed = await parseWithGroq(imageBuffer, cleanContent);
+    parsed = await parseWithGroq(imageBuffer, cleanContent, vendor.id);
   } catch (err) {
     logger.error({ err, vendorId: vendor.id, cleanContent }, "Groq parse failed on grouped submission");
     if (senderJid) {
@@ -569,7 +570,8 @@ function extractPriceFromText(text: string): number | null {
 
 async function parseWithGroq(
   imageBuffer: Buffer | null,
-  textContext: string
+  textContext: string,
+  merchantId?: string,
 ): Promise<ParsedProduct> {
   const client = getGroq();
   const messages: Groq.Chat.ChatCompletionMessageParam[] = [];
@@ -594,12 +596,15 @@ async function parseWithGroq(
     // NOTE: llama-3.2-11b-vision-preview does NOT support response_format JSON mode.
     // We ask for JSON in the prompt and parse robustly instead.
     try {
-      const response = await client.chat.completions.create({
-        model: "llama-3.2-11b-vision-preview",
-        max_tokens: 512,
-        temperature: 0.1,
-        messages,
-      });
+      const response = await meterGroqChatCompletion(
+        { merchantId: merchantId || "", feature: "inventory_parser_vision" },
+        () => client.chat.completions.create({
+          model: "llama-3.2-11b-vision-preview",
+          max_tokens: 512,
+          temperature: 0.1,
+          messages,
+        }),
+      );
       rawContent = response.choices[0]?.message?.content ?? "{}";
     } catch (err: any) {
       if (err?.error?.error?.code === "model_decommissioned" || err?.status === 400 || err?.status === 404) {
@@ -607,13 +612,16 @@ async function parseWithGroq(
           throw new Error("Vision analysis is unavailable and no caption was provided with the photo. Please include a description with price.");
         }
         // Groq took their vision models offline. Fallback to text-only extraction using the caption text.
-        const textResponse = await client.chat.completions.create({
-          model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
-          max_tokens: 512,
-          temperature: 0.1,
-          response_format: { type: "json_object" },
-          messages: [{ role: "user", content: GROQ_PARSE_PROMPT(textContext) }],
-        });
+        const textResponse = await meterGroqChatCompletion(
+          { merchantId: merchantId || "", feature: "inventory_parser_text_fallback" },
+          () => client.chat.completions.create({
+            model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+            max_tokens: 512,
+            temperature: 0.1,
+            response_format: { type: "json_object" },
+            messages: [{ role: "user", content: GROQ_PARSE_PROMPT(textContext) }],
+          }),
+        );
         rawContent = textResponse.choices[0]?.message?.content ?? "{}";
       } else {
         throw err;
@@ -626,13 +634,16 @@ async function parseWithGroq(
       content: GROQ_PARSE_PROMPT(textContext),
     });
 
-    const response = await client.chat.completions.create({
-      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
-      max_tokens: 512,
-      temperature: 0.1,
-      response_format: { type: "json_object" },
-      messages,
-    });
+    const response = await meterGroqChatCompletion(
+      { merchantId: merchantId || "", feature: "inventory_parser_text" },
+      () => client.chat.completions.create({
+        model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+        max_tokens: 512,
+        temperature: 0.1,
+        response_format: { type: "json_object" },
+        messages,
+      }),
+    );
     rawContent = response.choices[0]?.message?.content ?? "{}";
   }
 

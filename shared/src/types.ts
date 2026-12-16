@@ -169,9 +169,32 @@ export type OrderState =
       orderId: string;
       items: OrderItem[];
       riderTrackingUrl: string;
+      total?: number;
+      paidAt?: number;
+      fulfillmentType?: OrderFulfillmentType;
+      deliveryAddress?: string;
+      pickupAddress?: string;
+      dispatchId?: string;
     }
   | { status: "delivered"; orderId: string }
-  | { status: "cancelled"; orderId: string; reason: string };
+  | { status: "cancelled"; orderId: string; reason: string }
+  | {
+      status: "needs_review";
+      orderId: string;
+      previousStatus: Exclude<OrderState["status"], "needs_review" | "no_order">;
+      reason: string;
+      flaggedAt: number;
+      items?: OrderItem[];
+      total?: number;
+      paidAt?: number;
+      fulfillmentType?: OrderFulfillmentType;
+      deliveryAddress?: string;
+      pickupAddress?: string;
+      virtualAccountNumber?: string;
+      expiresAt?: number;
+      riderTrackingUrl?: string;
+      dispatchId?: string;
+    };
 
 export interface OrderItem {
   sku: string;
@@ -192,10 +215,19 @@ export type OrderEvent =
   | { type: "ORDER_READY_FOR_PICKUP"; pickupCode: string; pickupAddress: string }
   | { type: "PICKUP_CONFIRMED"; pickupCode?: string }
   | { type: "PAYMENT_TIMEOUT" }
-  | { type: "RIDER_ASSIGNED"; trackingUrl: string }
+  | { type: "RIDER_ASSIGNED"; trackingUrl: string; dispatchId?: string; provider?: string }
+  | { type: "RIDER_CANCELLED"; reason: string; dispatchId?: string }
   | { type: "DELIVERY_CONFIRMED" }
   | { type: "DELIVERY_FAILED"; reason?: string }
-  | { type: "ORDER_CANCELLED"; reason: string };
+  | { type: "ORDER_CANCELLED"; reason: string }
+  | { type: "FLAGGED_FOR_REVIEW"; reason: string; flaggedAt?: number }
+  | {
+      type: "REVIEW_RESOLVED";
+      targetStatus: "awaiting_payment" | "payment_verified" | "ready_for_pickup" | "out_for_delivery" | "delivered" | "cancelled";
+      resolutionNote: string;
+      trackingUrl?: string;
+      dispatchId?: string;
+    };
 
 /** A message the agent wants to send back to the customer. */
 export interface OutboundMessage {

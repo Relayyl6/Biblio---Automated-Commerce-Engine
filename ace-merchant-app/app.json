@@ -9,10 +9,17 @@
     "backgroundColor": "#090A0C",
     "ios": {
       "bundleIdentifier": "com.yemuel.biblio",
-      "supportsTablet": true
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "We need your exact GPS location so riders find your shop accurately."
+      }
     },
     "android": {
       "package": "com.yemuel.biblio",
+      "permissions": [
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_COARSE_LOCATION"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#090A0C",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -20,7 +27,8 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "backgroundColor": "#090A0C",
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "softwareKeyboardLayoutMode": "resize"
     },
     "web": {
       "favicon": "./assets/favicon.png",
@@ -29,7 +37,14 @@
     "scheme": "acemerchant",
     "plugins": [
       "expo-router",
-      "expo-secure-store"
+      "expo-secure-store",
+      "./plugins/withBibloNativeCapabilities",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "We need your exact GPS location so riders find your shop accurately."
+        }
+      ]
     ],
     "extra": {
       "router": {
@@ -40,6 +55,14 @@
       "eas": {
         "projectId": "23fb92b5-126c-440a-9905-50a78e359efd"
       }
+    },
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/23fb92b5-126c-440a-9905-50a78e359efd",
+      "checkAutomatically": "ON_LOAD",
+      "fallbackToCacheTimeout": 0
     },
     "owner": "yemuel"
   }

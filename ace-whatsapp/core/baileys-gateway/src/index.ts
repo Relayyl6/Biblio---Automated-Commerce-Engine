@@ -25,7 +25,7 @@ import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import P from "pino";
 import { sql } from "@ace/shared/clients";
-import { createSession, getSession, getAllActiveSessions, pairVendorNumber, getSessionStatus } from "./sessionManager.js";
+import { createSession, getSession, getAllActiveSessions, pairVendorNumber, getSessionStatus, disconnectVendorSession } from "./sessionManager.js";
 import { startStatusCron, runStatusCron, getStatusCandidates, postProductToStatusBySku } from "./statusPoster.js";
 import { sendViaBaileys, canSendViaBaileys } from "./outboundAdapter.js";
 import type { OutboundMessage } from "@ace/shared/types";
@@ -48,6 +48,24 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? "http://localhost:3000,ht
   await app.register(rateLimit, {
     max: 100,
     timeWindow: '1 minute'
+  });
+
+  // Authenticate all internal gateway calls (except /health) via INTERNAL_SERVICE_SECRET
+  app.addHook("onRequest", async (request, reply) => {
+    const path = (request.url || "").split("?")[0];
+    if (path === "/health") return;
+    const expected = process.env.INTERNAL_SERVICE_SECRET?.trim();
+    if (!expected) {
+      if (process.env.NODE_ENV === "production") {
+        return reply.code(503).send({ error: "INTERNAL_SERVICE_SECRET not configured" });
+      }
+      return;
+    }
+    const provided = String(request.headers["x-internal-secret"] || "").trim();
+    const { timingSafeSecretMatch } = await import("@ace/shared/auth/otpSecurity.js");
+    if (!timingSafeSecretMatch(provided, expected)) {
+      return reply.code(401).send({ error: "Unauthorized internal service call" });
+    }
   });
 
   app.setNotFoundHandler((request, reply) => {
@@ -98,6 +116,17 @@ app.post("/sessions/:vendorId/connect", async (req, reply) => {
   try {
     await createSession(vendorId);
     return reply.send({ ok: true, message: `Session creation started for vendor ${vendorId}` });
+  } catch (err) {
+    return reply.code(500).send({ ok: false, error: (err as Error).message });
+  }
+});
+
+// ─── Disconnect / Unlink a vendor session ─────────────────────────────────────
+app.post("/sessions/:vendorId/disconnect", async (req, reply) => {
+  const { vendorId } = req.params as { vendorId: string };
+  try {
+    await disconnectVendorSession(vendorId);
+    return reply.send({ ok: true, message: `WhatsApp unlinked cleanly for vendor ${vendorId}` });
   } catch (err) {
     return reply.code(500).send({ ok: false, error: (err as Error).message });
   }

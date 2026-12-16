@@ -15,6 +15,7 @@ import {
 import { CameraView, CameraType, FlashMode, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import { safeHaptics } from '../utils/sanitizers';
+import { useKeyboardBottomInset } from '../hooks/useKeyboardBottomInset';
 import {
   Camera,
   SwitchCamera,
@@ -108,6 +109,11 @@ export default function InAppCameraModal({
   const [isCapturing, setIsCapturing] = useState(false);
   const [capturedPhoto, setCapturedPhoto] = useState<{ uri: string; base64: string } | null>(null);
   const [note, setNote] = useState('');
+  const {
+    containerRef: reviewContainerRef,
+    onContainerLayout: handleReviewLayout,
+    bottomPadding: reviewBottomPadding,
+  } = useKeyboardBottomInset({ closedMinPadding: 0, openPadding: 8 });
 
   // Sync initial category when opening
   React.useEffect(() => {
@@ -252,7 +258,10 @@ export default function InAppCameraModal({
       ) : capturedPhoto ? (
           /* ─── Photo Review & Confirmation Screen ─── */
           <KeyboardAvoidingView
+            ref={reviewContainerRef as any}
+            onLayout={handleReviewLayout}
             behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={Platform.OS === 'android' && reviewBottomPadding > 8 ? { paddingBottom: reviewBottomPadding } : undefined}
             className="flex-1 bg-black"
           >
             <Image

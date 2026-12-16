@@ -4,9 +4,11 @@ import { useColorScheme } from 'nativewind';
 import Animated, { FadeInUp } from 'react-native-reanimated';
 import { LucideIcon } from 'lucide-react-native';
 import { colors } from '../../theme';
+import { BeanMascot, BeanState } from './BeanMascot';
 
 type Props = {
-  icon: LucideIcon;
+  icon?: LucideIcon;
+  beanState?: BeanState;
   title: string;
   subtitle?: string;
   actionLabel?: string;
@@ -14,24 +16,25 @@ type Props = {
 };
 
 /**
- * Reusable zero-state for any screen whose list can be empty
- * (inbox, chats, orders...). Keeps the "you're all caught up" feel
- * consistent instead of every screen re-inventing it.
+ * Reusable zero-state backed by the live 12-state Biblo sprite.
  */
-export function EmptyState({ icon: Icon, title, subtitle, actionLabel, onAction }: Props) {
+export function EmptyState({
+  beanState = 'emptyBag',
+  title,
+  subtitle,
+  actionLabel,
+  onAction,
+}: Props) {
   const { colorScheme } = useColorScheme();
   const c = colorScheme === 'dark' ? colors.dark : colors.light;
 
   return (
     <Animated.View
-      entering={FadeInUp.duration(400).springify()}
-      className="flex-1 items-center justify-center px-10"
+      entering={FadeInUp.duration(300)}
+      className="flex-1 items-center justify-center px-10 py-8"
     >
-      <View
-        style={{ backgroundColor: c.successSoft }}
-        className="w-20 h-20 rounded-full items-center justify-center mb-6"
-      >
-        <Icon size={36} color={c.success} strokeWidth={2} />
+      <View className="mb-3 items-center justify-center">
+        <BeanMascot state={beanState} size="medium" />
       </View>
       <Text style={{ color: c.textPrimary }} className="text-xl font-bold mb-2 text-center">
         {title}
@@ -44,10 +47,10 @@ export function EmptyState({ icon: Icon, title, subtitle, actionLabel, onAction 
       {actionLabel && onAction && (
         <Pressable
           onPress={onAction}
-          style={{ backgroundColor: c.surface, borderColor: c.border }}
-          className="px-6 py-3 rounded-full border active:opacity-70"
+          style={{ backgroundColor: c.accent }}
+          className="px-6 rounded-full active:opacity-80 min-h-[48px] items-center justify-center"
         >
-          <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+          <Text className="text-white font-bold text-sm">
             {actionLabel}
           </Text>
         </Pressable>

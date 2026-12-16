@@ -14,6 +14,7 @@ import { PanelField } from '../src/components/PanelField';
 import { ConfirmDialog } from '../src/components/ConfirmDialog';
 import { useSuppliers, useAddSupplier, useUpdateSupplier, useDeleteSupplier } from '../src/api/client';
 import { LoadingScreen } from '../src/components/LoadingScreen';
+import { useAlert } from '../src/store/alertStore';
 
 type ChannelType = 'whatsapp_group' | 'whatsapp_direct' | 'telegram_channel' | 'ig_dm';
 
@@ -45,6 +46,7 @@ export default function SuppliersScreen() {
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
+  const alert = useAlert();
 
   const { data: nodes, isLoading } = useSuppliers();
   const addMutation = useAddSupplier();
@@ -105,36 +107,49 @@ export default function SuppliersScreen() {
     const channelType = LABEL_TO_TYPE[form.type] ?? 'whatsapp_group';
 
     const payload = {
-      name: form.name,
+      name: form.name.trim(),
       channelType,
-      channelId: form.link,
+      channelId: form.link.trim(),
       categories,
       autoRestockEnabled: form.autoRestockEnabled,
     };
 
-    if (editingId) {
-      await updateMutation.mutateAsync({ id: editingId, ...payload });
-    } else {
-      await addMutation.mutateAsync(payload);
+    try {
+      if (editingId) {
+        await updateMutation.mutateAsync({ id: editingId, ...payload });
+      } else {
+        await addMutation.mutateAsync(payload);
+      }
+      closePanel();
+      alert.success('Supplier Saved', `"${payload.name}" updated.`);
+    } catch (err: any) {
+      alert.error('Save Failed', err?.response?.data?.error || err?.message || 'Could not save supplier.');
     }
-    closePanel();
   };
 
   const confirmDelete = async () => {
-    if (pendingDeleteId) {
+    if (!pendingDeleteId) return;
+    try {
       await deleteMutation.mutateAsync(pendingDeleteId);
+      setPendingDeleteId(null);
+      alert.success('Supplier Removed', 'Supplier node deleted.');
+    } catch (err: any) {
+      alert.error('Delete Failed', err?.response?.data?.error || err?.message || 'Could not delete supplier.');
     }
-    setPendingDeleteId(null);
   };
 
   const handleSoftDelete = async () => {
-    if (pendingDeleteId) {
+    if (!pendingDeleteId) return;
+    try {
       await updateMutation.mutateAsync({
         id: pendingDeleteId,
         autoRestockEnabled: false,
       });
+      setPendingDeleteId(null);
+      alert.success('Auto-Restock Paused', 'Supplier stays saved with auto-restock paused.');
+    } catch (err: any) {
+      alert.error('Update Failed', err?.response?.data?.error || err?.message || 'Could not pause supplier.');
     }
-    setPendingDeleteId(null);
   };
 
   const canSubmit = form.name.trim().length > 0 && !addMutation.isPending && !updateMutation.isPending;
@@ -164,7 +179,7 @@ export default function SuppliersScreen() {
         </View>
 
         {filteredNodes.length === 0 ? (
-          <EmptyState icon={Users} title="No procurement nodes" subtitle="Add a WhatsApp group link or supplier contact to enable auto-restock." actionLabel="Add a node" onAction={openAddPanel} />
+          <EmptyState beanState="waiting" title="No supplier contacts yet" subtitle="Add a supplier WhatsApp group or phone number so I can ask for restock quotes." actionLabel="Add supplier" onAction={openAddPanel} />
         ) : (
           filteredNodes.map((node, index) => {
             const Icon = getIconForType(node.channelType);

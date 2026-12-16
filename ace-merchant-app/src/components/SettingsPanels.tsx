@@ -32,6 +32,7 @@ import {
   type MerchantTier,
 } from '../api/client';
 import { useAlert } from '../store/alertStore';
+import { sanitizeDisplayPhone } from '../utils/sanitizers';
 
 function useThemeColors() {
   const { colorScheme } = useColorScheme();
@@ -511,6 +512,9 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
   const [storeName, setStoreName] = useState('');
   const [ownerFirstName, setOwnerFirstName] = useState('');
   const [ownerLastName, setOwnerLastName] = useState('');
+  const [linkedEmail, setLinkedEmail] = useState('');
+  const [primaryPhone, setPrimaryPhone] = useState('');
+  const [supportPhone, setSupportPhone] = useState('');
   const [businessPolicies, setBusinessPolicies] = useState('');
   const [address, setAddress] = useState('');
   const [supportsPickup, setSupportsPickup] = useState(true);
@@ -526,6 +530,18 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
       if (config.owner_last_name || config.ownerLastName) {
         setOwnerLastName(config.owner_last_name || config.ownerLastName);
       }
+      setLinkedEmail(config.support_email || config.supportEmail || '');
+      const cleanPrimaryPhone =
+        sanitizeDisplayPhone(config.contact_phone) ||
+        sanitizeDisplayPhone(config.phone_number_id) ||
+        '';
+      setPrimaryPhone(cleanPrimaryPhone);
+      setSupportPhone(
+        sanitizeDisplayPhone(config.support_phone) ||
+          sanitizeDisplayPhone(config.contact_phone) ||
+          sanitizeDisplayPhone(config.phone_number_id) ||
+          '',
+      );
       if (config.business_policies || config.businessPolicies) {
         setBusinessPolicies(config.business_policies || config.businessPolicies);
       }
@@ -559,6 +575,12 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
       alert.warning('Last Name Required', "Please enter the store owner's last name.");
       return;
     }
+    const cleanEmail = linkedEmail.trim().toLowerCase();
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      alert.warning('Invalid Email', 'Enter a valid email address (e.g. name@domain.com) to link it for sign-in.');
+      return;
+    }
+
     if (supportsPickup && !address.trim()) {
       alert.warning('Pickup Address Required', 'Please provide a warehouse or store pickup address when store pickup is enabled.');
       return;
@@ -570,6 +592,10 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
           name: storeName.trim(),
           ownerFirstName: ownerFirstName.trim(),
           ownerLastName: ownerLastName.trim(),
+          supportEmail: cleanEmail,
+          phoneNumberId: primaryPhone.trim() || undefined,
+          contactPhone: supportPhone.trim() || primaryPhone.trim() || undefined,
+          supportPhone: supportPhone.trim() || primaryPhone.trim() || undefined,
           deliveryInfo: address.trim() || undefined,
           businessPolicies: businessPolicies.trim() || undefined,
         }),
@@ -580,10 +606,10 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
           },
         }),
       ]);
-      alert.success('Profile Saved', 'Store details, owner profile, and fulfillment policies updated successfully.');
+      alert.success('Profile Saved', 'Store profile, linked login email & phone, and warehouse settings updated.');
       onSave();
     } catch (e: any) {
-      alert.error('Update Failed', e?.message || 'Could not save store profile.');
+      alert.error('Update Failed', e?.response?.data?.error || e?.message || 'Could not save store profile.');
     }
   };
 
@@ -632,6 +658,38 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
             value={ownerLastName}
             onChangeText={setOwnerLastName}
             placeholder="e.g. Oseghale"
+          />
+        </View>
+      </View>
+
+      <PanelField
+        label="Linked Login & Support Email"
+        value={linkedEmail}
+        onChangeText={setLinkedEmail}
+        placeholder="e.g. owner@yourbusiness.ng"
+        keyboardType="email-address"
+        helper="Sign in using Email OTP with this address and receive account alerts."
+      />
+
+      <View className="flex-row gap-2.5">
+        <View className="flex-1">
+          <PanelField
+            label="Primary Account Phone"
+            value={primaryPhone}
+            onChangeText={setPrimaryPhone}
+            placeholder="+2349064982841"
+            keyboardType="phone-pad"
+            helper="Used for phone OTP sign-in."
+          />
+        </View>
+        <View className="flex-1">
+          <PanelField
+            label="Customer Support Phone"
+            value={supportPhone}
+            onChangeText={setSupportPhone}
+            placeholder="+2349064982841"
+            keyboardType="phone-pad"
+            helper="Shown on receipts & orders."
           />
         </View>
       </View>

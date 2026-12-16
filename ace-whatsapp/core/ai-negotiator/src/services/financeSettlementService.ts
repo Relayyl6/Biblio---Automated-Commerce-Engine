@@ -1,6 +1,12 @@
 import { sql, redis, jsonb } from '@ace/shared/clients';
 import { logger } from '@ace/shared/logger.js';
 import crypto from 'crypto';
+import {
+  renderInvoiceImage,
+  renderReceiptImage,
+  renderServiceRequestImage,
+} from '@ace/shared/media/documentImageRenderer.js';
+import { sendCustomerMessage } from '../../../comms-router/src/outbound.js';
 
 export interface RevenueReport {
   timeframe: 'daily' | 'weekly' | 'monthly';
@@ -237,7 +243,7 @@ export class FinanceSettlementService {
   }
 
   /**
-   * Generate an official digital invoice with Paystack / Bank payment instructions.
+   * Generate an official visual PNG invoice (and optionally send via WhatsApp image mediaUrl).
    */
   static async generateInvoice(params: {
     merchantId: string;
@@ -245,7 +251,11 @@ export class FinanceSettlementService {
     customerPhone: string;
     items: Array<{ name: string; quantity: number; unitPrice: number }>;
     shippingFee?: number;
+    vatRatePercent?: number;
     notes?: string;
+    documentType?: 'invoice' | 'service_request';
+    serviceTitle?: string;
+    sendToCustomer?: boolean;
   }): Promise<{
     invoiceNumber: string;
     subtotal: number;
@@ -253,42 +263,121 @@ export class FinanceSettlementService {
     shippingFee: number;
     totalAmount: number;
     paymentLink: string;
+    imageUrl: string;
+    localPath: string;
     invoiceText: string;
   }> {
-    const { merchantId, customerName, customerPhone, items, shippingFee = 2500, notes } = params;
+    const {
+      merchantId,
+      customerName,
+      customerPhone,
+      items,
+      shippingFee = 2500,
+      vatRatePercent,
+      notes,
+      documentType = 'invoice',
+      serviceTitle,
+      sendToCustomer = true,
+    } = params;
+
+    const mRows = await sql<{ name: string; bank_details: any; tax_rate_percent: number | null }[]>`
+      SELECT name, bank_details, tax_rate_percent FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
+    `.catch(() => []);
+    const merchantName = mRows[0]?.name || 'Biblio Store';
+    const bankDetails = mRows[0]?.bank_details || {};
+    const effectiveVatRate = vatRatePercent ?? Number(mRows[0]?.tax_rate_percent ?? 7.5);
 
     const invoiceNumber = `INV-${Date.now().toString(36).toUpperCase()}`;
-    const subtotal = items.reduce((acc, it) => acc + it.quantity * it.unitPrice, 0);
-    const vat = Math.round(subtotal * 0.075); // 7.5% Nigerian VAT
+    const safeItems = items.length > 0 ? items : [{ name: serviceTitle || 'Requested Service', quantity: 1, unitPrice: 0 }];
+    const subtotal = safeItems.reduce((acc, it) => acc + Math.round(Number(it.quantity || 1) * Number(it.unitPrice || 0)), 0);
+    const vat = Math.round(subtotal * (effectiveVatRate / 100));
     const totalAmount = subtotal + vat + shippingFee;
-
     const paymentLink = `https://checkout.biblio.africa/pay/${invoiceNumber.toLowerCase()}`;
 
-    const itemsSummary = items
-      .map((it) => `• ${it.name} x${it.quantity} @ ₦${it.unitPrice.toLocaleString()} = ₦${(it.quantity * it.unitPrice).toLocaleString()}`)
-      .join('\n');
+    const normalizedItems = safeItems.map((it) => ({
+      name: it.name,
+      quantity: Number(it.quantity || 1),
+      unitPriceNgn: Number(it.unitPrice || 0),
+    }));
 
-    const invoiceText = `🧾 *OFFICIAL INVOICE: ${invoiceNumber}*\n` +
-      `Billed To: ${customerName} (${customerPhone})\n\n` +
-      `*Items:*\n${itemsSummary}\n\n` +
-      `Subtotal: ₦${subtotal.toLocaleString()}\n` +
-      `VAT (7.5%): ₦${vat.toLocaleString()}\n` +
-      `Delivery Fee: ₦${shippingFee.toLocaleString()}\n` +
-      `*Total Due: ₦${totalAmount.toLocaleString()}*\n\n` +
-      `💳 Pay Securely via Escrow:\n${paymentLink}\n\n` +
-      (notes ? `Note: ${notes}\n` : '') +
-      `_Funds are held safely in escrow until you confirm delivery._`;
+    const rendered =
+      documentType === 'service_request'
+        ? await renderServiceRequestImage({
+            merchantName,
+            referenceId: invoiceNumber,
+            serviceTitle: serviceTitle || normalizedItems[0]?.name || 'Requested Service',
+            customerName,
+            customerPhone,
+            items: normalizedItems,
+            totalNgn: totalAmount,
+            paymentAccount: bankDetails?.accountNumber
+              ? {
+                  bankName: bankDetails.bankName || 'Providus Bank',
+                  accountNumber: bankDetails.accountNumber,
+                  accountName: bankDetails.accountName || merchantName,
+                }
+              : undefined,
+            statusLabel: 'INVOICE ISSUED',
+            notes,
+          })
+        : await renderInvoiceImage({
+            merchantName,
+            invoiceNumber,
+            customerName,
+            customerPhone,
+            items: normalizedItems,
+            subtotalNgn: subtotal,
+            vatNgn: vat,
+            deliveryFeeNgn: shippingFee,
+            totalNgn: totalAmount,
+            status: 'UNPAID',
+            paymentInstructions: bankDetails?.accountNumber
+              ? {
+                  bankName: bankDetails.bankName || 'Providus Bank',
+                  accountNumber: bankDetails.accountNumber,
+                  accountName: bankDetails.accountName || merchantName,
+                  paymentLink,
+                }
+              : { paymentLink },
+            notes,
+          });
 
-    // Save invoice to database
+    const invoiceText =
+      `Invoice ${invoiceNumber} for ${customerName}: NGN ${totalAmount.toLocaleString('en-NG')}. ` +
+      `View image invoice & transfer details above.`;
+
     await sql`
       INSERT INTO invoices (
-        invoice_number, merchant_id, customer_name, customer_phone, items, subtotal, vat,
-        shipping_fee, total_amount, payment_link, status, created_at
+        invoice_number, merchant_id, customer_id, customer_name, customer_phone, items, subtotal, vat,
+        shipping_fee, total_amount, payment_link, image_url, document_type, status, due_date, created_at
       ) VALUES (
-        ${invoiceNumber}, ${merchantId}::uuid, ${customerName}, ${customerPhone}, ${jsonb(items)},
-        ${subtotal}, ${vat}, ${shippingFee}, ${totalAmount}, ${paymentLink}, 'unpaid', now()
+        ${invoiceNumber}, ${merchantId}::uuid, ${customerPhone}, ${customerName}, ${customerPhone}, ${jsonb(safeItems)},
+        ${subtotal}, ${vat}, ${shippingFee}, ${totalAmount}, ${paymentLink}, ${rendered.imageUrl},
+        ${documentType}, 'unpaid', now() + INTERVAL '7 days', now()
+      )
+    `.catch((err) => logger.warn('[generateInvoice] DB insert warning:', err));
+
+    await sql`
+      INSERT INTO document_renders (
+        merchant_id, customer_id, doc_type, reference_id, image_url, local_path, sha256, metadata
+      ) VALUES (
+        ${merchantId}::uuid, ${customerPhone}, ${documentType}, ${invoiceNumber},
+        ${rendered.imageUrl}, ${rendered.localPath}, ${rendered.sha256},
+        ${jsonb({ totalAmount, subtotal, vat, shippingFee, itemCount: safeItems.length })}
       )
     `.catch(() => {});
+
+    if (sendToCustomer && customerPhone && /\d{7,}/.test(customerPhone) && process.env.NODE_ENV !== 'test') {
+      await sendCustomerMessage(
+        {
+          toPhone: customerPhone,
+          mediaUrl: rendered.imageUrl,
+          text: `${invoiceNumber} (${merchantName}) — Total: ₦${totalAmount.toLocaleString('en-NG')}`,
+        },
+        undefined,
+        merchantId,
+      ).catch(() => {});
+    }
 
     return {
       invoiceNumber,
@@ -297,8 +386,67 @@ export class FinanceSettlementService {
       shippingFee,
       totalAmount,
       paymentLink,
+      imageUrl: rendered.imageUrl,
+      localPath: rendered.localPath,
       invoiceText,
     };
+  }
+
+  /**
+   * Generate and optionally dispatch a PNG receipt image for a paid order.
+   */
+  static async generateReceiptImage(params: {
+    merchantId: string;
+    orderId: string;
+    customerPhoneOrName: string;
+    items: Array<{ name: string; quantity: number; unitPriceNgn: number }>;
+    amountPaidNgn: number;
+    providerRef?: string;
+    virtualAccount?: string;
+    fulfillmentType?: 'delivery' | 'pickup';
+    sendToCustomer?: boolean;
+  }): Promise<{ receiptNumber: string; imageUrl: string; localPath: string }> {
+    const mRows = await sql<{ name: string }[]>`
+      SELECT name FROM merchants WHERE id = ${params.merchantId}::uuid LIMIT 1
+    `.catch(() => []);
+    const merchantName = mRows[0]?.name || 'Biblio Store';
+    const receiptNumber = `RCT-${Date.now().toString(36).toUpperCase()}`;
+
+    const rendered = await renderReceiptImage({
+      merchantName,
+      receiptNumber,
+      orderId: params.orderId,
+      providerRef: params.providerRef,
+      customerPhoneOrName: params.customerPhoneOrName,
+      items: params.items,
+      amountPaidNgn: params.amountPaidNgn,
+      virtualAccount: params.virtualAccount,
+      fulfillmentType: params.fulfillmentType,
+    });
+
+    await sql`
+      INSERT INTO document_renders (
+        merchant_id, order_id, customer_id, doc_type, reference_id, image_url, local_path, sha256, metadata
+      ) VALUES (
+        ${params.merchantId}::uuid, ${params.orderId}::uuid, ${params.customerPhoneOrName},
+        'receipt', ${receiptNumber}, ${rendered.imageUrl}, ${rendered.localPath}, ${rendered.sha256},
+        ${jsonb({ amountPaidNgn: params.amountPaidNgn, providerRef: params.providerRef || null })}
+      )
+    `.catch(() => {});
+
+    if (params.sendToCustomer && /\d{7,}/.test(params.customerPhoneOrName) && process.env.NODE_ENV !== 'test') {
+      await sendCustomerMessage(
+        {
+          toPhone: params.customerPhoneOrName,
+          mediaUrl: rendered.imageUrl,
+          text: `Receipt ${receiptNumber} — ₦${params.amountPaidNgn.toLocaleString('en-NG')} confirmed.`,
+        },
+        undefined,
+        params.merchantId,
+      ).catch(() => {});
+    }
+
+    return { receiptNumber, imageUrl: rendered.imageUrl, localPath: rendered.localPath };
   }
 
   /**

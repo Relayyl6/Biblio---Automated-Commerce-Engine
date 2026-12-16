@@ -1,10 +1,13 @@
 import React, { useMemo, useState, useEffect } from 'react';
-import * as Notifications from 'expo-notifications';
+import { getSafeNotifications } from '../src/utils/safeNotifications';
+import { useQueryClient } from '@tanstack/react-query';
 import { useMerchantConfig, useUpdateMerchantConfig } from '../src/api/client';
+import { useAuthStore } from '../src/store/authStore';
+import { logPushNotificationToHistory } from '../src/utils/notificationLogger';
 
-// Configure foreground notification behavior
+// Configure foreground notification behavior safely
 try {
-  Notifications.setNotificationHandler({
+  getSafeNotifications().setNotificationHandler?.({
     handleNotification: async () => ({
       shouldShowAlert: true,
       shouldPlaySound: true,
@@ -14,7 +17,7 @@ try {
     }),
   });
 } catch (e) {
-  // Graceful fallback for non-native web previews
+  // Graceful fallback for non-native web or Expo Go previews
 }
 import { View, Text, ScrollView, Switch, Pressable, Modal } from 'react-native';
 import { useColorScheme } from 'nativewind';
@@ -51,9 +54,10 @@ function useNotificationPermission(): 'granted' | 'denied' | 'undetermined' {
     let isMounted = true;
     (async () => {
       try {
-        const { status } = await Notifications.getPermissionsAsync();
+        const res = await getSafeNotifications().getPermissionsAsync?.();
+        const status = res?.status;
         if (isMounted) {
-          setPermission(status === 'granted' ? 'granted' : status === 'denied' ? 'denied' : 'undetermined');
+          setPermission(!status || status === 'granted' ? 'granted' : status === 'denied' ? 'denied' : 'undetermined');
         }
       } catch (e) {
         if (isMounted) setPermission('granted');
@@ -282,6 +286,8 @@ export default function NotificationsScreen() {
   const permission = useNotificationPermission();
   const alert = useAlert();
   const router = useRouter();
+  const queryClient = useQueryClient();
+  const merchantId = useAuthStore((state) => state.merchantId);
 
   const [allEnabled, setAllEnabled] = useState(true);
   const [pushEnabled, setPushEnabled] = useState(true);
@@ -385,32 +391,57 @@ export default function NotificationsScreen() {
   };
 
   async function handleTestNotification() {
+    const title = 'Biblio • Payment Confirmed ₦45,000';
+    const body = '2x Ankara Wisa Fabric ordered via WhatsApp. Escrow alert recorded.';
+    const orderIdRef = 'ord_' + Date.now();
     try {
-      const { status } = await Notifications.requestPermissionsAsync();
-      if (status !== 'granted') {
-        alert.info('Notification Access', 'Please allow notifications in your device settings to receive real-time alerts.');
-        return;
+      const Notifications = getSafeNotifications();
+      if (Notifications.requestPermissionsAsync) {
+        const { status } = await Notifications.requestPermissionsAsync();
+        if (status !== 'granted') {
+          alert.info('Notification Access', 'Please allow notifications in your device settings to receive real-time alerts.');
+          return;
+        }
       }
 
-      await Notifications.scheduleNotificationAsync({
+      const identifier = await Notifications.scheduleNotificationAsync?.({
         content: {
-          title: 'Biblio ACE • Payment Verified! ₦45,000',
-          body: '2x Ankara Wisa Fabric ordered via WhatsApp. Funds locked in Providus VAN escrow.',
-          data: { type: 'order_verified', orderId: 'ord_' + Date.now() },
+          title,
+          body,
+          data: { type: 'order_verified', orderId: orderIdRef },
           sound: true,
         },
         trigger: null, // deliver immediately
       });
 
-      alert.success('Push Notification Dispatched', 'Check your device notification tray to inspect the live Biblio autonomous notification.');
+      await logPushNotificationToHistory(merchantId, {
+        requestId: identifier || orderIdRef,
+        title,
+        body,
+        channel: 'push',
+        eventType: 'order_verified',
+        data: { type: 'order_verified', orderId: orderIdRef },
+        queryClient,
+      });
+
+      alert.success('Push Notification Dispatched', 'Check your notification tray — this alert is now saved in your Notification History too.');
     } catch (err: any) {
-      alert.info('Test Push Notification', '₦45,000 payment verified for 2x Ankara Wisa Fabric via Providus VAN.');
+      await logPushNotificationToHistory(merchantId, {
+        requestId: orderIdRef,
+        title,
+        body,
+        channel: 'push',
+        eventType: 'order_verified',
+        data: { type: 'order_verified', orderId: orderIdRef },
+        queryClient,
+      });
+      alert.info('Test Push Notification', '₦45,000 payment alert sent and saved to your Notification History.');
     }
   }
 
   async function handleClearBadge() {
     try {
-      await Notifications.setBadgeCountAsync(0);
+      await getSafeNotifications().setBadgeCountAsync?.(0);
       alert.success('Badge Cleared', 'Your app icon unread badge count has been reset to zero.');
     } catch (e) {
       alert.success('Badge Cleared', 'Your app icon unread badge count has been reset.');

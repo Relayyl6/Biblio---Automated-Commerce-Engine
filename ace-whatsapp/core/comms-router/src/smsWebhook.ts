@@ -18,35 +18,42 @@ app.get("/health", async () => ({ ok: true, service: "sms-webhook" }));
 
 app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) => {
   try {
-    const signature = request.headers["africastalking-signature"] as string;
+    const signature = request.headers["africastalking-signature"] as string | undefined;
     const apiKey = process.env.AT_API_KEY;
+    const rawStr = (request.rawBody as string) || "";
 
-    if (process.env.NODE_ENV === "production") {
-      if (!signature) {
-        request.log.warn("[SMS Webhook] Missing africastalking-signature header");
-        return reply.code(401).send({ error: "Unauthorized" });
-      }
-
-      if (!apiKey) {
-        request.log.error("[SMS Webhook] CRITICAL: AT_API_KEY is not set in production");
-        return reply.code(500).send({ error: "Server Configuration Error" });
-      }
-
+    let signatureValid = false;
+    if (apiKey && signature) {
       const generatedSignature = crypto
         .createHmac("sha256", apiKey)
-        .update(request.rawBody || "")
+        .update(rawStr)
         .digest("hex");
-
-      const isSignatureValid = crypto.timingSafeEqual(
-        Buffer.from(signature),
-        Buffer.from(generatedSignature)
-      );
-
-      if (!isSignatureValid) {
-        request.log.warn("[SMS Webhook] Invalid signature detected");
-        return reply.code(403).send({ error: "Forbidden: Invalid Signature" });
-      }
+      const a = Buffer.from(signature.trim(), "utf8");
+      const b = Buffer.from(generatedSignature, "utf8");
+      signatureValid = a.length === b.length && crypto.timingSafeEqual(a, b);
+    } else if (!apiKey && process.env.NODE_ENV !== "production" && process.env.ALLOW_UNSIGNED_DEV_WEBHOOKS === "true") {
+      signatureValid = true;
     }
+
+    const { storeRawWebhookInbox, markWebhookInboxStatus } = await import("../../payment-verification/src/webhookInbox.js");
+    const eventHash = crypto.createHash("sha256").update(rawStr || JSON.stringify(request.body || {})).digest("hex");
+    const inbox = await storeRawWebhookInbox({
+      provider: "africastalking_sms",
+      providerEventId: eventHash,
+      signatureValid,
+      rawBody: rawStr,
+      headers: { "africastalking-signature": signature ? "[present]" : "[missing]" },
+    }).catch(() => ({ inserted: true, duplicate: false, inboxId: null }));
+
+    if (!signatureValid) {
+      request.log.warn("[SMS Webhook] Unauthorized or invalid signature");
+      return reply.code(401).send({ error: "Unauthorized: Invalid or missing signature" });
+    }
+    if (inbox.duplicate) {
+      return reply.code(200).send("OK");
+    }
+
+    await markWebhookInboxStatus(inbox.inboxId, "processed");
 
     const params = new URLSearchParams(request.rawBody as string);
     const rawFrom = params.get("from")?.trim() || "";
