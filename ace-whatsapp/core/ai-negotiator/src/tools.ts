@@ -1265,7 +1265,12 @@ async function issuePaymentLink(ctx: ToolContext): Promise<ToolResult> {
 
 async function getCurrentStock(merchantId: string, sku: string): Promise<number> {
   const rows = await sql<{ stock: number }[]>`
-    select stock from products where merchant_id = ${merchantId} and sku = ${sku}
+    select COALESCE(quantity, stock, 0)::int as stock
+    from products
+    where (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+      and (sku = ${sku} or id::text = ${sku})
+      and deleted_at is null
+    limit 1
   `;
   return rows[0]?.stock ?? 0;
 }

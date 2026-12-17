@@ -1555,7 +1555,7 @@ app.patch("/merchants/:id/integrations", async (req, reply) => {
     UPDATE merchants SET
       api_keys = ${jsonb(currentApiKeys)},
       supports_pickup = coalesce(${updateSupportsPickup}, supports_pickup),
-      physical_address = coalesce(${updatePickupAddress ? jsonb({ street: updatePickupAddress }) : null}, physical_address)
+      physical_address = ${updatePickupAddress !== null ? sql`coalesce(physical_address, '{}'::jsonb) || ${jsonb({ street: updatePickupAddress, address: updatePickupAddress })}::jsonb` : sql`physical_address`}
     WHERE id = ${id}::uuid
   `;
 
@@ -1768,22 +1768,27 @@ app.put("/merchants/:id/pricing-rules", async (req, reply) => {
   const mCheck = await sql`SELECT id FROM merchants WHERE id = ${id}::uuid LIMIT 1`;
   if (!mCheck[0]) return reply.code(404).send({ error: "merchant not found" });
 
+  const hasBasePrice = b.basePrice !== undefined || b.base_price !== undefined;
+  const hasMaxDiscount = b.maxDiscountByTier !== undefined;
+  const hasMaxBundle = b.maxBundleValueAddByTier !== undefined;
+  const hasFutureCredit = b.futureCreditCapByTier !== undefined;
+
   await sql`
     insert into merchant_pricing_rules
       (merchant_id, base_price, absolute_floor,
        max_discount_by_tier, max_bundle_value_add_by_tier, future_credit_cap_by_tier)
     values (
-      ${id}::uuid, ${num(b.basePrice) ?? 0}, ${absoluteFloor},
+      ${id}::uuid, ${num(b.basePrice ?? b.base_price) ?? 0}, ${absoluteFloor},
       ${jsonb(b.maxDiscountByTier ?? defaultDiscount)},
       ${jsonb(b.maxBundleValueAddByTier ?? defaultBundle)},
       ${jsonb(b.futureCreditCapByTier ?? defaultCredit)}
     )
     on conflict (merchant_id) do update set
-      base_price                  = excluded.base_price,
+      base_price                  = CASE WHEN ${hasBasePrice} THEN excluded.base_price ELSE merchant_pricing_rules.base_price END,
       absolute_floor              = excluded.absolute_floor,
-      max_discount_by_tier        = excluded.max_discount_by_tier,
-      max_bundle_value_add_by_tier= excluded.max_bundle_value_add_by_tier,
-      future_credit_cap_by_tier   = excluded.future_credit_cap_by_tier,
+      max_discount_by_tier        = CASE WHEN ${hasMaxDiscount} THEN excluded.max_discount_by_tier ELSE merchant_pricing_rules.max_discount_by_tier END,
+      max_bundle_value_add_by_tier= CASE WHEN ${hasMaxBundle} THEN excluded.max_bundle_value_add_by_tier ELSE merchant_pricing_rules.max_bundle_value_add_by_tier END,
+      future_credit_cap_by_tier   = CASE WHEN ${hasFutureCredit} THEN excluded.future_credit_cap_by_tier ELSE merchant_pricing_rules.future_credit_cap_by_tier END,
       updated_at                  = now()
   `;
   return { ok: true };

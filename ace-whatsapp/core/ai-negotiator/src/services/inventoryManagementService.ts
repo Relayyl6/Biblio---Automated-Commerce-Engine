@@ -252,6 +252,7 @@ export class InventoryManagementService {
     merchantId: string;
     name: string;
     price: number;
+    floor?: number;
     stock?: number;
     category?: string;
     description?: string;
@@ -264,6 +265,7 @@ export class InventoryManagementService {
       merchantId,
       name,
       price,
+      floor,
       stock = 0,
       category = 'General',
       description = '',
@@ -277,10 +279,13 @@ export class InventoryManagementService {
     }
 
     const sku = params.sku || `SKU-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const floorVal = floor !== undefined && Number.isFinite(floor) && floor >= 0 ? Math.min(floor, price) : Math.round(price * 0.85);
+    const metaJson = jsonb({ floor: floorVal, floor_price: floorVal });
 
     const rows = await sql<ProductRecord[]>`
       INSERT INTO products (
         merchant_id,
+        tenant_id,
         sku,
         name,
         price,
@@ -290,12 +295,14 @@ export class InventoryManagementService {
         description,
         colors,
         sizes,
+        metadata,
         image_url,
         active,
         available,
         created_at,
         updated_at
       ) VALUES (
+        ${merchantId}::uuid,
         ${merchantId}::uuid,
         ${sku},
         ${name.trim()},
@@ -306,6 +313,7 @@ export class InventoryManagementService {
         ${jsonb({ text: description.trim() })},
         ${jsonb(colors)},
         ${sizes},
+        ${metaJson},
         ${imageUrl},
         true,
         true,
@@ -342,12 +350,13 @@ export class InventoryManagementService {
     sku: string;
     name?: string;
     price?: number;
+    floor?: number;
     stock?: number;
     stockDelta?: number;
     category?: string;
     description?: string;
   }): Promise<ProductRecord> {
-    const { merchantId, sku, name, price, stock, stockDelta, category, description } = params;
+    const { merchantId, sku, name, price, floor, stock, stockDelta, category, description } = params;
 
     const existing = await sql<ProductRecord[]>`
       SELECT * FROM products 
@@ -359,12 +368,16 @@ export class InventoryManagementService {
       throw new Error(`Product with SKU ${sku} does not exist`);
     }
 
-    const current = existing[0];
-    const newStock = stock !== undefined ? stock : stockDelta !== undefined ? Number(current.stock || 0) + stockDelta : current.stock;
+    const current = existing[0] as any;
+    const baseStock = Number(current.stock ?? current.quantity ?? 0);
+    const newStock = stock !== undefined ? stock : stockDelta !== undefined ? Math.max(0, baseStock + stockDelta) : baseStock;
     const newPrice = price !== undefined ? price : current.price;
     const newName = name !== undefined ? name.trim() : current.name;
     const newCategory = category !== undefined ? category.trim() : current.category;
     const newDesc = description !== undefined ? jsonb({ text: description }) : current.description;
+    const nextFloorPatch = floor !== undefined && Number.isFinite(floor) && floor >= 0
+      ? jsonb({ floor, floor_price: floor })
+      : null;
 
     const updated = await sql<ProductRecord[]>`
       UPDATE products
@@ -374,6 +387,7 @@ export class InventoryManagementService {
           quantity = ${newStock},
           category = ${newCategory},
           description = ${newDesc},
+          metadata = ${nextFloorPatch !== null ? sql`COALESCE(metadata, '{}'::jsonb) || ${nextFloorPatch}::jsonb` : sql`metadata`},
           available = ${newStock > 0},
           updated_at = now()
       WHERE id = ${current.id}::uuid
@@ -496,11 +510,11 @@ export class InventoryManagementService {
         throw new Error(`Insufficient stock. Only ${p[0]?.stock || 0} units available.`);
       }
 
-      // Deduct available stock
+      // Deduct available stock atomically from whichever stock/quantity column is populated
       await sql`
         UPDATE products
-        SET stock = stock - ${quantity},
-            quantity = quantity - ${quantity},
+        SET stock = GREATEST(COALESCE(stock, quantity, 0) - ${quantity}, 0),
+            quantity = GREATEST(COALESCE(quantity, stock, 0) - ${quantity}, 0),
             updated_at = now()
         WHERE id = ${p[0].id}::uuid
       `;
@@ -565,7 +579,8 @@ export class InventoryManagementService {
         SET price = ROUND((price * ${multiplier})::numeric, -2),
             updated_at = now()
         WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
-          AND active = true
+          AND deleted_at IS NULL
+          AND COALESCE(available, active, true) = true
           ${category ? sql`AND category ILIKE ${category}` : sql``}
         RETURNING id
       `;
@@ -575,7 +590,8 @@ export class InventoryManagementService {
         SET price = GREATEST(100, price + ${fixedDelta}),
             updated_at = now()
         WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
-          AND active = true
+          AND deleted_at IS NULL
+          AND COALESCE(available, active, true) = true
           ${category ? sql`AND category ILIKE ${category}` : sql``}
         RETURNING id
       `;

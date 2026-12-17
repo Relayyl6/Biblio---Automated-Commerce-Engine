@@ -555,46 +555,55 @@ Extract structured JSON strictly with these fields:
       const fallbackRows = await sql<{
         sku: string;
         name: string;
-        title: string | null;
         price: number;
-        floor: number | null;
-        quantity: number | null;
+        stock: number;
         category: string | null;
         subcategory: string | null;
         image_url: string | null;
-        description: string | null;
+        description_text: string | null;
       }[]>`
-        SELECT sku, name, title, price, floor, quantity, category, subcategory, image_url, description
+        SELECT sku, name, price,
+               COALESCE(quantity, stock, 0)::int AS stock,
+               category, subcategory, image_url,
+               COALESCE(description->>'text', detailed_description, '') AS description_text
         FROM products
-        WHERE merchant_id = ${merchantId}::uuid
+        WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
           AND deleted_at IS NULL
-          AND (name ILIKE ${like} OR description ILIKE ${like} OR category ILIKE ${like})
+          AND COALESCE(available, active, true) = true
+          AND (
+            name ILIKE ${like}
+            OR sku ILIKE ${like}
+            OR COALESCE(description->>'text', description::text, detailed_description, '') ILIKE ${like}
+            OR COALESCE(category, '') ILIKE ${like}
+          )
         LIMIT ${limit}
       `;
       if (fallbackRows.length === 0) return `No products found matching "${query}".`;
       return `Found ${fallbackRows.length} matching products (keyword fallback):\n` + fallbackRows.map(r => 
-        `• ${r.title || r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.quantity ?? 0}] - ${r.category || 'General'}`
+        `• ${r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.stock ?? 0}] - ${r.category || 'General'}`
       ).join("\n");
     }
 
     const rows = await sql<{
       sku: string;
       name: string;
-      title: string | null;
       price: number;
-      floor: number | null;
-      quantity: number | null;
+      stock: number;
       category: string | null;
       subcategory: string | null;
       image_url: string | null;
-      description: string | null;
+      description_text: string | null;
       distance: number;
     }[]>`
-      SELECT sku, name, title, price, floor, quantity, category, subcategory, image_url, description,
+      SELECT sku, name, price,
+             COALESCE(quantity, stock, 0)::int AS stock,
+             category, subcategory, image_url,
+             COALESCE(description->>'text', detailed_description, '') AS description_text,
              (image_embedding <=> ${embeddingStr}::vector) as distance
       FROM products
-      WHERE merchant_id = ${merchantId}::uuid
+      WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
         AND deleted_at IS NULL
+        AND COALESCE(available, active, true) = true
         AND image_embedding IS NOT NULL
       ORDER BY distance ASC
       LIMIT ${limit}
@@ -605,31 +614,39 @@ Extract structured JSON strictly with these fields:
       const fallbackRows = await sql<{
         sku: string;
         name: string;
-        title: string | null;
         price: number;
-        floor: number | null;
-        quantity: number | null;
+        stock: number;
         category: string | null;
         subcategory: string | null;
         image_url: string | null;
-        description: string | null;
+        description_text: string | null;
       }[]>`
-        SELECT sku, name, title, price, floor, quantity, category, subcategory, image_url, description
+        SELECT sku, name, price,
+               COALESCE(quantity, stock, 0)::int AS stock,
+               category, subcategory, image_url,
+               COALESCE(description->>'text', detailed_description, '') AS description_text
         FROM products
-        WHERE merchant_id = ${merchantId}::uuid
+        WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
           AND deleted_at IS NULL
-          AND (name ILIKE ${like} OR description ILIKE ${like} OR category ILIKE ${like})
+          AND COALESCE(available, active, true) = true
+          AND (
+            name ILIKE ${like}
+            OR sku ILIKE ${like}
+            OR COALESCE(description->>'text', description::text, detailed_description, '') ILIKE ${like}
+            OR COALESCE(category, '') ILIKE ${like}
+          )
         LIMIT ${limit}
       `;
       if (fallbackRows.length === 0) return `No products found matching "${query}".`;
       return `Found ${fallbackRows.length} matching products (fallback):\n` + fallbackRows.map(r => 
-        `• ${r.title || r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.quantity ?? 0}] - ${r.category || 'General'}`
+        `• ${r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.stock ?? 0}] - ${r.category || 'General'}`
       ).join("\n");
     }
 
     const matches = rows.map((r) => {
       const similarity = Math.max(0, Math.round((1 - r.distance) * 100));
-      return `• ${r.title || r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.quantity ?? 0}, Similarity: ${similarity}%]\n  Category: ${r.category || 'General'}${r.subcategory ? ` > ${r.subcategory}` : ''}\n  ${r.description ? `Description: ${r.description.slice(0, 100)}...` : ''}`;
+      const descSnippet = r.description_text ? `Description: ${r.description_text.slice(0, 100)}...` : '';
+      return `• ${r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.stock ?? 0}, Similarity: ${similarity}%]\n  Category: ${r.category || 'General'}${r.subcategory ? ` > ${r.subcategory}` : ''}\n  ${descSnippet}`;
     });
 
     return `Found ${rows.length} semantically relevant products:\n\n${matches.join("\n\n")}`;
@@ -665,6 +682,7 @@ Extract structured JSON strictly with these fields:
       merchantId,
       name: args.name || 'New Item',
       price: Number(args.price || 0),
+      floor: args.floor !== undefined ? Number(args.floor) : args.floorPrice !== undefined ? Number(args.floorPrice) : undefined,
       stock: Number(args.stock || 0),
       category: args.category,
       description: args.description,
@@ -678,7 +696,10 @@ Extract structured JSON strictly with these fields:
       sku: args.sku,
       name: args.name,
       price: args.price !== undefined ? Number(args.price) : undefined,
-      stock: args.stock !== undefined ? Number(args.stock) : undefined
+      floor: args.floor !== undefined ? Number(args.floor) : args.floorPrice !== undefined ? Number(args.floorPrice) : undefined,
+      stock: args.stock !== undefined ? Number(args.stock) : undefined,
+      category: args.category,
+      description: args.description,
     });
     return `Inventory updated for ${res.name} (SKU: ${res.sku}). New price: ₦${Number(res.price).toLocaleString()}, Stock: ${res.stock} units.`;
   },
