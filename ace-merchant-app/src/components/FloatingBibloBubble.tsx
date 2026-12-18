@@ -1,7 +1,10 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
+import { AppState } from 'react-native';
 import {
-  API_URL,
+  getActiveApiUrl,
+  hydrateCustomApiUrl,
   parseOutsideAppConfig,
+  subscribeApiUrl,
   useMerchantConfig,
   useWidgetSummary,
 } from '../api/client';
@@ -14,26 +17,55 @@ import {
 
 /**
  * Headless Native Sync Component:
- * - No floating pill is rendered inside the Biblio app itself (Assistant lives
- *   directly in-app via the Assistant screen, while the Gemini-style overlay is
- *   strictly for drawing OVER external apps like WhatsApp, Instagram, and Gmail).
  * - Syncs widget snapshot counts, home-screen widget customization, outside-app
- *   appearance prefs, and active backend/auth credentials to Android SharedPreferences.
+ *   appearance prefs, and live Server URL / auth credentials to Android SharedPreferences
+ *   so the external floating overlay always hits the exact backend URL saved in Settings.
  */
 export function FloatingBibloBubble() {
   const merchantId = useAuthStore((s) => s.merchantId);
   const token = useAuthStore((s) => s.token);
+  const [liveApiUrl, setLiveApiUrl] = useState<string>(() => getActiveApiUrl());
   const { data: merchantConfig } = useMerchantConfig();
   const { data: widgetSummary } = useWidgetSummary();
 
   useEffect(() => {
+    let mounted = true;
+    hydrateCustomApiUrl()
+      .then((resolved) => {
+        if (mounted && resolved) setLiveApiUrl(resolved);
+      })
+      .catch(() => {});
+    const unsub = subscribeApiUrl((nextUrl) => {
+      if (mounted && nextUrl) setLiveApiUrl(nextUrl);
+    });
+    const subApp = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && merchantId) {
+        hydrateCustomApiUrl()
+          .then((resolved) => {
+            syncAndroidOverlayContext({
+              apiUrl: resolved || getActiveApiUrl(),
+              merchantId,
+              authToken: token,
+            }).catch(() => {});
+          })
+          .catch(() => {});
+      }
+    });
+    return () => {
+      mounted = false;
+      unsub();
+      subApp.remove();
+    };
+  }, [merchantId, token]);
+
+  useEffect(() => {
     if (!merchantId) return;
     syncAndroidOverlayContext({
-      apiUrl: API_URL,
+      apiUrl: liveApiUrl || getActiveApiUrl(),
       merchantId,
       authToken: token,
     }).catch(() => {});
-  }, [merchantId, token]);
+  }, [merchantId, token, liveApiUrl]);
 
   useEffect(() => {
     if (!merchantConfig) return;

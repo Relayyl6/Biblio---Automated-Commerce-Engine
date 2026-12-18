@@ -22,8 +22,9 @@ import {
 } from 'lucide-react-native';
 import { colors, radius } from '../../theme';
 import {
-  API_URL,
   DEFAULT_OUTSIDE_APP_CONFIG,
+  getActiveApiUrl,
+  hydrateCustomApiUrl,
   parseOutsideAppConfig,
   useMerchantConfig,
   useUpdateMerchantConfig,
@@ -53,7 +54,7 @@ import {
 import { InlineLoadingDots } from './PulsingSkeleton';
 
 const ACCENT_OPTIONS: { id: OutsideAppAccent; label: string; color: string }[] = [
-  { id: 'cobalt', label: 'Cobalt Blue', color: '#4B7BF5' },
+  { id: 'cobalt', label: 'Cobalt', color: '#4B7BF5' },
   { id: 'obsidian', label: 'Obsidian', color: '#334155' },
   { id: 'emerald', label: 'Emerald', color: '#10B981' },
 ];
@@ -65,28 +66,28 @@ const DOCK_OPTIONS: { id: OutsideAppDockSide; label: string }[] = [
 ];
 
 const ACTION_OPTIONS: { id: OutsideAppQuickAction; label: string; icon: any }[] = [
-  { id: 'capture', label: 'Analyze Screen', icon: Camera },
-  { id: 'clipboard', label: 'Draft Clipboard', icon: Clipboard },
-  { id: 'chat', label: 'Inline Ask Bar', icon: MessageSquare },
+  { id: 'capture', label: 'Read Screen', icon: Camera },
+  { id: 'clipboard', label: 'Paste Text', icon: Clipboard },
+  { id: 'chat', label: 'Ask Bar', icon: MessageSquare },
 ];
 
 const WIDGET_THEME_OPTIONS: { id: WidgetTheme; label: string; bg: string; text: string; accent: string }[] = [
-  { id: 'cobalt', label: 'Cobalt Night', bg: '#0B1220', text: '#F8FAFC', accent: '#4B7BF5' },
+  { id: 'cobalt', label: 'Cobalt', bg: '#0B1220', text: '#F8FAFC', accent: '#4B7BF5' },
   { id: 'dark', label: 'Midnight', bg: '#09090B', text: '#FFFFFF', accent: '#60A5FA' },
-  { id: 'light', label: 'Paper Light', bg: '#FFFFFF', text: '#0F172A', accent: '#2563EB' },
+  { id: 'light', label: 'Light', bg: '#FFFFFF', text: '#0F172A', accent: '#2563EB' },
 ];
 
 const WIDGET_METRIC_OPTIONS: { id: WidgetMetricKey; label: string }[] = [
   { id: 'unanswered', label: 'Unanswered' },
-  { id: 'revenue', label: "Today's Revenue" },
-  { id: 'orders', label: "Today's Orders" },
+  { id: 'revenue', label: 'Revenue' },
+  { id: 'orders', label: 'Orders' },
   { id: 'low_stock', label: 'Low Stock' },
 ];
 
 const WIDGET_TAP_OPTIONS: { id: WidgetTapAction; label: string }[] = [
-  { id: 'assistant', label: 'Biblio Assistant' },
-  { id: 'inbox', label: 'Pending Inbox' },
-  { id: 'crm', label: 'Catalog & Floors' },
+  { id: 'assistant', label: 'Ask Biblio' },
+  { id: 'inbox', label: 'Inbox' },
+  { id: 'crm', label: 'Catalog' },
 ];
 
 const TRAINING_CHIPS: { label: string; snippet: string }[] = [
@@ -224,12 +225,13 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
   const handleToggleOverlay = async (next: boolean) => {
     safeHaptics.impact();
     setOverlayEnabled(next);
+    const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
     if (Platform.OS === 'android' && isNativeAndroidOverlayAvailable()) {
       if (!next) {
         await stopAndroidFloatingOverlay().catch(() => {});
       } else {
         const res = await startAndroidFloatingOverlay(unansweredVal, config?.name || 'Biblio', {
-          apiUrl: API_URL,
+          apiUrl: activeUrl,
           merchantId,
           authToken: token,
         }).catch(() => ({ started: false, needsPermission: false }));
@@ -247,7 +249,6 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
     await updateConfig
       .mutateAsync({
         floatingAssistantEnabled: next,
-        bubbleScreensMode: draft.dockSide,
       })
       .catch(() => {});
   };
@@ -293,14 +294,14 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
     try {
       await updateConfig.mutateAsync({
         floatingAssistantEnabled: overlayEnabled,
-        bubbleScreensMode: cleanDraft.dockSide,
         settingsPreferences: {
           outsideApp: cleanDraft,
         },
       });
 
+      const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
       if (Platform.OS === 'android') {
-        await syncAndroidOverlayContext({ apiUrl: API_URL, merchantId, authToken: token }).catch(
+        await syncAndroidOverlayContext({ apiUrl: activeUrl, merchantId, authToken: token }).catch(
           () => {},
         );
         await syncOutsideAppAppearance({
@@ -331,49 +332,50 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
   };
 
   return (
-    <View className="gap-5">
+    <View className="gap-4">
       {/* ── Live Interactive Preview Studio (Gemini-style Desktop & App Switcher) ── */}
       <View
         style={{ backgroundColor: c.surface, borderColor: c.border, borderRadius: radius.lg }}
-        className="p-4 border"
+        className="p-3.5 border"
       >
-        <View className="flex-row items-center justify-between mb-3">
-          <View className="flex-row items-center gap-2">
-            <Sparkles size={15} color={c.accent} />
-            <Text style={{ color: c.textPrimary }} className="text-sm font-bold">
-              Live Outside-App Preview
+        <View className="flex-row items-center gap-2 mb-2.5">
+          <Sparkles size={15} color={c.accent} />
+          <Text style={{ color: c.textPrimary }} className="text-sm font-bold flex-1" numberOfLines={1}>
+            Live Preview
+          </Text>
+        </View>
+
+        <View className="flex-row rounded-xl p-1 mb-3" style={{ backgroundColor: c.surfaceAlt }}>
+          <Pressable
+            onPress={() => setPreviewMode('overlay')}
+            style={{
+              backgroundColor: previewMode === 'overlay' ? c.accent : 'transparent',
+            }}
+            className="flex-1 py-1.5 rounded-lg items-center"
+          >
+            <Text
+              style={{ color: previewMode === 'overlay' ? '#FFFFFF' : c.textSecondary }}
+              className="text-xs font-bold"
+              numberOfLines={1}
+            >
+              Over Other Apps
             </Text>
-          </View>
-          <View className="flex-row rounded-full p-0.5" style={{ backgroundColor: c.surfaceAlt }}>
-            <Pressable
-              onPress={() => setPreviewMode('overlay')}
-              style={{
-                backgroundColor: previewMode === 'overlay' ? c.accent : 'transparent',
-              }}
-              className="px-3 py-1 rounded-full"
+          </Pressable>
+          <Pressable
+            onPress={() => setPreviewMode('widget')}
+            style={{
+              backgroundColor: previewMode === 'widget' ? c.accent : 'transparent',
+            }}
+            className="flex-1 py-1.5 rounded-lg items-center"
+          >
+            <Text
+              style={{ color: previewMode === 'widget' ? '#FFFFFF' : c.textSecondary }}
+              className="text-xs font-bold"
+              numberOfLines={1}
             >
-              <Text
-                style={{ color: previewMode === 'overlay' ? '#FFFFFF' : c.textSecondary }}
-                className="text-[11px] font-bold"
-              >
-                Over Apps
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setPreviewMode('widget')}
-              style={{
-                backgroundColor: previewMode === 'widget' ? c.accent : 'transparent',
-              }}
-              className="px-3 py-1 rounded-full"
-            >
-              <Text
-                style={{ color: previewMode === 'widget' ? '#FFFFFF' : c.textSecondary }}
-                className="text-[11px] font-bold"
-              >
-                Desktop Widget
-              </Text>
-            </Pressable>
-          </View>
+              Desktop Widget
+            </Text>
+          </Pressable>
         </View>
 
         {previewMode === 'overlay' ? (
@@ -434,7 +436,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
               className="p-3"
             >
               <View className="flex-row items-center justify-between mb-2">
-                <View className="flex-row items-center gap-2">
+                <View className="flex-row items-center gap-2 flex-1 pr-2">
                   <View
                     style={{ backgroundColor: `${accentHex}33` }}
                     className="w-6 h-6 rounded-full items-center justify-center"
@@ -443,34 +445,38 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                       ✦
                     </Text>
                   </View>
-                  <Text className="text-xs font-bold text-slate-100">Ask Biblio</Text>
+                  <Text className="text-xs font-bold text-slate-100" numberOfLines={1}>
+                    Ask Biblio
+                  </Text>
                 </View>
                 <Text style={{ color: accentHex }} className="text-[10px] font-bold">
-                  {overlayEnabled ? 'ACTIVE OVER APPS' : 'PAUSED'}
+                  {overlayEnabled ? 'ACTIVE' : 'PAUSED'}
                 </Text>
               </View>
 
               <View className="flex-row flex-wrap gap-1.5 mb-2">
                 {draft.quickActions.includes('capture') && (
                   <View style={{ backgroundColor: accentHex }} className="px-2.5 py-1 rounded-full">
-                    <Text className="text-[10px] font-bold text-white">✦ Analyze this screen</Text>
+                    <Text className="text-[10px] font-bold text-white">✦ Read screen</Text>
                   </View>
                 )}
                 {draft.quickActions.includes('clipboard') && (
                   <View className="px-2.5 py-1 rounded-full bg-slate-800">
-                    <Text className="text-[10px] font-semibold text-slate-200">Draft clipboard</Text>
+                    <Text className="text-[10px] font-semibold text-slate-200">Paste text</Text>
                   </View>
                 )}
               </View>
 
               {draft.quickActions.includes('chat') && (
-                <View className="bg-slate-900 rounded-full px-3 py-1.5 flex-row items-center justify-between border border-white/10">
-                  <Text className="text-[11px] text-slate-400">Ask Biblio...</Text>
+                <View className="bg-slate-900 rounded-full px-3 py-2 flex-row items-center justify-between border border-white/10">
+                  <Text className="text-[11px] text-slate-400 flex-1 pr-2" numberOfLines={1}>
+                    Ask Biblio anything...
+                  </Text>
                   <View
                     style={{ backgroundColor: accentHex }}
-                    className="w-5 h-5 rounded-full items-center justify-center"
+                    className="w-6 h-6 rounded-full items-center justify-center"
                   >
-                    <Text className="text-[10px] font-bold text-white">↑</Text>
+                    <Text className="text-[11px] font-bold text-white">↑</Text>
                   </View>
                 </View>
               )}
@@ -479,24 +485,25 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
         ) : (
           <View
             style={{ backgroundColor: isDark ? '#0B0F17' : '#CBD5E1', borderColor: c.border }}
-            className="rounded-2xl border p-4"
+            className="rounded-2xl border p-3"
           >
-            <Text style={{ color: c.textTertiary }} className="text-[10px] font-semibold mb-2">
-              Desktop / Home Screen Widget Preview ({widgetThemeStyle.label})
+            <Text style={{ color: c.textTertiary }} className="text-[10px] font-semibold mb-2" numberOfLines={1}>
+              Desktop Widget Preview · {widgetThemeStyle.label}
             </Text>
             <View
               style={{
                 backgroundColor: widgetThemeStyle.bg,
                 borderColor: draft.widgetTheme === 'light' ? '#CBD5E1' : `${widgetThemeStyle.accent}55`,
                 borderWidth: 1,
-                borderRadius: 20,
+                borderRadius: 18,
               }}
-              className="p-4"
+              className="p-3.5"
             >
-              <View className="flex-row items-center justify-between mb-3">
+              <View className="flex-row items-center justify-between mb-2.5">
                 <Text
                   style={{ color: widgetThemeStyle.accent }}
-                  className="text-[11px] font-extrabold tracking-wider uppercase"
+                  className="text-[11px] font-extrabold tracking-wider uppercase flex-1 pr-2"
+                  numberOfLines={1}
                 >
                   {draft.widgetTitle || 'BIBLIO LIVE'}
                 </Text>
@@ -504,16 +511,18 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                   style={{ color: widgetSummary?.channelHealthy ? '#10B981' : '#F59E0B' }}
                   className="text-[10px] font-bold"
                 >
-                  {widgetSummary?.channelHealthy ? '● Live Sync' : '● Standby'}
+                  {widgetSummary?.channelHealthy ? '● Live' : '● Standby'}
                 </Text>
               </View>
               <View className="flex-row justify-between gap-2">
                 {draft.widgetMetrics.map((m) => (
-                  <View key={m} className="flex-1">
+                  <View key={m} className="flex-1 min-w-0">
                     <Text
                       style={{ color: widgetThemeStyle.text }}
-                      className="text-lg font-extrabold"
+                      className="text-base font-extrabold"
                       numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.7}
                     >
                       {formatMetricValue(m)}
                     </Text>
@@ -531,7 +540,8 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
               </View>
               <Text
                 style={{ color: draft.widgetTheme === 'light' ? '#475569' : '#94A3B8' }}
-                className="text-[10px] mt-3 pt-2 border-t border-white/10"
+                className="text-[10px] mt-2.5 pt-2 border-t border-white/10"
+                numberOfLines={1}
               >
                 Tap opens: {WIDGET_TAP_OPTIONS.find((t) => t.id === draft.widgetTapAction)?.label} →
               </Text>
@@ -594,7 +604,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
           <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
             Orb Screen Edge Preference
           </Text>
-          <View className="flex-row gap-2">
+          <View className="flex-row flex-wrap gap-2">
             {DOCK_OPTIONS.map((opt) => {
               const active = draft.dockSide === opt.id;
               return (
@@ -608,9 +618,9 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                     backgroundColor: active ? c.accent : c.surfaceAlt,
                     borderColor: active ? c.accent : c.border,
                   }}
-                  className="flex-1 py-2 rounded-xl border items-center"
+                  className="flex-1 min-w-[84px] py-2 px-2 rounded-xl border items-center"
                 >
-                  <Text style={{ color: active ? '#FFFFFF' : c.textPrimary }} className="text-xs font-bold">
+                  <Text style={{ color: active ? '#FFFFFF' : c.textPrimary }} className="text-xs font-bold" numberOfLines={1}>
                     {opt.label}
                   </Text>
                 </Pressable>
@@ -621,9 +631,9 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
 
         <View>
           <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
-            Floating Pane Theme Color
+            Floating Pane Accent
           </Text>
-          <View className="flex-row gap-2">
+          <View className="flex-row flex-wrap gap-2">
             {ACCENT_OPTIONS.map((opt) => {
               const active = draft.overlayAccent === opt.id;
               return (
@@ -637,10 +647,10 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                     backgroundColor: active ? `${opt.color}22` : c.surfaceAlt,
                     borderColor: active ? opt.color : c.border,
                   }}
-                  className="flex-1 py-2 px-2 rounded-xl border flex-row items-center justify-center gap-1.5"
+                  className="flex-1 min-w-[84px] py-2 px-2 rounded-xl border flex-row items-center justify-center gap-1.5"
                 >
-                  <View style={{ backgroundColor: opt.color }} className="w-3 h-3 rounded-full" />
-                  <Text style={{ color: c.textPrimary }} className="text-[11px] font-bold">
+                  <View style={{ backgroundColor: opt.color }} className="w-2.5 h-2.5 rounded-full" />
+                  <Text style={{ color: c.textPrimary }} className="text-xs font-bold" numberOfLines={1}>
                     {opt.label}
                   </Text>
                 </Pressable>
@@ -766,7 +776,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
           <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
             Desktop Appearance Theme
           </Text>
-          <View className="flex-row gap-2">
+          <View className="flex-row flex-wrap gap-2">
             {WIDGET_THEME_OPTIONS.map((t) => {
               const active = draft.widgetTheme === t.id;
               return (
@@ -780,11 +790,12 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                     backgroundColor: active ? c.accentSoft : c.surfaceAlt,
                     borderColor: active ? c.accent : c.border,
                   }}
-                  className="flex-1 py-2 rounded-xl border items-center"
+                  className="flex-1 min-w-[84px] py-2 px-2 rounded-xl border items-center"
                 >
                   <Text
                     style={{ color: active ? c.accent : c.textPrimary }}
                     className="text-xs font-bold"
+                    numberOfLines={1}
                   >
                     {t.label}
                   </Text>
@@ -828,7 +839,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
           <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
             Tap Widget Opens
           </Text>
-          <View className="flex-row gap-2">
+          <View className="flex-row flex-wrap gap-2">
             {WIDGET_TAP_OPTIONS.map((opt) => {
               const active = draft.widgetTapAction === opt.id;
               return (
@@ -842,11 +853,11 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                     backgroundColor: active ? c.accent : c.surfaceAlt,
                     borderColor: active ? c.accent : c.border,
                   }}
-                  className="flex-1 py-2 px-2 rounded-xl border items-center"
+                  className="flex-1 min-w-[88px] py-2 px-2 rounded-xl border items-center"
                 >
                   <Text
                     style={{ color: active ? '#FFFFFF' : c.textPrimary }}
-                    className="text-[11px] font-bold text-center"
+                    className="text-xs font-bold text-center"
                     numberOfLines={1}
                   >
                     {opt.label}

@@ -43,6 +43,26 @@ export const api = axios.create({
 });
 
 let apiUrlHydrated = false;
+const apiUrlListeners = new Set<(url: string) => void>();
+
+function notifyApiUrlListeners(url: string) {
+  for (const listener of apiUrlListeners) {
+    try {
+      listener(url);
+    } catch {}
+  }
+}
+
+export function getActiveApiUrl(): string {
+  return API_URL;
+}
+
+export function subscribeApiUrl(listener: (url: string) => void): () => void {
+  apiUrlListeners.add(listener);
+  return () => {
+    apiUrlListeners.delete(listener);
+  };
+}
 
 export function normalizeBackendUrl(raw: string): string {
   const trimmed = String(raw || '').trim().replace(/\/+$/, '');
@@ -59,6 +79,7 @@ export async function hydrateCustomApiUrl(): Promise<string> {
     if (saved && /^https?:\/\//i.test(saved)) {
       API_URL = saved;
       api.defaults.baseURL = saved;
+      notifyApiUrlListeners(saved);
     }
   } catch {}
   return API_URL;
@@ -70,11 +91,13 @@ export async function setCustomApiUrl(rawUrl: string | null): Promise<string> {
     API_URL = DEFAULT_API_URL;
     api.defaults.baseURL = DEFAULT_API_URL;
     await AsyncStorage.removeItem(API_URL_STORAGE_KEY).catch(() => {});
+    notifyApiUrlListeners(API_URL);
     return API_URL;
   }
   API_URL = normalized;
   api.defaults.baseURL = normalized;
   await AsyncStorage.setItem(API_URL_STORAGE_KEY, normalized).catch(() => {});
+  notifyApiUrlListeners(API_URL);
   return API_URL;
 }
 
@@ -2016,10 +2039,22 @@ export const DEFAULT_OUTSIDE_APP_CONFIG: OutsideAppConfig = {
 };
 
 export function parseOutsideAppConfig(settingsPreferences: any): OutsideAppConfig {
-  const raw =
-    settingsPreferences && typeof settingsPreferences === 'object'
-      ? settingsPreferences.outsideApp || {}
-      : {};
+  let obj: Record<string, any> = {};
+  if (Array.isArray(settingsPreferences)) {
+    for (const item of settingsPreferences) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        Object.assign(obj, item);
+      } else if (typeof item === 'string') {
+        try {
+          const parsed = JSON.parse(item);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) Object.assign(obj, parsed);
+        } catch {}
+      }
+    }
+  } else if (settingsPreferences && typeof settingsPreferences === 'object') {
+    obj = settingsPreferences;
+  }
+  const raw = obj.outsideApp || {};
   const dockSide: OutsideAppDockSide =
     raw.dockSide === 'left' || raw.dockSide === 'free' ? raw.dockSide : 'right';
   const overlayAccent: OutsideAppAccent =

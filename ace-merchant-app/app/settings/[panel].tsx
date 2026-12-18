@@ -1,5 +1,5 @@
 import React from 'react';
-import { ScrollView, View } from 'react-native';
+import { KeyboardAvoidingView, Platform, ScrollView, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useColorScheme } from 'nativewind';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -66,22 +66,28 @@ export default function SettingsDetailPage() {
         variant="bar"
         onBack={handleDone}
       />
-      <ScrollView
-        className="flex-1 px-5 pt-5"
-        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 24) + 32 }}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
+      <KeyboardAvoidingView
+        className="flex-1"
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 16 : 0}
       >
-        {panelKey === 'dispatch' && <DispatchApiKeysPanel onSave={handleDone} />}
-        {panelKey === 'tone' && <ToneCalibrationPanel onSave={handleDone} />}
-        {panelKey === 'ledger' && <LedgerWebhooksPanel onSave={handleDone} />}
-        {panelKey === 'profile' && <StoreProfilePanel onSave={handleDone} />}
-        {panelKey === 'developer' && <DeveloperApiKeysPanel onSave={handleDone} />}
-        {panelKey === 'status' && <StatusAutomationPanel onSave={handleDone} />}
-        {panelKey === 'plan' && <PlanPanel onSave={handleDone} />}
-        {panelKey === 'voice_calls' && <VoiceCallSettingsPanel onSave={handleDone} />}
-        {panelKey === 'outside_app' && <OutsideAppStudioPanel onSave={handleDone} />}
-      </ScrollView>
+        <ScrollView
+          className="flex-1 px-4 pt-4"
+          contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 24) + 32 }}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          {panelKey === 'dispatch' && <DispatchApiKeysPanel onSave={handleDone} />}
+          {panelKey === 'tone' && <ToneCalibrationPanel onSave={handleDone} />}
+          {panelKey === 'ledger' && <LedgerWebhooksPanel onSave={handleDone} />}
+          {panelKey === 'profile' && <StoreProfilePanel onSave={handleDone} />}
+          {panelKey === 'developer' && <DeveloperApiKeysPanel onSave={handleDone} />}
+          {panelKey === 'status' && <StatusAutomationPanel onSave={handleDone} />}
+          {panelKey === 'plan' && <PlanPanel onSave={handleDone} />}
+          {panelKey === 'voice_calls' && <VoiceCallSettingsPanel onSave={handleDone} />}
+          {panelKey === 'outside_app' && <OutsideAppStudioPanel onSave={handleDone} />}
+        </ScrollView>
+      </KeyboardAvoidingView>
     </View>
   );
 }

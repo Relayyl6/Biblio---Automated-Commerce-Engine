@@ -977,7 +977,7 @@ app.get("/merchants/:id", async (req, reply) => {
     preferred_language: m.preferred_language || m.dialect || 'english',
     phone_verified: Boolean(m.phone_verified || m.phone_number_id),
     email_verified: Boolean(m.email_verified),
-    settings_preferences: m.settings_preferences || {},
+    settings_preferences: normalizeSettingsPreferencesObj(m.settings_preferences),
     auto_restock_buffer: 5,
     emoji_usage: 'Moderate',
     preferred_rider: 'Gokada',
@@ -1010,6 +1010,35 @@ app.get("/merchants/:id", async (req, reply) => {
 
   return config;
 });
+
+function normalizeSettingsPreferencesObj(raw: unknown): Record<string, any> {
+  if (!raw) return {};
+  if (Array.isArray(raw)) {
+    const merged: Record<string, any> = {};
+    for (const item of raw) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        Object.assign(merged, item);
+      } else if (typeof item === 'string') {
+        try {
+          const parsed = JSON.parse(item);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            Object.assign(merged, parsed);
+          }
+        } catch {}
+      }
+    }
+    return merged;
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return typeof raw === 'object' ? (raw as Record<string, any>) : {};
+}
 
 const updateMerchantHandler = async (req: any, reply: any) => {
   await ensureProfileAndSettingsSchema();
@@ -1108,10 +1137,17 @@ const updateMerchantHandler = async (req: any, reply: any) => {
   }
 
   const rawSettingsPrefs = b.settingsPreferences ?? b.settings_preferences;
-  let patchSettingsPrefsJson: string | null = null;
-  if (rawSettingsPrefs && typeof rawSettingsPrefs === 'object' && !Array.isArray(rawSettingsPrefs)) {
-    patchSettingsPrefsJson = JSON.stringify(rawSettingsPrefs);
-  }
+  const rawSettingsPrefsObj =
+    rawSettingsPrefs && typeof rawSettingsPrefs === 'object' && !Array.isArray(rawSettingsPrefs)
+      ? (rawSettingsPrefs as Record<string, any>)
+      : null;
+
+  const allowedBubbleModes = new Set(['all', 'chats_only', 'off']);
+  const requestedBubbleMode = strOrNull(b.bubbleScreensMode ?? b.bubble_screens_mode);
+  const safeBubbleMode =
+    requestedBubbleMode && allowedBubbleModes.has(requestedBubbleMode)
+      ? requestedBubbleMode
+      : null;
 
   const rows = await sql<{ id: string }[]>`
     update merchants set
@@ -1163,8 +1199,8 @@ const updateMerchantHandler = async (req: any, reply: any) => {
       floating_assistant_enabled = coalesce(${boolOrNull(b.floatingAssistantEnabled ?? b.floating_assistant_enabled)}, floating_assistant_enabled),
       bubble_pos_x        = coalesce(${numOrNull(b.bubblePosX ?? b.bubble_pos_x)}, bubble_pos_x),
       bubble_pos_y        = coalesce(${numOrNull(b.bubblePosY ?? b.bubble_pos_y)}, bubble_pos_y),
-      bubble_screens_mode = coalesce(${strOrNull(b.bubbleScreensMode ?? b.bubble_screens_mode)}, bubble_screens_mode),
-      settings_preferences = ${patchSettingsPrefsJson ? sql`coalesce(settings_preferences, '{}'::jsonb) || ${patchSettingsPrefsJson}::jsonb` : sql`settings_preferences`},
+      bubble_screens_mode = coalesce(${safeBubbleMode}, bubble_screens_mode),
+      settings_preferences = ${rawSettingsPrefsObj ? sql`(CASE WHEN jsonb_typeof(settings_preferences) = 'object' THEN settings_preferences ELSE '{}'::jsonb END) || ${jsonb(rawSettingsPrefsObj)}::jsonb` : sql`settings_preferences`},
       updated_at          = now()
     where id = ${id}::uuid
     returning id
@@ -6878,8 +6914,9 @@ app.post("/merchants/:id/assistant/screen-draft", async (req, reply) => {
   `;
   if (!merchant) return reply.code(404).send({ error: "Merchant not found" });
 
-  const outsidePrefs = (merchant.settings_preferences && typeof merchant.settings_preferences === 'object')
-    ? (merchant.settings_preferences as any).outsideApp || {}
+  const normalizedPrefs = normalizeSettingsPreferencesObj(merchant.settings_preferences);
+  const outsidePrefs = normalizedPrefs.outsideApp && typeof normalizedPrefs.outsideApp === 'object'
+    ? normalizedPrefs.outsideApp
     : {};
   const outsideTraining = typeof outsidePrefs.customInstruction === 'string'
     ? outsidePrefs.customInstruction.trim()

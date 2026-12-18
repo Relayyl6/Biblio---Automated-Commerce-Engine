@@ -54,6 +54,8 @@ function withBibloAndroidManifest(config) {
 
     const app = manifest.application && manifest.application[0];
     if (app) {
+      if (!app.$) app.$ = {};
+      app.$['android:usesCleartextTraffic'] = 'true';
       if (!app.service) app.service = [];
       if (!app.receiver) app.receiver = [];
       if (!app.activity) app.activity = [];
@@ -90,6 +92,10 @@ function withBibloAndroidManifest(config) {
             'android:theme': '@android:style/Theme.Translucent.NoTitleBar',
             'android:exported': 'false',
             'android:excludeFromRecents': 'true',
+            'android:taskAffinity': '',
+            'android:launchMode': 'singleInstance',
+            'android:noHistory': 'true',
+            'android:finishOnTaskLaunch': 'true',
           },
         });
       }
@@ -291,9 +297,9 @@ class BibloOverlayModule(private val reactContext: ReactApplicationContext) :
         Context.MODE_PRIVATE
       )
       prefs.edit()
-        .putString(BibloOverlayService.KEY_API_URL, apiUrl ?: "")
-        .putString(BibloOverlayService.KEY_MERCHANT_ID, merchantId ?: "")
-        .putString(BibloOverlayService.KEY_AUTH_TOKEN, authToken ?: "")
+        .putString(BibloOverlayService.KEY_API_URL, (apiUrl ?: "").trim().trimEnd('/'))
+        .putString(BibloOverlayService.KEY_MERCHANT_ID, (merchantId ?: "").trim())
+        .putString(BibloOverlayService.KEY_AUTH_TOKEN, (authToken ?: "").trim())
         .apply()
       promise.resolve(true)
     } catch (e: Exception) {
@@ -452,6 +458,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
@@ -472,6 +479,8 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -539,6 +548,8 @@ class BibloOverlayService : Service() {
   private var accentSolidHex: String = "#1B55E2"
   private var showBadgePref: Boolean = true
   private var menuExpanded: Boolean = false
+  private var imeBottomInsetPx: Int = 0
+  private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
   private val mainHandler = Handler(Looper.getMainLooper())
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -568,7 +579,10 @@ class BibloOverlayService : Service() {
         @Suppress("DEPRECATION")
         val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
         if (resultCode == Activity.RESULT_OK && data != null) {
-          performSingleFrameScreenCapture(resultCode, data)
+          // Wait for Android's MediaProjection consent dialog to disappear completely back to the external app
+          mainHandler.postDelayed({
+            performSingleFrameScreenCapture(resultCode, data)
+          }, 420L)
         }
         return START_STICKY
       }
@@ -586,6 +600,10 @@ class BibloOverlayService : Service() {
   override fun onDestroy() {
     isRunning = false
     try {
+      globalLayoutListener?.let { rootContainer?.viewTreeObserver?.removeOnGlobalLayoutListener(it) }
+    } catch (_: Exception) {}
+    globalLayoutListener = null
+    try {
       if (rootContainer != null) {
         windowManager?.removeView(rootContainer)
       }
@@ -593,6 +611,52 @@ class BibloOverlayService : Service() {
     }
     rootContainer = null
     super.onDestroy()
+  }
+
+  private fun safeScreenSize(): Pair<Int, Int> {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      try {
+        val bounds = windowManager?.currentWindowMetrics?.bounds
+        if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+          return bounds.width() to bounds.height()
+        }
+      } catch (_: Exception) {}
+    }
+    val metrics = DisplayMetrics()
+    @Suppress("DEPRECATION")
+    windowManager?.defaultDisplay?.getRealMetrics(metrics)
+    val w = if (metrics.widthPixels > 0) metrics.widthPixels else 1080
+    val h = if (metrics.heightPixels > 0) metrics.heightPixels else 2200
+    return w to h
+  }
+
+  private fun clampOrbToBounds(screenW: Int, screenH: Int) {
+    val maxX = (screenW - dp(58)).coerceAtLeast(dp(10))
+    val maxY = (screenH - dp(96)).coerceAtLeast(dp(80))
+    orbX = orbX.coerceIn(dp(8), maxX)
+    orbY = orbY.coerceIn(dp(44), maxY)
+  }
+
+  private fun updateKeyboardPositioning(measuredImePx: Int) {
+    if (!menuExpanded) return
+    val container = rootContainer ?: return
+    val lp = layoutParams ?: return
+    val (_, screenH) = safeScreenSize()
+    val navSafePx = dp(18)
+    val targetBottom = if (measuredImePx > dp(80)) measuredImePx + dp(8) else navSafePx
+    if (lp.y != targetBottom) {
+      lp.y = targetBottom
+      try {
+        windowManager?.updateViewLayout(container, lp)
+      } catch (_: Exception) {}
+    }
+    // Keep results scrollable within the remaining space above keyboard so header/composer never clip off screen
+    val maxResultsH = ((screenH - targetBottom - dp(210)).coerceIn(dp(110), dp(260)))
+    val currentH = resultsScroll?.layoutParams?.height ?: 0
+    if (resultsScroll?.visibility == View.VISIBLE && currentH > maxResultsH) {
+      (resultsScroll?.layoutParams as? LinearLayout.LayoutParams)?.height = maxResultsH
+      resultsScroll?.requestLayout()
+    }
   }
 
   private fun dp(value: Int): Int =
@@ -652,18 +716,16 @@ class BibloOverlayService : Service() {
       WindowManager.LayoutParams.TYPE_PHONE
     }
 
-    val metricsInit = DisplayMetrics()
-    @Suppress("DEPRECATION")
-    windowManager?.defaultDisplay?.getMetrics(metricsInit)
-    val initScreenW = if (metricsInit.widthPixels > 0) metricsInit.widthPixels else 1080
-    orbX = if (dockSidePref == "left") dp(14) else initScreenW - dp(62)
-    orbY = dp(240)
+    val (initScreenW, initScreenH) = safeScreenSize()
+    orbX = if (dockSidePref == "left") dp(12) else initScreenW - dp(60)
+    orbY = (initScreenH * 0.34f).toInt()
+    clampOrbToBounds(initScreenW, initScreenH)
 
     val params = WindowManager.LayoutParams(
       WindowManager.LayoutParams.WRAP_CONTENT,
       WindowManager.LayoutParams.WRAP_CONTENT,
       type,
-      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
       PixelFormat.TRANSLUCENT
     ).apply {
       gravity = Gravity.TOP or Gravity.START
@@ -674,34 +736,34 @@ class BibloOverlayService : Service() {
 
     val container = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
-      gravity = Gravity.START
+      gravity = Gravity.CENTER_HORIZONTAL
     }
 
-    // Gemini-Style Floating Bottom Dock (Cobalt Blue + Frosted Slate matching app theme)
+    // Gemini-Style Floating Bottom Dock (Clean frosted obsidian + cobalt glow, strictly bounded to viewport)
     val cardBg = GradientDrawable().apply {
-      setColor(Color.parseColor("#F515171C"))
+      setColor(Color.parseColor("#F5111622"))
       cornerRadius = dp(26).toFloat()
-      setStroke(dp(1), Color.parseColor("#664B7BF5"))
+      setStroke(dp(1), Color.parseColor("#734B7BF5"))
     }
     val card = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       background = cardBg
-      setPadding(dp(16), dp(14), dp(16), dp(14))
+      setPadding(dp(14), dp(12), dp(14), dp(12))
       elevation = dp(16).toFloat()
       visibility = View.GONE
       layoutParams = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT,
         LinearLayout.LayoutParams.WRAP_CONTENT
       ).apply {
-        setMargins(dp(12), 0, dp(12), 0)
+        setMargins(dp(10), 0, dp(10), 0)
       }
     }
 
-    // Top Header Row: ✦ Ask Biblio · Full Chat · Minimize
+    // Minimal Header Row: ✦ Ask Biblio + clean concise subtitle + compact Open App / Collapse controls
     val headerRow = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
-      setPadding(0, 0, 0, dp(10))
+      setPadding(0, 0, 0, dp(8))
     }
 
     val headerSparkBg = GradientDrawable().apply {
@@ -714,8 +776,8 @@ class BibloOverlayService : Service() {
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
       gravity = Gravity.CENTER
       background = headerSparkBg
-      layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply {
-        marginEnd = dp(10)
+      layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+        marginEnd = dp(9)
       }
     }
     headerSparkView = headerSpark
@@ -728,32 +790,33 @@ class BibloOverlayService : Service() {
     titleCol.addView(TextView(this).apply {
       text = "Ask Biblio"
       setTextColor(Color.parseColor("#F4F5F7"))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
       setTypeface(null, Typeface.BOLD)
     })
     val sub = TextView(this).apply {
-      text = "Analyze screen or draft replies in place"
-      setTextColor(Color.parseColor("#7C828E"))
+      text = "Ready over WhatsApp & chats"
+      setTextColor(Color.parseColor("#8A93A4"))
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+      maxLines = 1
     }
     subtitleView = sub
     titleCol.addView(sub)
     headerRow.addView(titleCol)
 
-    val expandChip = buildChipButton("Open App ↗", "#1C1F26", "#4B7BF5") {
+    val expandChip = buildChipButton("↗", "#1C2230", "#6A9DFF") {
       openBibloRoute("acemerchant://biblio-assistant")
       toggleMenu(false)
     }
-    (expandChip.layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
+    (expandChip.layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(6)
     headerRow.addView(expandChip)
 
-    val closeChip = buildChipButton("✕", "#1C1F26", "#B5BAC4") {
+    val closeChip = buildChipButton("✕", "#1C2230", "#B5BAC4") {
       toggleMenu(false)
     }
     headerRow.addView(closeChip)
     card.addView(headerRow)
 
-    // Inline Scrollable AI Results & Tappable Replies Container (never leaves WhatsApp!)
+    // Inline Scrollable AI Results & Tappable Replies Container
     val resBox = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
     }
@@ -764,24 +827,20 @@ class BibloOverlayService : Service() {
         LinearLayout.LayoutParams.MATCH_PARENT,
         LinearLayout.LayoutParams.WRAP_CONTENT
       ).apply {
-        bottomMargin = dp(10)
+        bottomMargin = dp(8)
       }
       addView(resBox)
     }
     resultsScroll = scroll
     card.addView(scroll)
 
-    // Horizontal Quick-Action Pills (Gemini style)
-    val chipsScroll = HorizontalScrollView(this).apply {
-      isHorizontalScrollBarEnabled = false
-      setPadding(0, 0, 0, dp(10))
-    }
+    // Streamlined Gemini Quick Actions (2 clear buttons, zero clutter)
     val chipsRow = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
+      setPadding(0, 0, 0, dp(8))
     }
-    val askScreenChip = buildChipButton("✦ Analyze this screen", "#1B55E2", "#FFFFFF") {
+    val askScreenChip = buildChipButton("✦ Read this screen", "#1B55E2", "#FFFFFF") {
       toggleMenu(false)
-      // Wait 220ms for overlay dock to hide cleanly so WhatsApp chat is completely unobstructed before capture
       mainHandler.postDelayed({
         val intent = Intent(this, BibloScreenCaptureActivity::class.java).apply {
           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -793,22 +852,16 @@ class BibloOverlayService : Service() {
     askScreenChipView = askScreenChip
     chipsRow.addView(askScreenChip)
 
-    val draftCopyChip = buildChipButton("Draft clipboard", "#1C1F26", "#F4F5F7") {
+    val draftCopyChip = buildChipButton("📋 Paste clipboard", "#1C2230", "#E2E8F0") {
       draftCopiedClipboardMessage()
     }
-    (draftCopyChip.layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
     draftCopyChipView = draftCopyChip
     chipsRow.addView(draftCopyChip)
-
-    chipsRow.addView(buildChipButton("Hide", "#1C1F26", "#F0746C") {
-      stopSelf()
-    })
-    chipsScroll.addView(chipsRow)
-    card.addView(chipsScroll)
+    card.addView(chipsRow)
 
     // Gemini-Style Bottom Pill Composer
     val inputPillBg = GradientDrawable().apply {
-      setColor(Color.parseColor("#1C1F26"))
+      setColor(Color.parseColor("#1C2230"))
       cornerRadius = dp(24).toFloat()
       setStroke(dp(1), Color.parseColor("#2AFFFFFF"))
     }
@@ -816,12 +869,13 @@ class BibloOverlayService : Service() {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
       background = inputPillBg
-      setPadding(dp(14), dp(4), dp(6), dp(4))
+      minimumHeight = dp(46)
+      setPadding(dp(14), dp(5), dp(6), dp(5))
     }
     inputRowView = inputRow
 
     val edit = EditText(this).apply {
-      hint = "Ask Biblio..."
+      hint = "Ask Biblio or paste message..."
       setHintTextColor(Color.parseColor("#7C828E"))
       setTextColor(Color.parseColor("#F4F5F7"))
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -836,6 +890,20 @@ class BibloOverlayService : Service() {
           true
         } else {
           false
+        }
+      }
+      setOnFocusChangeListener { _, hasFocus ->
+        if (hasFocus && menuExpanded) {
+          mainHandler.postDelayed({
+            val rect = Rect()
+            rootContainer?.getWindowVisibleDisplayFrame(rect)
+            val (_, sh) = safeScreenSize()
+            val inferredIme = (sh - rect.bottom).coerceAtLeast(0)
+            if (inferredIme > dp(80)) {
+              imeBottomInsetPx = inferredIme
+              updateKeyboardPositioning(imeBottomInsetPx)
+            }
+          }, 260L)
         }
       }
     }
@@ -931,6 +999,8 @@ class BibloOverlayService : Service() {
           }
           orbX = initialX + dx
           orbY = initialY + dy
+          val (screenW, screenH) = safeScreenSize()
+          clampOrbToBounds(screenW, screenH)
           lp.x = orbX
           lp.y = orbY
           windowManager?.updateViewLayout(container, lp)
@@ -940,12 +1010,10 @@ class BibloOverlayService : Service() {
           if (!moved) {
             toggleMenu(!menuExpanded)
           } else if (dockSidePref != "free") {
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            windowManager?.defaultDisplay?.getMetrics(metrics)
-            val screenW = if (metrics.widthPixels > 0) metrics.widthPixels else 1080
+            val (screenW, screenH) = safeScreenSize()
             val snapRight = if (dockSidePref == "left") false else if (dockSidePref == "right") true else (orbX + dp(24) > screenW / 2)
-            orbX = if (snapRight) screenW - dp(62) else dp(14)
+            orbX = if (snapRight) screenW - dp(60) else dp(12)
+            clampOrbToBounds(screenW, screenH)
             lp.x = orbX
             lp.y = orbY
             try {
@@ -957,6 +1025,35 @@ class BibloOverlayService : Service() {
         else -> false
       }
     }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      container.setOnApplyWindowInsetsListener { v, insets ->
+        val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+        val navBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+        val effectiveBottom = if (imeBottom > 0) imeBottom else navBottom
+        if (menuExpanded && effectiveBottom != imeBottomInsetPx) {
+          imeBottomInsetPx = effectiveBottom
+          mainHandler.post { updateKeyboardPositioning(imeBottomInsetPx) }
+        }
+        v.onApplyWindowInsets(insets)
+      }
+    }
+    val gl = ViewTreeObserver.OnGlobalLayoutListener {
+      if (!menuExpanded) return@OnGlobalLayoutListener
+      val rect = Rect()
+      container.getWindowVisibleDisplayFrame(rect)
+      val (_, sh) = safeScreenSize()
+      val visibleGap = (sh - rect.bottom).coerceAtLeast(0)
+      if (visibleGap > dp(100)) {
+        imeBottomInsetPx = visibleGap
+        updateKeyboardPositioning(imeBottomInsetPx)
+      } else if (visibleGap <= dp(40) && imeBottomInsetPx > dp(100)) {
+        imeBottomInsetPx = 0
+        updateKeyboardPositioning(0)
+      }
+    }
+    globalLayoutListener = gl
+    container.viewTreeObserver.addOnGlobalLayoutListener(gl)
 
     orbContainer = orbWrapper
     container.addView(orbWrapper)
@@ -1019,17 +1116,38 @@ class BibloOverlayService : Service() {
     analyzeAndShowDrafts(copiedText.take(2500), null)
   }
 
-  private fun showOverlayMessage(status: String, detail: String) {
+  private fun showOverlayMessage(
+    status: String,
+    detail: String,
+    retryPrompt: String? = null,
+    retryImageBase64: String? = null
+  ) {
     mainHandler.post {
       if (!menuExpanded) toggleMenu(true)
       subtitleView?.text = status
       resultsContainer?.removeAllViews()
       resultsContainer?.addView(TextView(this).apply {
         text = detail
-        setTextColor(Color.parseColor("#B5BAC4"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTextColor(Color.parseColor("#CBD5E1"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         setPadding(dp(4), dp(4), dp(4), dp(6))
       })
+      if (!retryPrompt.isNullOrEmpty() || !retryImageBase64.isNullOrEmpty()) {
+        val actionRow = LinearLayout(this).apply {
+          orientation = LinearLayout.HORIZONTAL
+          setPadding(dp(4), dp(2), dp(4), dp(4))
+        }
+        val retryBtn = buildChipButton("Retry now", accentSolidHex, "#FFFFFF") {
+          analyzeAndShowDrafts(retryPrompt ?: "Analyze screen", retryImageBase64)
+        }
+        (retryBtn.layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
+        actionRow.addView(retryBtn)
+        actionRow.addView(buildChipButton("Check Server URL ↗", "#1C2230", "#6A9DFF") {
+          openBibloRoute("acemerchant://settings/developer")
+          toggleMenu(false)
+        })
+        resultsContainer?.addView(actionRow)
+      }
       resultsScroll?.visibility = View.VISIBLE
       (resultsScroll?.layoutParams as? LinearLayout.LayoutParams)?.height = LinearLayout.LayoutParams.WRAP_CONTENT
       resultsScroll?.requestLayout()
@@ -1044,8 +1162,10 @@ class BibloOverlayService : Service() {
 
     if (apiUrl.isEmpty() || merchantId.isEmpty()) {
       showOverlayMessage(
-        "Setup needed",
-        "Open Biblio once and confirm your Server URL & sign-in so the overlay can check your store catalog."
+        "Server URL not synced",
+        "Open Biblio once and confirm your Server URL in Settings → Developer so Ask Biblio can reach your store.",
+        pastedMessage,
+        imageBase64
       )
       return
     }
@@ -1070,9 +1190,10 @@ class BibloOverlayService : Service() {
         val url = URL("$apiUrl/merchants/$merchantId/assistant/screen-draft")
         conn = (url.openConnection() as HttpURLConnection).apply {
           requestMethod = "POST"
-          connectTimeout = 15000
-          readTimeout = 25000
+          connectTimeout = 20000
+          readTimeout = 45000
           doOutput = true
+          setRequestProperty("Accept", "application/json")
           setRequestProperty("Content-Type", "application/json")
           setRequestProperty("ngrok-skip-browser-warning", "true")
           if (authToken.isNotEmpty()) {
@@ -1102,7 +1223,13 @@ class BibloOverlayService : Service() {
         }
 
         if (code !in 200..299) {
-          showOverlayMessage("Connection error (HTTP $code)", "Check Server URL in Biblio Settings or retry.")
+          val hostHint = try { URL(apiUrl).host } catch (_: Exception) { apiUrl }
+          showOverlayMessage(
+            "Server error (HTTP $code)",
+            "Target: $hostHint. Confirm tunnel URL in Biblio Settings → Developer, then tap Retry.",
+            pastedMessage,
+            imageBase64
+          )
           return@Thread
         }
 
@@ -1184,9 +1311,10 @@ class BibloOverlayService : Service() {
             resultsContainer?.addView(draftCard)
           }
 
-          val maxScrollPx = dp(240)
+          val (screenW, screenH) = safeScreenSize()
+          val maxScrollPx = ((screenH - (if (imeBottomInsetPx > dp(80)) imeBottomInsetPx else dp(18)) - dp(215)).coerceIn(dp(110), dp(240)))
           resultsScroll?.measure(
-            View.MeasureSpec.makeMeasureSpec(dp(340), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec((screenW - dp(56)).coerceAtLeast(dp(220)), View.MeasureSpec.AT_MOST),
             View.MeasureSpec.UNSPECIFIED
           )
           val measuredH = resultsScroll?.measuredHeight ?: maxScrollPx
@@ -1196,7 +1324,14 @@ class BibloOverlayService : Service() {
           resultsScroll?.requestLayout()
         }
       } catch (e: Exception) {
-        showOverlayMessage("Offline / Unreachable", "Could not reach Biblio server: " + (e.localizedMessage ?: "network error"))
+        val hostHint = try { URL(apiUrl).host } catch (_: Exception) { apiUrl }
+        val errDetail = e.localizedMessage ?: "network error"
+        showOverlayMessage(
+          "Offline / Unreachable",
+          "Target: $hostHint ($errDetail).",
+          pastedMessage,
+          imageBase64
+        )
       } finally {
         try { conn?.disconnect() } catch (_: Exception) {}
       }
@@ -1216,16 +1351,22 @@ class BibloOverlayService : Service() {
         lp.x = 0
         lp.y = dp(18)
         lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        @Suppress("DEPRECATION")
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
       } else {
+        imeBottomInsetPx = 0
         try {
           val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
           imm?.hideSoftInputFromWindow(container.windowToken, 0)
         } catch (_: Exception) {}
+        val (screenW, screenH) = safeScreenSize()
+        clampOrbToBounds(screenW, screenH)
         lp.width = WindowManager.LayoutParams.WRAP_CONTENT
         lp.gravity = Gravity.TOP or Gravity.START
         lp.x = orbX
         lp.y = orbY
         lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
       }
       try {
         windowManager?.updateViewLayout(container, lp)
@@ -1336,6 +1477,7 @@ class BibloOverlayService : Service() {
    */
   private fun performSingleFrameScreenCapture(resultCode: Int, data: Intent) {
     val notification = buildForegroundNotification()
+    mainHandler.post { orbContainer?.visibility = View.INVISIBLE }
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -1358,6 +1500,7 @@ class BibloOverlayService : Service() {
         try { virtualDisplay?.release() } catch (_: Exception) {}
         try { imageReader.close() } catch (_: Exception) {}
         try { projection.stop() } catch (_: Exception) {}
+        mainHandler.post { if (!menuExpanded) orbContainer?.visibility = View.VISIBLE }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
           try {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -1447,6 +1590,8 @@ class BibloScreenCaptureActivity : Activity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    @Suppress("DEPRECATION")
+    overridePendingTransition(0, 0)
     val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
     @Suppress("DEPRECATION")
     startActivityForResult(mgr.createScreenCaptureIntent(), REQ_CAPTURE)
@@ -1468,6 +1613,8 @@ class BibloScreenCaptureActivity : Activity() {
       }
     }
     finish()
+    @Suppress("DEPRECATION")
+    overridePendingTransition(0, 0)
   }
 }
 `,
@@ -1507,6 +1654,17 @@ class BibloStatusWidgetProvider : AppWidgetProvider() {
     const val KEY_CONFIG_JSON = "outside_app_config_json"
   }
 
+  private fun formatRevenueCompact(amount: Int): String {
+    if (amount >= 1_000_000) {
+      return String.format(Locale.US, "₦%.1fM", amount / 1_000_000.0).replace(".0M", "M")
+    }
+    if (amount >= 100_000) {
+      return String.format(Locale.US, "₦%dk", amount / 1000)
+    }
+    val nf = NumberFormat.getIntegerInstance(Locale.US)
+    return "₦" + nf.format(amount)
+  }
+
   private fun resolveMetric(
     key: String,
     unanswered: Int,
@@ -1514,11 +1672,10 @@ class BibloStatusWidgetProvider : AppWidgetProvider() {
     orders: Int,
     revenue: Int
   ): Pair<String, String> {
-    val nf = NumberFormat.getIntegerInstance(Locale.US)
     return when (key) {
-      "revenue" -> "₦" + nf.format(revenue) to "Today's Revenue"
-      "orders" -> orders.toString() to "Today's Orders"
-      "low_stock" -> lowStock.toString() to "Low Stock SKUs"
+      "revenue" -> formatRevenueCompact(revenue) to "Revenue"
+      "orders" -> orders.toString() to "Orders"
+      "low_stock" -> lowStock.toString() to "Low Stock"
       else -> unanswered.toString() to "Unanswered"
     }
   }
@@ -1679,7 +1836,7 @@ class BibloStatusWidgetProvider : AppWidgetProvider() {
   android:layout_width="match_parent"
   android:layout_height="match_parent"
   android:orientation="vertical"
-  android:padding="14dp"
+  android:padding="12dp"
   android:background="@drawable/biblo_widget_bg_cobalt">
 
   <LinearLayout
@@ -1696,7 +1853,10 @@ class BibloStatusWidgetProvider : AppWidgetProvider() {
       android:text="BIBLIO LIVE"
       android:textColor="#4B7BF5"
       android:textSize="11sp"
-      android:textStyle="bold" />
+      android:textStyle="bold"
+      android:maxLines="1"
+      android:ellipsize="end"
+      android:paddingEnd="6dp" />
 
     <TextView
       android:id="@+id/biblo_widget_channel_status"
@@ -1704,43 +1864,49 @@ class BibloStatusWidgetProvider : AppWidgetProvider() {
       android:layout_height="wrap_content"
       android:text="Syncing..."
       android:textColor="#10B981"
-      android:textSize="11sp"
-      android:textStyle="bold" />
+      android:textSize="10.5sp"
+      android:textStyle="bold"
+      android:maxLines="1"
+      android:ellipsize="end" />
   </LinearLayout>
 
   <LinearLayout
     android:layout_width="match_parent"
     android:layout_height="0dp"
     android:layout_weight="1"
+    android:baselineAligned="false"
     android:orientation="horizontal"
     android:gravity="center_vertical"
-    android:paddingTop="8dp">
+    android:paddingTop="6dp">
 
     <LinearLayout
       android:id="@+id/biblo_widget_slot1"
       android:layout_width="0dp"
       android:layout_height="wrap_content"
       android:layout_weight="1"
+      android:paddingEnd="4dp"
       android:orientation="vertical">
 
       <TextView
         android:id="@+id/biblo_widget_unanswered"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="0"
         android:textColor="#FFFFFF"
-        android:textSize="19sp"
+        android:textSize="17sp"
         android:textStyle="bold"
-        android:maxLines="1" />
+        android:singleLine="true"
+        android:ellipsize="end" />
 
       <TextView
         android:id="@+id/biblo_widget_label1"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="Unanswered"
         android:textColor="#94A3B8"
         android:textSize="10sp"
-        android:maxLines="1" />
+        android:singleLine="true"
+        android:ellipsize="end" />
     </LinearLayout>
 
     <LinearLayout
@@ -1748,26 +1914,29 @@ class BibloStatusWidgetProvider : AppWidgetProvider() {
       android:layout_width="0dp"
       android:layout_height="wrap_content"
       android:layout_weight="1"
+      android:paddingEnd="4dp"
       android:orientation="vertical">
 
       <TextView
         android:id="@+id/biblo_widget_low_stock"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="0"
         android:textColor="#FFFFFF"
-        android:textSize="19sp"
+        android:textSize="17sp"
         android:textStyle="bold"
-        android:maxLines="1" />
+        android:singleLine="true"
+        android:ellipsize="end" />
 
       <TextView
         android:id="@+id/biblo_widget_label2"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="Low Stock"
         android:textColor="#94A3B8"
         android:textSize="10sp"
-        android:maxLines="1" />
+        android:singleLine="true"
+        android:ellipsize="end" />
     </LinearLayout>
 
     <LinearLayout
@@ -1779,22 +1948,24 @@ class BibloStatusWidgetProvider : AppWidgetProvider() {
 
       <TextView
         android:id="@+id/biblo_widget_metric3"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="0"
         android:textColor="#FFFFFF"
-        android:textSize="19sp"
+        android:textSize="17sp"
         android:textStyle="bold"
-        android:maxLines="1" />
+        android:singleLine="true"
+        android:ellipsize="end" />
 
       <TextView
         android:id="@+id/biblo_widget_label3"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Today"
+        android:text="Orders"
         android:textColor="#94A3B8"
         android:textSize="10sp"
-        android:maxLines="1" />
+        android:singleLine="true"
+        android:ellipsize="end" />
     </LinearLayout>
   </LinearLayout>
 </LinearLayout>
