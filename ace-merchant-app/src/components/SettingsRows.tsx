@@ -193,3 +193,173 @@ export function NavigationRow({
     </Pressable>
   );
 }
+
+export function BentoSectionHeader({
+  title,
+  icon: Icon,
+  delay = 0,
+}: {
+  title: string;
+  icon?: LucideIcon;
+  delay?: number;
+}) {
+  const c = useThemeColors();
+  return (
+    <Animated.View entering={FadeInDown.delay(delay).springify()} className="flex-row items-center mb-2.5 mt-4 px-1">
+      {Icon && <Icon size={15} color={c.textTertiary} style={{ marginRight: 6 }} />}
+      <Text style={{ color: c.textTertiary }} className="font-bold text-[11px] uppercase tracking-wider">
+        {title}
+      </Text>
+    </Animated.View>
+  );
+}
+
+export function BentoCard({
+  children,
+  accentTint = false,
+  dangerTint = false,
+  flex = 1,
+  style,
+}: {
+  children: React.ReactNode;
+  accentTint?: boolean;
+  dangerTint?: boolean;
+  flex?: number;
+  style?: any;
+}) {
+  const c = useThemeColors();
+  return (
+    <View
+      style={[
+        {
+          flex,
+          minWidth: 0,
+          backgroundColor: accentTint ? c.accentSoft : c.surface,
+          borderColor: dangerTint ? `${c.danger}44` : accentTint ? `${c.accent}55` : c.border,
+          borderRadius: radius.lg,
+        },
+        style,
+      ]}
+      className="p-4 border justify-between"
+    >
+      {children}
+    </View>
+  );
+}
+
+export function BentoNavTile({
+  title,
+  subtitle,
+  icon: Icon,
+  onPress,
+  badge,
+  accentTint = false,
+  dangerTint = false,
+  flex = 1,
+}: {
+  title: string;
+  subtitle: string;
+  icon: LucideIcon;
+  onPress: () => void;
+  badge?: string;
+  accentTint?: boolean;
+  dangerTint?: boolean;
+  flex?: number;
+}) {
+  const c = useThemeColors();
+  const iconTint = dangerTint ? c.danger : c.accent;
+  const badgeBg = dangerTint ? `${c.danger}18` : c.accentSoft;
+  return (
+    <Pressable
+      onPress={onPress}
+      style={{
+        flex,
+        minWidth: 0,
+        backgroundColor: accentTint ? c.accentSoft : c.surface,
+        borderColor: dangerTint ? `${c.danger}44` : accentTint ? `${c.accent}55` : c.border,
+        borderRadius: radius.lg,
+      }}
+      className="p-4 border justify-between active:opacity-80"
+    >
+      <View className="flex-row items-center justify-between mb-3">
+        <View style={{ backgroundColor: badgeBg }} className="w-9 h-9 rounded-2xl items-center justify-center">
+          <Icon size={18} color={iconTint} />
+        </View>
+        {badge ? (
+          <View style={{ backgroundColor: c.surfaceAlt }} className="px-2 py-0.5 rounded-full">
+            <Text style={{ color: iconTint }} className="text-[10px] font-bold uppercase" numberOfLines={1}>
+              {badge}
+            </Text>
+          </View>
+        ) : (
+          <ChevronRight size={16} color={c.textTertiary} />
+        )}
+      </View>
+      <View>
+        <Text
+          style={{ color: dangerTint ? c.danger : c.textPrimary }}
+          className="font-bold text-sm mb-1"
+          numberOfLines={2}
+        >
+          {title}
+        </Text>
+        <Text style={{ color: c.textSecondary }} className="text-xs leading-snug" numberOfLines={3}>
+          {subtitle}
+        </Text>
+      </View>
+    </Pressable>
+  );
+}
+
+export function BentoToggleTile({
+  title,
+  subtitle,
+  icon: Icon,
+  value,
+  onValueChange,
+  flex = 1,
+}: {
+  title: string;
+  subtitle: string;
+  icon: LucideIcon;
+  value: boolean;
+  onValueChange: (v: boolean) => void;
+  flex?: number;
+}) {
+  const c = useThemeColors();
+  return (
+    <View
+      style={{
+        flex,
+        minWidth: 0,
+        backgroundColor: value ? `${c.accentSoft}` : c.surface,
+        borderColor: value ? `${c.accent}55` : c.border,
+        borderRadius: radius.lg,
+      }}
+      className="p-4 border justify-between"
+    >
+      <View className="flex-row items-center justify-between mb-3">
+        <View
+          style={{ backgroundColor: value ? `${c.accent}26` : c.surfaceAlt }}
+          className="w-9 h-9 rounded-2xl items-center justify-center"
+        >
+          <Icon size={18} color={value ? c.accent : c.textTertiary} />
+        </View>
+        <Switch
+          value={value}
+          onValueChange={onValueChange}
+          trackColor={{ false: c.border, true: c.accent }}
+          thumbColor={c.surface}
+        />
+      </View>
+      <View>
+        <Text style={{ color: c.textPrimary }} className="font-bold text-sm mb-1" numberOfLines={2}>
+          {title}
+        </Text>
+        <Text style={{ color: c.textSecondary }} className="text-xs leading-snug" numberOfLines={3}>
+          {subtitle}
+        </Text>
+      </View>
+    </View>
+  );
+}
