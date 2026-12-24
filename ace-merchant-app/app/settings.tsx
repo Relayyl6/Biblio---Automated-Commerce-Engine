@@ -52,10 +52,12 @@ import {
   API_URL,
   getActiveApiUrl,
   hydrateCustomApiUrl,
+  parseOutsideAppConfig,
   setCustomApiUrl,
   testBackendHealth,
   useMerchantConfig,
   useUpdateMerchantConfig,
+  useWidgetSummary,
   useRecordConsent,
 } from '../src/api/client';
 import { ScreenHeader } from '../src/components/ScreenHeader';
@@ -76,6 +78,8 @@ import {
   startAndroidFloatingOverlay,
   stopAndroidFloatingOverlay,
   syncAndroidOverlayContext,
+  syncNativeWidgetSnapshot,
+  syncOutsideAppAppearance,
 } from '../src/utils/nativeOverlayBridge';
 
 type PanelKey =
@@ -105,6 +109,7 @@ export default function SettingsScreen() {
   const merchantId = useAuthStore((state) => state.merchantId);
   const token = useAuthStore((state) => state.token);
   const { data: config, isError: configError } = useMerchantConfig();
+  const { data: widgetSummary } = useWidgetSummary();
   const updateConfigMutation = useUpdateMerchantConfig();
   const recordConsentMutation = useRecordConsent();
 
@@ -215,7 +220,11 @@ export default function SettingsScreen() {
       showSavedToast(successLabel);
     } catch (e: any) {
       revertFn?.();
-      alert.error('Could Not Save Setting', e?.response?.data?.error || e?.message || 'Please check your connection and try again.');
+      const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
+      const detail = !e?.response
+        ? `Cannot reach ${activeUrl}. Your tunnel URL may have rotated — update it under Settings → Developer & Sync.`
+        : e?.response?.data?.error || e?.message || 'Please check your connection and try again.';
+      alert.error('Could Not Save Setting', detail);
     }
   };
 
@@ -589,15 +598,30 @@ export default function SettingsScreen() {
                   icon={LayoutGrid}
                   onPress={async () => {
                     safeHaptics.impact();
+                    const outsideCfg = parseOutsideAppConfig(config?.settings_preferences);
+                    await syncOutsideAppAppearance({
+                      ...outsideCfg,
+                      overlayEnabled: overAppsOverlayOn,
+                    }).catch(() => {});
+                    await syncNativeWidgetSnapshot({
+                      unansweredCount: widgetSummary?.unansweredCustomersCount ?? 0,
+                      lowStockCount: widgetSummary?.lowStockCount ?? 0,
+                      todayOrdersCount: widgetSummary?.todayOrdersCount ?? 0,
+                      todayRevenueNgn: widgetSummary?.todayRevenueNgn ?? 0,
+                      storeName: widgetSummary?.storeName || config?.name || 'Biblio',
+                      channelHealthy: Boolean(widgetSummary?.channelHealthy),
+                    }).catch(() => {});
                     const res = await pinAndroidHomeWidget();
-                    if (res.requested) {
-                      showSavedToast('Follow Android prompt to place widget');
-                    } else {
-                      alert.info(
-                        'Place Widget on Desktop',
-                        'Long-press your Home Screen → Widgets → choose "Biblio Live Summary" to place it on your desktop.',
-                      );
-                    }
+                    alert.showConfirm({
+                      title: res.requested ? 'Widget Prompt Sent' : 'Add Widget Manually',
+                      message: res.requested
+                        ? 'If no popup appeared (common on Xiaomi/Redmi/HyperOS), tap "App Permissions" → Other permissions → enable "Home screen shortcuts", or long-press your Home Screen → Widgets → "Biblio Live Summary".'
+                        : 'Long-press an empty space on your phone Home Screen → tap Widgets → find "Biblio Live Summary" and drag it onto your desktop.',
+                      confirmLabel: 'App Permissions',
+                      onConfirm: () => {
+                        Linking.openSettings().catch(() => {});
+                      },
+                    });
                   }}
                 />
               ) : (

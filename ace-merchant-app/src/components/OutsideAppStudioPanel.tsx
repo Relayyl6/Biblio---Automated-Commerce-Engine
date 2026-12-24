@@ -6,6 +6,7 @@ import {
   Switch,
   TextInput,
   Platform,
+  Linking,
 } from 'react-native';
 import { useColorScheme } from 'nativewind';
 import {
@@ -246,11 +247,16 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
         setOverlayPermGranted(true);
       }
     }
-    await updateConfig
-      .mutateAsync({
+    try {
+      await updateConfig.mutateAsync({
         floatingAssistantEnabled: next,
-      })
-      .catch(() => {});
+      });
+    } catch (e: any) {
+      const msg = !e?.response
+        ? `Overlay updated locally on this phone, but could not sync to ${activeUrl}. Update Backend Server URL in Settings → Developer & Sync.`
+        : e?.response?.data?.error || e?.message || 'Could not sync floating overlay setting to server.';
+      alert.info('Saved Locally (Offline)', msg);
+    }
   };
 
   const handlePinWidget = async () => {
@@ -269,17 +275,16 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
     }).catch(() => {});
 
     const res = await pinAndroidHomeWidget();
-    if (res.requested) {
-      alert.success(
-        'Widget Ready to Place',
-        'Follow the Android prompt to drop the Biblio Live widget directly onto your home screen.',
-      );
-      return;
-    }
-    alert.info(
-      'Place Widget on Desktop',
-      'Long-press an empty space on your phone Home Screen → tap Widgets → find "Biblio Live Summary" and drag it onto your desktop.',
-    );
+    alert.showConfirm({
+      title: res.requested ? 'Widget Prompt Sent' : 'Add Widget Manually',
+      message: res.requested
+        ? 'If no popup appeared (common on Xiaomi/Redmi/HyperOS), tap "App Permissions" → Other permissions → enable "Home screen shortcuts", or long-press your Home Screen → Widgets → "Biblio Live Summary".'
+        : 'Long-press an empty space on your phone Home Screen → tap Widgets → find "Biblio Live Summary" and drag it onto your desktop.',
+      confirmLabel: 'App Permissions',
+      onConfirm: () => {
+        Linking.openSettings().catch(() => {});
+      },
+    });
   };
 
   const handleSaveAll = async () => {
@@ -291,6 +296,26 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
       customInstruction: draft.customInstruction.trim(),
     };
 
+    const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
+    // Always sync native overlay & desktop widget immediately on-device
+    if (Platform.OS === 'android') {
+      await syncAndroidOverlayContext({ apiUrl: activeUrl, merchantId, authToken: token }).catch(
+        () => {},
+      );
+      await syncOutsideAppAppearance({
+        ...cleanDraft,
+        overlayEnabled,
+      }).catch(() => {});
+      await syncNativeWidgetSnapshot({
+        unansweredCount: unansweredVal,
+        lowStockCount: lowStockVal,
+        todayOrdersCount: ordersVal,
+        todayRevenueNgn: revenueVal,
+        storeName: widgetSummary?.storeName || config?.name || 'Biblio',
+        channelHealthy: Boolean(widgetSummary?.channelHealthy),
+      }).catch(() => {});
+    }
+
     try {
       await updateConfig.mutateAsync({
         floatingAssistantEnabled: overlayEnabled,
@@ -299,34 +324,18 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
         },
       });
 
-      const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
-      if (Platform.OS === 'android') {
-        await syncAndroidOverlayContext({ apiUrl: activeUrl, merchantId, authToken: token }).catch(
-          () => {},
-        );
-        await syncOutsideAppAppearance({
-          ...cleanDraft,
-          overlayEnabled,
-        }).catch(() => {});
-        await syncNativeWidgetSnapshot({
-          unansweredCount: unansweredVal,
-          lowStockCount: lowStockVal,
-          todayOrdersCount: ordersVal,
-          todayRevenueNgn: revenueVal,
-          storeName: widgetSummary?.storeName || config?.name || 'Biblio',
-          channelHealthy: Boolean(widgetSummary?.channelHealthy),
-        }).catch(() => {});
-      }
-
       alert.success(
         'Outside-App & Widget Saved',
         'Your floating assistant training rules, overlay styling, and home-screen widget preferences are live.',
       );
       onSave();
     } catch (e: any) {
+      const detail = !e?.response
+        ? `Changes were applied locally on this phone, but could not reach ${activeUrl}. Update your tunnel URL under Settings → Developer & Sync.`
+        : e?.response?.data?.error || e?.message || 'Please check your connection and try again.';
       alert.error(
-        'Could Not Save Settings',
-        e?.response?.data?.error || e?.message || 'Please check your connection and try again.',
+        !e?.response ? 'Applied Locally — Server Unreachable' : 'Could Not Save Settings',
+        detail,
       );
     }
   };
