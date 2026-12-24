@@ -1166,6 +1166,7 @@ export const useUpdateBankAccount = () => {
       return res.data;
     },
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
       queryClient.invalidateQueries({ queryKey: ['merchant', merchantId] });
       queryClient.invalidateQueries({ queryKey: ['finance', merchantId] });
     },

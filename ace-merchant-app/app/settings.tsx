@@ -190,7 +190,13 @@ export default function SettingsScreen() {
       setFraudInsurance(Boolean(config.fraud_insurance));
     }
     if (config.floating_assistant_enabled !== undefined) {
-      setOverAppsOverlayOn((prev) => prev || Boolean(config.floating_assistant_enabled));
+      if (Platform.OS === 'android' && isNativeAndroidOverlayAvailable()) {
+        getAndroidOverlayRunning()
+          .then((running) => setOverAppsOverlayOn(running || Boolean(config.floating_assistant_enabled)))
+          .catch(() => setOverAppsOverlayOn(Boolean(config.floating_assistant_enabled)));
+      } else {
+        setOverAppsOverlayOn(Boolean(config.floating_assistant_enabled));
+      }
     }
   }, [config]);
 

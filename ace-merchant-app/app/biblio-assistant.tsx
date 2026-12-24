@@ -257,6 +257,10 @@ export default function BiblioAssistantScreen() {
   const [liveAgentSteps, setLiveAgentSteps] = useState<AgentStepProgress[]>([]);
   const [streamingDraftText, setStreamingDraftText] = useState('');
   const [typedDraftText, setTypedDraftText] = useState('');
+  const [isHoldingFinalReveal, setIsHoldingFinalReveal] = useState(false);
+  const finalizeCallbackRef = useRef<(() => void) | null>(null);
+  const typingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [ghostNextSuggestion, setGhostNextSuggestion] = useState('Ask Biblio to check stock, search the web, or draft a customer reply...');
   const [vendorChatActive, setVendorChatActive] = useState(false);
   const [vendorCountdownSec, setVendorCountdownSec] = useState(0);
@@ -285,22 +289,68 @@ export default function BiblioAssistantScreen() {
     return () => clearInterval(interval);
   }, [vendorChatActive, vendorCountdownSec > 0]);
 
-  // Progressive typewriter effect when Biblo finishes drafting a reply before message commits
+  // Deliberate, readable typewriter effect with a pause before committing the final message
   useEffect(() => {
+    if (typingTimerRef.current) {
+      clearInterval(typingTimerRef.current);
+      typingTimerRef.current = null;
+    }
+    if (holdTimerRef.current) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+
     if (!streamingDraftText) {
       setTypedDraftText('');
+      setIsHoldingFinalReveal(false);
       return;
     }
+
+    // Pace calmly (~35-55 chars/sec) so the merchant can actually read it as it types,
+    // while capping very long replies so they still complete comfortably in ~5.5 seconds.
+    const totalLen = streamingDraftText.length;
+    const intervalMs = 42;
+    const stepSize = Math.max(1, Math.min(6, Math.ceil(totalLen / 130)));
     let idx = 0;
-    const stepSize = Math.max(3, Math.ceil(streamingDraftText.length / 26));
-    const t = setInterval(() => {
+
+    setTypedDraftText(streamingDraftText.slice(0, stepSize));
+    idx = stepSize;
+
+    typingTimerRef.current = setInterval(() => {
       idx += stepSize;
-      setTypedDraftText(streamingDraftText.slice(0, idx));
-      if (idx >= streamingDraftText.length) {
-        clearInterval(t);
+      if (idx >= totalLen) {
+        setTypedDraftText(streamingDraftText);
+        if (typingTimerRef.current) {
+          clearInterval(typingTimerRef.current);
+          typingTimerRef.current = null;
+        }
+        // Only hold & commit once the final backend reply is ready
+        if (finalizeCallbackRef.current) {
+          setIsHoldingFinalReveal(true);
+          holdTimerRef.current = setTimeout(() => {
+            const cb = finalizeCallbackRef.current;
+            finalizeCallbackRef.current = null;
+            setIsHoldingFinalReveal(false);
+            setStreamingDraftText('');
+            setTypedDraftText('');
+            cb?.();
+          }, 900);
+        }
+      } else {
+        setTypedDraftText(streamingDraftText.slice(0, idx));
       }
-    }, 24);
-    return () => clearInterval(t);
+    }, intervalMs);
+
+    return () => {
+      if (typingTimerRef.current) {
+        clearInterval(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
+      if (holdTimerRef.current) {
+        clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+    };
   }, [streamingDraftText]);
 
   // Keep the live typing reply visibly scrolled into view above the keyboard
@@ -389,13 +439,23 @@ export default function BiblioAssistantScreen() {
     }
   }, [messages.length]);
 
-  // Filter messages based on channel tab
+  // Filter messages based on channel tab (suppress duplicate committed agent reply while typewriter is still revealing it)
   const filteredMessages = useMemo(() => {
     const safe = Array.isArray(messages) ? messages : [];
-    const combined = [...safe, ...optimisticMessages];
+    const trimmedStreaming = streamingDraftText.trim();
+    const withoutActiveDuplicate =
+      trimmedStreaming && (typedDraftText || isHoldingFinalReveal)
+        ? safe.filter((m, idx) => {
+            if (!m) return false;
+            const role = String(m.sender_role || '');
+            const isRecentAgent = (role === 'agent' || role === 'assistant') && idx >= safe.length - 3;
+            return !(isRecentAgent && String(m.content || '').trim() === trimmedStreaming);
+          })
+        : safe;
+    const combined = [...withoutActiveDuplicate, ...optimisticMessages];
     if (selectedChannel === 'all') return combined;
     return combined.filter((m) => m && m.channel === selectedChannel);
-  }, [messages, optimisticMessages, selectedChannel]);
+  }, [messages, optimisticMessages, selectedChannel, streamingDraftText, typedDraftText, isHoldingFinalReveal]);
 
   // Counts for tabs
   const whatsappCount = useMemo(
@@ -459,6 +519,7 @@ export default function BiblioAssistantScreen() {
       }
     }, 320);
 
+    let didReceiveReply = false;
     try {
       const response = await sendMessageMutation.mutateAsync({
         text: text || '',
@@ -467,7 +528,28 @@ export default function BiblioAssistantScreen() {
         turnId,
       });
       if (response?.reply) {
-        setStreamingDraftText(String(response.reply));
+        didReceiveReply = true;
+        const fullReply = String(response.reply);
+        // Set commit callback so the typewriter finishes at natural speed + 900ms read pause BEFORE swapping cleanly to the persisted message
+        finalizeCallbackRef.current = () => {
+          setLiveAgentSteps([]);
+          setOptimisticMessages((prev) => prev.filter((m) => m.id !== tempId));
+        };
+        setStreamingDraftText((prev) => {
+          // If polling already delivered the exact same draft and it already finished, schedule clean handoff now
+          if (prev === fullReply && !typingTimerRef.current) {
+            setIsHoldingFinalReveal(true);
+            holdTimerRef.current = setTimeout(() => {
+              const cb = finalizeCallbackRef.current;
+              finalizeCallbackRef.current = null;
+              setIsHoldingFinalReveal(false);
+              setStreamingDraftText('');
+              setTypedDraftText('');
+              cb?.();
+            }, 900);
+          }
+          return fullReply;
+        });
         // Suggest contextual next prompt in low-opacity input ghost strip
         const lower = text.toLowerCase();
         if (lower.includes('search') || lower.includes('web') || lower.includes('price')) {
@@ -480,17 +562,21 @@ export default function BiblioAssistantScreen() {
       }
     } catch (err: any) {
       console.error('Failed to send assistant message:', err);
+      finalizeCallbackRef.current = null;
+      setStreamingDraftText('');
+      setTypedDraftText('');
+      setIsHoldingFinalReveal(false);
+      setLiveAgentSteps([]);
+      setOptimisticMessages((prev) => prev.filter((m) => m.id !== tempId));
       Alert.alert('Message Failed', err?.message || 'Could not communicate with Biblio Assistant.');
     } finally {
       isCancelled = true;
       clearInterval(pollInterval);
       setIsAgentProcessing(false);
-      setTimeout(() => {
-        setStreamingDraftText('');
-        setTypedDraftText('');
+      if (!didReceiveReply && !finalizeCallbackRef.current) {
         setLiveAgentSteps([]);
         setOptimisticMessages((prev) => prev.filter((m) => m.id !== tempId));
-      }, 1500);
+      }
     }
   };
 
@@ -1322,12 +1408,14 @@ export default function BiblioAssistantScreen() {
                       <View className="flex-row items-center gap-1.5 mb-1.5">
                         <Sparkles size={11} color={c.accent} />
                         <Text style={{ color: c.accent }} className="text-[10px] font-extrabold uppercase tracking-wider">
-                          Biblo is typing
+                          {isHoldingFinalReveal ? 'Sending reply...' : 'Biblo is typing'}
                         </Text>
                       </View>
                       <Text style={{ color: c.textPrimary }} className="text-[15px] leading-relaxed">
                         {typedDraftText}
-                        <Text style={{ color: c.accent }} className="font-extrabold"> ▌</Text>
+                        {!isHoldingFinalReveal && (
+                          <Text style={{ color: c.accent }} className="font-extrabold"> ▌</Text>
+                        )}
                       </Text>
                     </View>
                   </View>

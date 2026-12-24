@@ -1081,37 +1081,50 @@ const updateMerchantHandler = async (req: any, reply: any) => {
     }
   }
 
+  const parseJsonObjOrNull = (val: unknown): Record<string, any> | null => {
+    if (!val) return null;
+    if (typeof val === 'string') {
+      try {
+        const parsed = JSON.parse(val);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+    return typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, any>) : null;
+  };
+
   const rawAddress = b.physicalAddress ?? b.physical_address;
-  let patchAddressJson: string | null = null;
-  if (rawAddress) {
-    patchAddressJson = typeof rawAddress === 'string'
-      ? JSON.stringify({ street: rawAddress, address: rawAddress })
-      : JSON.stringify(rawAddress);
-  }
+  const patchAddressObj: Record<string, any> | null = rawAddress
+    ? typeof rawAddress === 'string'
+      ? parseJsonObjOrNull(rawAddress) || { street: rawAddress, address: rawAddress }
+      : parseJsonObjOrNull(rawAddress)
+    : null;
 
   const rawHours = b.operatingHours ?? b.operating_hours;
-  let patchHoursJson: string | null = null;
-  if (rawHours) {
-    patchHoursJson = typeof rawHours === 'string' ? rawHours : JSON.stringify(rawHours);
-  }
+  const patchHoursObj = parseJsonObjOrNull(rawHours);
 
   const rawAllow = b.allowList ?? b.allow_list;
-  let patchAllowJson: string | null = null;
-  if (rawAllow !== undefined && rawAllow !== null) {
-    patchAllowJson = JSON.stringify(Array.isArray(rawAllow) ? rawAllow : [rawAllow]);
-  }
+  const patchAllowArr =
+    rawAllow !== undefined && rawAllow !== null
+      ? Array.isArray(rawAllow)
+        ? rawAllow
+        : [rawAllow]
+      : null;
 
   const rawDeny = b.denyList ?? b.deny_list;
-  let patchDenyJson: string | null = null;
-  if (rawDeny !== undefined && rawDeny !== null) {
-    patchDenyJson = JSON.stringify(Array.isArray(rawDeny) ? rawDeny : [rawDeny]);
-  }
+  const patchDenyArr =
+    rawDeny !== undefined && rawDeny !== null
+      ? Array.isArray(rawDeny)
+        ? rawDeny
+        : [rawDeny]
+      : null;
 
   const rawFriendPricing = b.friendPricing ?? b.friend_pricing;
-  let patchFriendJson: string | null = null;
-  if (rawFriendPricing !== undefined && rawFriendPricing !== null) {
-    patchFriendJson = typeof rawFriendPricing === 'string' ? rawFriendPricing : JSON.stringify(rawFriendPricing);
-  }
+  const patchFriendObj =
+    rawFriendPricing !== undefined && rawFriendPricing !== null
+      ? parseJsonObjOrNull(rawFriendPricing)
+      : null;
 
   const boolOrNull = (v: unknown): boolean | null => {
     if (v === undefined || v === null) return null;
@@ -1200,13 +1213,13 @@ const updateMerchantHandler = async (req: any, reply: any) => {
       website_url         = coalesce(${strOrNull(b.websiteUrl ?? b.website_url)}, website_url),
       return_policy       = coalesce(${strOrNull(b.returnPolicy ?? b.return_policy)}, return_policy),
       delivery_notes      = coalesce(${strOrNull(b.deliveryNotes ?? b.delivery_notes)}, delivery_notes),
-      physical_address    = coalesce(${patchAddressJson ? sql`${patchAddressJson}::jsonb` : null}, physical_address),
-      operating_hours     = coalesce(${patchHoursJson ? sql`${patchHoursJson}::jsonb` : null}, operating_hours),
-      allow_list          = coalesce(${patchAllowJson ? sql`${patchAllowJson}::jsonb` : null}, allow_list),
-      deny_list           = coalesce(${patchDenyJson ? sql`${patchDenyJson}::jsonb` : null}, deny_list),
+      physical_address    = ${patchAddressObj ? sql`(CASE WHEN jsonb_typeof(physical_address) = 'object' THEN physical_address ELSE '{}'::jsonb END) || ${jsonb(patchAddressObj)}::jsonb` : sql`physical_address`},
+      operating_hours     = ${patchHoursObj ? sql`(CASE WHEN jsonb_typeof(operating_hours) = 'object' THEN operating_hours ELSE '{}'::jsonb END) || ${jsonb(patchHoursObj)}::jsonb` : sql`operating_hours`},
+      allow_list          = ${patchAllowArr ? sql`${jsonb(patchAllowArr)}::jsonb` : sql`allow_list`},
+      deny_list           = ${patchDenyArr ? sql`${jsonb(patchDenyArr)}::jsonb` : sql`deny_list`},
       soft_mode           = coalesce(${boolOrNull(b.softMode ?? b.soft_mode)}, soft_mode),
       cancel_window_minutes = coalesce(${numOrNull(b.cancelWindowMinutes ?? b.cancel_window_minutes)}, cancel_window_minutes),
-      friend_pricing      = coalesce(${patchFriendJson ? sql`${patchFriendJson}::jsonb` : null}, friend_pricing),
+      friend_pricing      = ${patchFriendObj ? sql`(CASE WHEN jsonb_typeof(friend_pricing) = 'object' THEN friend_pricing ELSE '{}'::jsonb END) || ${jsonb(patchFriendObj)}::jsonb` : sql`friend_pricing`},
       default_discount_pct = coalesce(${numOrNull(b.maxDiscountPercentage ?? b.max_discount_percentage ?? b.defaultDiscountPct ?? b.default_discount_pct)}, default_discount_pct),
       agent_paused        = coalesce(${boolOrNull(b.agentPaused ?? b.agent_paused)}, agent_paused),
       max_auto_order_value_ngn = coalesce(${numOrNull(b.maxAutoOrderValueNgn ?? b.max_auto_order_value_ngn)}, max_auto_order_value_ngn),
@@ -1406,7 +1419,7 @@ app.post("/merchants/:id/consent", async (req, reply) => {
 
   await sql`
     INSERT INTO consent_records (merchant_id, consent_type, consent_version, granted, ip_hash, metadata)
-    VALUES (${id}::uuid, ${b.consentType}, ${version}, ${granted}, ${ipHash}, ${JSON.stringify(b.metadata || {})}::jsonb)
+    VALUES (${id}::uuid, ${b.consentType}, ${version}, ${granted}, ${ipHash}, ${jsonb(b.metadata && typeof b.metadata === 'object' ? b.metadata : {})}::jsonb)
   `.catch(() => {});
 
   return reply.send({ ok: true, consentType: b.consentType, version, granted });
@@ -3712,15 +3725,15 @@ app.post("/merchants/:id/inbox/:cardId/execute", async (req, reply) => {
         const orderId = orderRows[0]?.order_id;
         
         if (orderId) {
-          const payload = JSON.stringify({
+          const payloadObj = {
             orderId,
             merchantId: id,
             action: 'dispatch_rider_requested'
-          });
+          };
 
           await sql`
             INSERT INTO outbox_events (event_type, payload)
-            VALUES ('dispatch_order', ${payload}::jsonb)
+            VALUES ('dispatch_order', ${jsonb(payloadObj)}::jsonb)
           `;
         }
       }
@@ -4979,8 +4992,12 @@ app.post('/auth/merchant/finish-profile', async (req, reply) => {
       }
     : null;
 
-  const cleanAddr = physicalAddress
-    ? JSON.stringify(typeof physicalAddress === 'string' ? { address: physicalAddress, city: physicalAddress } : physicalAddress)
+  const cleanAddrObj = physicalAddress
+    ? typeof physicalAddress === 'string'
+      ? { address: physicalAddress, city: physicalAddress }
+      : typeof physicalAddress === 'object' && !Array.isArray(physicalAddress)
+      ? physicalAddress
+      : null
     : null;
 
   const isTransientDbError = (err: any) =>
@@ -5011,7 +5028,7 @@ app.post('/auth/merchant/finish-profile', async (req, reply) => {
         dob_year = COALESCE(${dobYear ? Number(dobYear) : null}, dob_year),
         date_of_birth = COALESCE(${cleanDob ? sql`${cleanDob}::date` : null}, date_of_birth),
         business_type = COALESCE(${businessType || null}, business_type),
-        physical_address = COALESCE(${cleanAddr ? sql`${cleanAddr}::jsonb` : null}, physical_address),
+        physical_address = ${cleanAddrObj ? sql`(CASE WHEN jsonb_typeof(physical_address) = 'object' THEN physical_address ELSE '{}'::jsonb END) || ${jsonb(cleanAddrObj)}::jsonb` : sql`physical_address`},
         delivery_info = COALESCE(${deliveryInfo || null}, delivery_info),
         dialect = COALESCE(${dialect || null}, dialect),
         tone_guide = COALESCE(${toneGuide || null}, tone_guide),
@@ -5707,7 +5724,7 @@ export async function recordTokenUsage(merchantId: string, feature: string, toke
   try {
     await sql`
       INSERT INTO token_usage_events (merchant_id, feature, tokens_used, naira_amount, metadata)
-      VALUES (${merchantId}::uuid, ${feature}, ${tokens}, ${naira}, ${JSON.stringify(metadata)}::jsonb)
+      VALUES (${merchantId}::uuid, ${feature}, ${tokens}, ${naira}, ${jsonb(metadata && typeof metadata === 'object' ? metadata : {})}::jsonb)
     `;
     await sql`
       UPDATE token_ledgers
@@ -5923,7 +5940,7 @@ app.post("/merchants/:id/veto/action", async (req, reply) => {
   try {
     await sql`
       INSERT INTO veto_audit_logs (merchant_id, chat_id, action_type, blocked_by, reason, payload)
-      VALUES (${id}::uuid, ${chatId || null}, ${actionType}, ${blockedBy}, ${reason}, ${JSON.stringify(payload || {})}::jsonb)
+      VALUES (${id}::uuid, ${chatId || null}, ${actionType}, ${blockedBy}, ${reason}, ${jsonb(payload && typeof payload === 'object' ? payload : {})}::jsonb)
     `;
     return reply.send({ success: true });
   } catch (err: any) {
@@ -6268,7 +6285,7 @@ app.post("/merchants/:id/send-welcome", async (request, reply) => {
     // Record into merchant_agent_transcripts
     await sql`
       INSERT INTO merchant_agent_transcripts (merchant_id, channel, sender_role, content, metadata)
-      VALUES (${id}, 'whatsapp', 'agent', ${welcomeText}, ${JSON.stringify({ type: 'onboarding_welcome', timestamp: Date.now() })}::jsonb)
+      VALUES (${id}, 'whatsapp', 'agent', ${welcomeText}, ${jsonb({ type: 'onboarding_welcome', timestamp: Date.now() })}::jsonb)
     `.catch(() => {});
 
     // Publish to Redis stream for live mobile UI and agent subscribers
