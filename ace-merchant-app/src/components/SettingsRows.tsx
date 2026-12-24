@@ -363,3 +363,119 @@ export function BentoToggleTile({
     </View>
   );
 }
+
+/** Compact horizontal rectangle Bento tile — great stacked beside a tall vertical hero card. */
+export function BentoCompactRow({
+  title,
+  subtitle,
+  icon: Icon,
+  onPress,
+  toggleValue,
+  onToggleChange,
+  accentTint = false,
+  flex,
+}: {
+  title: string;
+  subtitle?: string;
+  icon: LucideIcon;
+  onPress?: () => void;
+  toggleValue?: boolean;
+  onToggleChange?: (v: boolean) => void;
+  accentTint?: boolean;
+  flex?: number;
+}) {
+  const c = useThemeColors();
+  const isSwitch = typeof toggleValue === 'boolean' && typeof onToggleChange === 'function';
+  const active = accentTint || Boolean(toggleValue);
+  const content = (
+    <>
+      <View
+        style={{ backgroundColor: active ? `${c.accent}24` : c.surfaceAlt }}
+        className="w-8 h-8 rounded-xl items-center justify-center mr-2.5"
+      >
+        <Icon size={16} color={active ? c.accent : c.textTertiary} />
+      </View>
+      <View className="flex-1 min-w-0 pr-2">
+        <Text style={{ color: c.textPrimary }} className="font-bold text-xs" numberOfLines={1}>
+          {title}
+        </Text>
+        {subtitle ? (
+          <Text style={{ color: c.textSecondary }} className="text-[11px] leading-tight mt-0.5" numberOfLines={2}>
+            {subtitle}
+          </Text>
+        ) : null}
+      </View>
+      {isSwitch ? (
+        <Switch
+          value={toggleValue}
+          onValueChange={onToggleChange}
+          trackColor={{ false: c.border, true: c.accent }}
+          thumbColor={c.surface}
+        />
+      ) : (
+        <ChevronRight size={15} color={c.textTertiary} />
+      )}
+    </>
+  );
+
+  const boxStyle = {
+    ...(flex !== undefined ? { flex } : {}),
+    minWidth: 0,
+    backgroundColor: active ? c.accentSoft : c.surface,
+    borderColor: active ? `${c.accent}55` : c.border,
+    borderRadius: radius.md,
+  };
+
+  if (isSwitch) {
+    return (
+      <View style={boxStyle} className="px-3 py-3 border flex-row items-center">
+        {content}
+      </View>
+    );
+  }
+  return (
+    <Pressable onPress={onPress} style={boxStyle} className="px-3 py-3 border flex-row items-center active:opacity-80">
+      {content}
+    </Pressable>
+  );
+}
+
+/** Compact mini square Bento tile — icon over crisp label, ideal for 3-up horizontal strips. */
+export function BentoMiniSquare({
+  title,
+  subtitle,
+  icon: Icon,
+  onPress,
+}: {
+  title: string;
+  subtitle?: string;
+  icon: LucideIcon;
+  onPress: () => void;
+}) {
+  const c = useThemeColors();
+  return (
+    <Pressable
+      onPress={onPress}
+      style={{
+        flex: 1,
+        minWidth: 0,
+        backgroundColor: c.surface,
+        borderColor: c.border,
+        borderRadius: radius.md,
+      }}
+      className="py-3.5 px-2 border items-center justify-center active:opacity-80"
+    >
+      <View style={{ backgroundColor: c.accentSoft }} className="w-9 h-9 rounded-2xl items-center justify-center mb-2">
+        <Icon size={17} color={c.accent} />
+      </View>
+      <Text style={{ color: c.textPrimary }} className="font-bold text-[11px] text-center" numberOfLines={1}>
+        {title}
+      </Text>
+      {subtitle ? (
+        <Text style={{ color: c.textTertiary }} className="text-[10px] text-center mt-0.5" numberOfLines={1}>
+          {subtitle}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+}

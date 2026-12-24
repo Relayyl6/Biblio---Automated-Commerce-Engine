@@ -292,16 +292,27 @@ export default function BiblioAssistantScreen() {
       return;
     }
     let idx = 0;
-    const stepSize = Math.max(2, Math.ceil(streamingDraftText.length / 24));
+    const stepSize = Math.max(3, Math.ceil(streamingDraftText.length / 26));
     const t = setInterval(() => {
       idx += stepSize;
       setTypedDraftText(streamingDraftText.slice(0, idx));
       if (idx >= streamingDraftText.length) {
         clearInterval(t);
       }
-    }, 28);
+    }, 24);
     return () => clearInterval(t);
   }, [streamingDraftText]);
+
+  // Keep the live typing reply visibly scrolled into view above the keyboard
+  useEffect(() => {
+    if (!typedDraftText && !isAgentProcessing) return;
+    const timer = setTimeout(() => {
+      try {
+        flatListRef.current?.scrollToEnd({ animated: true });
+      } catch {}
+    }, 40);
+    return () => clearTimeout(timer);
+  }, [typedDraftText, isAgentProcessing, liveAgentSteps.length]);
 
   const handleVendorInputChange = (text: string) => {
     setInputText(text);
@@ -479,7 +490,7 @@ export default function BiblioAssistantScreen() {
         setTypedDraftText('');
         setLiveAgentSteps([]);
         setOptimisticMessages((prev) => prev.filter((m) => m.id !== tempId));
-      }, 950);
+      }, 1500);
     }
   };
 
@@ -1275,28 +1286,50 @@ export default function BiblioAssistantScreen() {
           ref={flatListRef}
           data={filteredMessages}
           keyExtractor={(item, index) => item?.id || `msg_${index}`}
-          contentContainerStyle={{ padding: 16, paddingBottom: 24 }}
+          contentContainerStyle={{ padding: 16, paddingBottom: 28 }}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
+          onContentSizeChange={() => {
+            if (isAgentProcessing || typedDraftText) {
+              try {
+                flatListRef.current?.scrollToEnd({ animated: false });
+              } catch {}
+            }
+          }}
           ListFooterComponent={
             isAgentProcessing || typedDraftText ? (
-              <View className="mb-4 px-1 gap-2">
+              <View className="mb-4 px-1 gap-2.5">
                 {liveAgentSteps.length > 0 && (
                   <BibloWorkingStrip steps={liveAgentSteps} />
                 )}
                 {typedDraftText ? (
-                  <View
-                    style={{
-                      backgroundColor: isDark ? '#1E293B' : '#FFFFFF',
-                      borderColor: c.accent,
-                      opacity: 0.72,
-                    }}
-                    className="p-3.5 rounded-2xl border self-start max-w-[84%]"
-                  >
-                    <Text style={{ color: c.accent }} className="text-[10px] font-bold uppercase tracking-wider mb-1">
-                      Biblo typing out reply...
-                    </Text>
-                    <FormattedAssistantText content={typedDraftText} color={c.textPrimary} />
+                  <View className="flex-row justify-start items-start">
+                    <View className="w-9 h-9 rounded-full items-center justify-center mr-2 mt-1 overflow-visible">
+                      <BeanMascot state="gotIt" size="xs" />
+                    </View>
+                    <View
+                      style={{
+                        backgroundColor: isDark ? '#1A2438' : '#FFFFFF',
+                        borderColor: c.accent,
+                        borderWidth: 1.5,
+                        borderRadius: 18,
+                        borderBottomLeftRadius: 4,
+                        opacity: 1,
+                        maxWidth: '84%',
+                      }}
+                      className="p-3.5 shadow-sm"
+                    >
+                      <View className="flex-row items-center gap-1.5 mb-1.5">
+                        <Sparkles size={11} color={c.accent} />
+                        <Text style={{ color: c.accent }} className="text-[10px] font-extrabold uppercase tracking-wider">
+                          Biblo is typing
+                        </Text>
+                      </View>
+                      <Text style={{ color: c.textPrimary }} className="text-[15px] leading-relaxed">
+                        {typedDraftText}
+                        <Text style={{ color: c.accent }} className="font-extrabold"> ▌</Text>
+                      </Text>
+                    </View>
                   </View>
                 ) : null}
               </View>

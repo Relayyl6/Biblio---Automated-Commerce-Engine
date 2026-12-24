@@ -383,40 +383,83 @@ export function ToneCalibrationPanel({ onSave }: { onSave: () => void }) {
 export function LedgerWebhooksPanel({ onSave }: { onSave: () => void }) {
   const c = useThemeColors();
   const alert = useAlert();
+  const { data: merchantConfig } = useMerchantConfig();
+  const updateConfig = useUpdateMerchantConfig();
   const [connected, setConnected] = useState<'paystack' | 'providus'>('paystack');
   const [accountNumber, setAccountNumber] = useState('');
   const [bankCode, setBankCode] = useState('058'); // 058 GTBank default
   const [accountName, setAccountName] = useState('');
+  const [hydratedFromServer, setHydratedFromServer] = useState(false);
   const updateBankAccount = useUpdateBankAccount();
 
+  // Hydrate from server source-of-truth first (persists across reinstalls & devices), then AsyncStorage fallback
   useEffect(() => {
+    const bd = merchantConfig?.bank_details;
+    if (bd && typeof bd === 'object') {
+      if (bd.provider === 'providus' || bd.provider === 'paystack') setConnected(bd.provider);
+      if (bd.accountNumber || merchantConfig?.bank_account_number) {
+        setAccountNumber(String(bd.accountNumber || merchantConfig?.bank_account_number));
+      }
+      if (bd.bankCode || merchantConfig?.bank_code) {
+        setBankCode(String(bd.bankCode || merchantConfig?.bank_code));
+      }
+      if (bd.accountName) setAccountName(String(bd.accountName));
+      setHydratedFromServer(true);
+    }
+  }, [merchantConfig?.bank_details, merchantConfig?.bank_account_number, merchantConfig?.bank_code]);
+
+  useEffect(() => {
+    if (hydratedFromServer) return;
     (async () => {
       const saved = await AsyncStorage.getItem('ledger_provider');
       if (saved === 'providus' || saved === 'paystack') setConnected(saved);
       const savedAcc = await AsyncStorage.getItem('ledger_acc_num');
       const savedBank = await AsyncStorage.getItem('ledger_bank_code');
       const savedName = await AsyncStorage.getItem('ledger_acc_name');
-      if (savedAcc) setAccountNumber(savedAcc);
-      if (savedBank) setBankCode(savedBank);
-      if (savedName) setAccountName(savedName);
+      if (savedAcc && !accountNumber) setAccountNumber(savedAcc);
+      if (savedBank && (!bankCode || bankCode === '058')) setBankCode(savedBank);
+      if (savedName && !accountName) setAccountName(savedName);
     })();
-  }, []);
+  }, [hydratedFromServer]);
 
   const handleSave = async () => {
+    const cleanAcc = accountNumber.trim();
+    const cleanBank = bankCode.trim() || '058';
+    const cleanName = accountName.trim();
     try {
       await AsyncStorage.setItem('ledger_provider', connected);
-      if (accountNumber.trim() && accountName.trim()) {
+      if (cleanAcc && cleanName) {
         await updateBankAccount.mutateAsync({
-          accountNumber: accountNumber.trim(),
-          bankCode: bankCode.trim() || '058',
-          accountName: accountName.trim(),
+          accountNumber: cleanAcc,
+          bankCode: cleanBank,
+          accountName: cleanName,
+          provider: connected,
         });
-        await AsyncStorage.setItem('ledger_acc_num', accountNumber.trim());
-        await AsyncStorage.setItem('ledger_bank_code', bankCode.trim() || '058');
-        await AsyncStorage.setItem('ledger_acc_name', accountName.trim());
-        alert.success('Bank & Provider Saved', `Real-time virtual accounts activated via ${connected === 'providus' ? 'Providus Bank' : 'Paystack'} and Paystack settlement recipient verified.`);
+        await AsyncStorage.setItem('ledger_acc_num', cleanAcc);
+        await AsyncStorage.setItem('ledger_bank_code', cleanBank);
+        await AsyncStorage.setItem('ledger_acc_name', cleanName);
+        alert.success(
+          'Bank & Provider Saved',
+          `Settlement account saved for ${cleanName} (${cleanAcc}) via ${connected === 'providus' ? 'Providus Bank' : 'Paystack'}.`,
+        );
       } else {
-        alert.success('Provider Connected', `Real-time payment virtual accounts activated via ${connected === 'providus' ? 'Providus Bank' : 'Paystack'}.`);
+        await updateConfig.mutateAsync({
+          bankDetails: {
+            provider: connected,
+            ...(cleanAcc ? { accountNumber: cleanAcc } : {}),
+            ...(cleanBank ? { bankCode: cleanBank } : {}),
+            ...(cleanName ? { accountName: cleanName } : {}),
+          },
+          ...(cleanAcc ? { bankAccountNumber: cleanAcc } : {}),
+          ...(cleanBank ? { bankCode: cleanBank } : {}),
+        });
+        if (cleanAcc) await AsyncStorage.setItem('ledger_acc_num', cleanAcc);
+        if (cleanBank) await AsyncStorage.setItem('ledger_bank_code', cleanBank);
+        if (cleanName) await AsyncStorage.setItem('ledger_acc_name', cleanName);
+        alert.success(
+          'Provider Saved',
+          `Real-time payment virtual accounts updated to ${connected === 'providus' ? 'Providus Bank' : 'Paystack'}.`,
+        );
       }
       onSave();
     } catch (err: any) {

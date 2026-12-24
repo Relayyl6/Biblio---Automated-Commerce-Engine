@@ -33,8 +33,28 @@ export default function NotificationHistoryScreen() {
   const router = useRouter();
 
   const [activeFilter, setActiveFilter] = useState<ChannelFilter>('All');
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const { data, isLoading, refetch, isRefetching } = useNotificationHistory();
   const clearMutation = useClearNotificationHistory();
+
+  const toggleExpand = (id: string) => {
+    safeHaptics.impact();
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const formatMetadataEntries = (meta: Record<string, any> | undefined): { key: string; value: string }[] => {
+    if (!meta || typeof meta !== 'object') return [];
+    const entries: { key: string; value: string }[] = [];
+    for (const [k, v] of Object.entries(meta)) {
+      if (v === undefined || v === null || v === '') continue;
+      if (k === 'sourceChannel') continue;
+      const prettyKey = k.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').trim();
+      const label = prettyKey.charAt(0).toUpperCase() + prettyKey.slice(1);
+      const valStr = typeof v === 'object' ? JSON.stringify(v) : String(v);
+      entries.push({ key: label, value: valStr });
+    }
+    return entries;
+  };
 
   const events: NotificationEvent[] = Array.isArray(data?.events) ? data.events : [];
 
@@ -193,7 +213,7 @@ export default function NotificationHistoryScreen() {
                         {getChannelIcon(event.channel)}
                       </View>
                       <View className="flex-1">
-                        <Text style={{ color: c.textPrimary }} className="text-sm font-bold" numberOfLines={1}>
+                        <Text style={{ color: c.textPrimary }} className="text-sm font-bold leading-snug">
                           {event.title}
                         </Text>
                         <Text style={{ color: c.textTertiary }} className="text-[11px]">
@@ -212,24 +232,66 @@ export default function NotificationHistoryScreen() {
                     </View>
                   </View>
 
-                  <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed mb-3">
+                  <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed mb-3" selectable>
                     {event.body}
                   </Text>
 
-                  <View className="flex-row items-center justify-between pt-2 border-t" style={{ borderColor: c.border }}>
-                    <View className="flex-row items-center">
-                      <CheckCircle2 size={13} color="#10B981" />
-                      <Text style={{ color: '#10B981' }} className="text-[11px] font-bold ml-1">
-                        {event.status === 'delivered' ? 'Carrier Delivered' : event.status === 'failed' ? 'Delivery Issue' : 'Queued / In Flight'}
-                      </Text>
-                    </View>
+                  {(() => {
+                    const metaEntries = formatMetadataEntries(event.metadata);
+                    const isExpanded = Boolean(expandedIds[event.id]);
+                    return (
+                      <>
+                        {isExpanded && metaEntries.length > 0 && (
+                          <View
+                            style={{ backgroundColor: c.wellBg, borderColor: c.border }}
+                            className="rounded-xl border p-3 mb-3 gap-1.5"
+                          >
+                            <Text style={{ color: c.textTertiary }} className="text-[10px] font-bold uppercase tracking-wider mb-0.5">
+                              Full Logged Details
+                            </Text>
+                            {metaEntries.map((entry, idx) => (
+                              <View key={`${event.id}_m_${idx}`} className="flex-row gap-2">
+                                <Text style={{ color: c.textTertiary }} className="text-[11px] font-semibold w-24">
+                                  {entry.key}
+                                </Text>
+                                <Text style={{ color: c.textPrimary }} className="text-[11px] flex-1" selectable>
+                                  {entry.value}
+                                </Text>
+                              </View>
+                            ))}
+                          </View>
+                        )}
 
-                    {event.metadata && (event.metadata.sku || event.metadata.provider || event.metadata.strategy || event.metadata.chatId) && (
-                      <Text style={{ color: c.textTertiary }} className="text-[11px]">
-                        Ref: {event.metadata.sku || event.metadata.provider || event.metadata.strategy || event.metadata.chatId}
-                      </Text>
-                    )}
-                  </View>
+                        <View className="flex-row items-center justify-between pt-2 border-t" style={{ borderColor: c.border }}>
+                          <View className="flex-row items-center">
+                            <CheckCircle2 size={13} color={event.status === 'failed' ? c.danger : '#10B981'} />
+                            <Text
+                              style={{ color: event.status === 'failed' ? c.danger : '#10B981' }}
+                              className="text-[11px] font-bold ml-1"
+                            >
+                              {event.status === 'delivered' ? 'Carrier Delivered' : event.status === 'failed' ? 'Delivery Issue' : 'Queued / In Flight'}
+                            </Text>
+                          </View>
+
+                          {metaEntries.length > 0 && (
+                            <Pressable
+                              onPress={(e) => {
+                                e.stopPropagation?.();
+                                toggleExpand(event.id);
+                              }}
+                              hitSlop={8}
+                              style={{ backgroundColor: c.surfaceAlt }}
+                              className="px-2.5 py-1 rounded-full active:opacity-70"
+                            >
+                              <Text style={{ color: c.accent }} className="text-[10px] font-bold">
+                                {isExpanded ? 'Hide Details ▴' : `Full Details (${metaEntries.length}) ▾`}
+                              </Text>
+                            </Pressable>
+                          )}
+                        </View>
+                      </>
+                    );
+                  })()}
                 </Pressable>
               );
             })}

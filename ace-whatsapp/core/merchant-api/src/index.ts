@@ -890,9 +890,19 @@ app.get("/merchants/:id", async (req, reply) => {
   if (m.business_policies) trustScore += 84;
   if (m.is_registered || m.rc_number) trustScore += 66;
 
-  // Safely parse JSONB / string fields
+  // Safely parse JSONB / string / corrupted array fields
   let bankDetailsObj: any = {};
-  if (typeof m.bank_details === 'string') {
+  if (Array.isArray(m.bank_details)) {
+    for (const item of m.bank_details) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) Object.assign(bankDetailsObj, item);
+      else if (typeof item === 'string') {
+        try {
+          const parsed = JSON.parse(item);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) Object.assign(bankDetailsObj, parsed);
+        } catch {}
+      }
+    }
+  } else if (typeof m.bank_details === 'string') {
     try { bankDetailsObj = JSON.parse(m.bank_details); } catch { bankDetailsObj = {}; }
   } else if (m.bank_details && typeof m.bank_details === 'object') {
     bankDetailsObj = m.bank_details;
@@ -900,11 +910,16 @@ app.get("/merchants/:id", async (req, reply) => {
   const bankName = bankDetailsObj.bankName || bankDetailsObj.bank_name || '';
   const accountNumber = bankDetailsObj.accountNumber || bankDetailsObj.account_number || m.bank_account_number || '';
   const accountName = bankDetailsObj.accountName || bankDetailsObj.account_name || '';
+  const bankCode = bankDetailsObj.bankCode || bankDetailsObj.bank_code || m.bank_code || '';
+  const bankProvider = bankDetailsObj.provider === 'providus' ? 'providus' : 'paystack';
 
   const parsedBankDetails = {
     bankName,
+    bankCode,
     accountNumber,
     accountName,
+    provider: bankProvider,
+    paystackRecipientCode: m.paystack_recipient_code || bankDetailsObj.paystackRecipientCode || null,
     configuredAt: bankDetailsObj.configuredAt || bankDetailsObj.configured_at || null
   };
 
@@ -1054,9 +1069,16 @@ const updateMerchantHandler = async (req: any, reply: any) => {
   };
 
   const rawPatchBank = b.bankDetails ?? b.bank_details;
-  let patchBankJson: string | null = null;
+  let patchBankObj: Record<string, any> | null = null;
   if (rawPatchBank) {
-    patchBankJson = typeof rawPatchBank === 'string' ? rawPatchBank : JSON.stringify(rawPatchBank);
+    if (typeof rawPatchBank === 'string') {
+      try {
+        const parsed = JSON.parse(rawPatchBank);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) patchBankObj = parsed;
+      } catch {}
+    } else if (typeof rawPatchBank === 'object' && !Array.isArray(rawPatchBank)) {
+      patchBankObj = rawPatchBank as Record<string, any>;
+    }
   }
 
   const rawAddress = b.physicalAddress ?? b.physical_address;
@@ -1162,8 +1184,9 @@ const updateMerchantHandler = async (req: any, reply: any) => {
       delivery_info    = coalesce(${strOrNull(b.deliveryInfo ?? b.delivery_info)}, delivery_info),
       dialect          = coalesce(${dialect}, dialect),
       whatsapp_catalog_id = coalesce(${strOrNull(b.whatsappCatalogId ?? b.whatsapp_catalog_id)}, whatsapp_catalog_id),
-      bank_details        = coalesce(${patchBankJson ? sql`${patchBankJson}::jsonb` : null}, bank_details),
-      bank_account_number = coalesce(${strOrNull(b.bankAccountNumber ?? b.bank_account_number)}, bank_account_number),
+      bank_details        = ${patchBankObj ? sql`(CASE WHEN jsonb_typeof(bank_details) = 'object' THEN bank_details ELSE '{}'::jsonb END) || ${jsonb(patchBankObj)}::jsonb` : sql`bank_details`},
+      bank_account_number = coalesce(${strOrNull(b.bankAccountNumber ?? b.bank_account_number ?? patchBankObj?.accountNumber ?? patchBankObj?.account_number)}, bank_account_number),
+      bank_code           = coalesce(${strOrNull(b.bankCode ?? b.bank_code ?? patchBankObj?.bankCode ?? patchBankObj?.bank_code)}, bank_code),
       payout_frequency    = coalesce(${strOrNull(b.payoutFrequency ?? b.payout_frequency)}, payout_frequency),
       fee_padding_model   = coalesce(${strOrNull(b.feePaddingModel ?? b.fee_padding_model)}, fee_padding_model),
       is_registered       = coalesce(${boolOrNull(b.isRegistered ?? b.is_registered)}, is_registered),
@@ -1716,15 +1739,22 @@ app.post("/merchants/:id/billing/upgrade", async (req, reply) => {
 
 app.post("/merchants/:id/bank-account", async (req, reply) => {
   const { id } = req.params as { id: string };
-  const { accountNumber, bankCode, accountName } = (req.body || {}) as {
+  const { accountNumber, bankCode, accountName, bankName, provider } = (req.body || {}) as {
     accountNumber: string;
     bankCode: string;
     accountName: string;
+    bankName?: string;
+    provider?: 'paystack' | 'providus';
   };
 
   if (!accountNumber || !bankCode || !accountName) {
     return reply.code(400).send({ error: "accountNumber, bankCode, and accountName are required" });
   }
+
+  const cleanAcc = String(accountNumber).trim();
+  const cleanCode = String(bankCode).trim();
+  const cleanName = String(accountName).trim();
+  const cleanProvider: 'paystack' | 'providus' = provider === 'providus' ? 'providus' : 'paystack';
 
   // Verify merchant exists before initiating external Paystack transfer recipient creation
   const mCheck = await sql`SELECT id FROM merchants WHERE id = ${id}::uuid LIMIT 1`;
@@ -1746,9 +1776,9 @@ app.post("/merchants/:id/bank-account", async (req, reply) => {
       },
       body: JSON.stringify({
         type: "nuban",
-        name: accountName,
-        account_number: accountNumber,
-        bank_code: bankCode,
+        name: cleanName,
+        account_number: cleanAcc,
+        bank_code: cleanCode,
         currency: "NGN",
       }),
     });
@@ -1770,18 +1800,30 @@ app.post("/merchants/:id/bank-account", async (req, reply) => {
     return reply.code(500).send({ error: "Internal server error" });
   }
 
-  // 2. Save to database
+  // 2. Save BOTH flat columns and full bank_details JSONB atomically
+  const bankDetailsPayload = {
+    accountNumber: cleanAcc,
+    bankCode: cleanCode,
+    accountName: cleanName,
+    bankName: bankName ? String(bankName).trim() : "",
+    provider: cleanProvider,
+    paystackRecipientCode: recipientCode,
+    configuredAt: new Date().toISOString(),
+  };
+
   const rows = await sql`
     update merchants set
-      bank_account_number = ${accountNumber},
-      bank_code = ${bankCode},
-      paystack_recipient_code = ${recipientCode}
+      bank_account_number = ${cleanAcc},
+      bank_code = ${cleanCode},
+      paystack_recipient_code = ${recipientCode},
+      bank_details = (CASE WHEN jsonb_typeof(bank_details) = 'object' THEN bank_details ELSE '{}'::jsonb END) || ${jsonb(bankDetailsPayload)}::jsonb,
+      updated_at = now()
     where id = ${id}::uuid
-    returning id
+    returning id, bank_details
   `;
   if (!rows[0]) return reply.code(404).send({ error: "merchant not found" });
 
-  return { ok: true, recipientCode };
+  return { ok: true, recipientCode, bankDetails: bankDetailsPayload };
 });
 
 // ─── Pricing rules (the negotiation authority) ───────────────────────────────
@@ -2655,13 +2697,17 @@ app.get("/merchants/:merchantId/notification-history", async (req, reply) => {
 
     // Normalize dedicated notifications
     const formattedNotifs = notifRows.map((row: any) => {
-      const payload = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload || {};
-      const channelMapped: "whatsapp" | "push" | "sms" | "in-app" = 
-        row.channel === 'sms' ? 'sms' : 
-        row.channel === 'push' ? 'push' : 
+      const payload = typeof row.payload === 'string'
+        ? (() => { try { return JSON.parse(row.payload); } catch { return { raw: row.payload }; } })()
+        : (row.payload || {});
+      const sourceCh = payload.sourceChannel;
+      const channelMapped: "whatsapp" | "push" | "sms" | "in-app" =
+        sourceCh === 'whatsapp' ? 'whatsapp' :
+        row.channel === 'sms' ? 'sms' :
+        row.channel === 'push' ? 'push' :
         row.channel === 'in_app' ? 'in-app' : 'in-app';
 
-      const statusMapped: "delivered" | "pending" | "failed" = 
+      const statusMapped: "delivered" | "pending" | "failed" =
         row.status === 'sent' || row.status === 'read' ? 'delivered' :
         row.status === 'failed' ? 'failed' : 'pending';
 
@@ -2672,25 +2718,29 @@ app.get("/merchants/:merchantId/notification-history", async (req, reply) => {
       return {
         id: row.id,
         title: row.subject || (row.event_type ? row.event_type.replace(/_/g, ' ').replace(/\b\w/g, (l: string) => l.toUpperCase()) : "System Notification"),
-        body: row.body || "Notification alert received.",
+        body: row.body || payload.fullMessage || payload.message || "Notification alert received.",
         channel: channelMapped,
         status: statusMapped,
         timestamp: (row.sent_at || row.created_at || new Date()).toISOString ? (row.sent_at || row.created_at).toISOString() : String(row.sent_at || row.created_at),
         metadata: {
           ...payload,
+          eventType: row.event_type,
           chatId,
           threadId,
           orderId,
           recipient: row.recipient,
           supplierId: row.supplier_id,
           priority: row.priority,
+          attempts: row.attempts,
         },
       };
     });
 
     // Normalize audit & status rows
     const formattedAudit = [...auditRows, ...statusRows].map((row: any) => {
-      const meta = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata || {};
+      const meta = typeof row.metadata === 'string'
+        ? (() => { try { return JSON.parse(row.metadata); } catch { return { raw: row.metadata }; } })()
+        : (row.metadata || {});
       let title = "System Notification";
       let channel: "whatsapp" | "push" | "sms" | "in-app" = "in-app";
       let status: "delivered" | "pending" | "failed" = "delivered";
@@ -2699,18 +2749,25 @@ app.get("/merchants/:merchantId/notification-history", async (req, reply) => {
       if (row.action === 'escalation_dispatched') {
         title = "Vendor Negotiation Escalation";
         channel = meta.channel === 'sms' ? 'sms' : 'whatsapp';
-        body = `Escalation dispatched for customer offer review: ${meta.reason || 'Floor price exception'}`;
+        const extras = [
+          meta.reason ? `Reason: ${meta.reason}` : null,
+          meta.customerName ? `Buyer: ${meta.customerName}` : null,
+          meta.offerPrice !== undefined ? `Offer: ₦${Number(meta.offerPrice).toLocaleString()}` : null,
+          meta.floorPrice !== undefined ? `Floor: ₦${Number(meta.floorPrice).toLocaleString()}` : null,
+          meta.text || meta.message || null,
+        ].filter(Boolean);
+        body = extras.length > 0 ? extras.join(' · ') : 'Escalation dispatched for customer offer review.';
       } else if (row.action === 'status_broadcast') {
         title = "WhatsApp Status Broadcast";
         channel = "whatsapp";
-        body = meta.caption ? meta.caption.slice(0, 90) + '...' : `Promoted SKU: ${meta.sku}`;
+        body = meta.caption ? String(meta.caption) : `Promoted SKU: ${meta.sku}`;
       } else if (row.action?.includes('sms')) {
         title = "SMS Delivery Notice";
         channel = "sms";
-        body = meta.text || "Direct carrier SMS dispatched.";
+        body = meta.text || meta.body || meta.message || "Direct carrier SMS dispatched.";
       } else {
         title = row.action.replace(/_/g, ' ').replace(/\b\w/g, (l: string) => l.toUpperCase());
-        body = meta.message || meta.reason || "Automated system commerce event.";
+        body = meta.body || meta.text || meta.message || meta.reason || meta.summary || JSON.stringify(meta).slice(0, 600);
       }
 
       const chatId = meta.chatId || meta.chat_id || meta.customerId || meta.customer_id;
@@ -2744,7 +2801,7 @@ app.get("/merchants/:merchantId/notification-history", async (req, reply) => {
       seenIds.add(evt.id);
 
       const timeBucket = Math.floor(new Date(evt.timestamp).getTime() / 15000); // 15s window
-      const semanticKey = `${evt.channel}:${evt.title.toLowerCase().trim()}:${timeBucket}`;
+      const semanticKey = `${evt.channel}:${evt.title.toLowerCase().trim()}:${String(evt.body || '').trim().toLowerCase().slice(0, 140)}:${timeBucket}`;
       if (seenSemantic.has(semanticKey)) continue;
       seenSemantic.add(semanticKey);
 
@@ -2788,7 +2845,11 @@ app.post("/merchants/:merchantId/notifications", async (req, reply) => {
   const event_type = body.event_type || 'system_alert';
   const title = body.title || body.subject || 'System Notification';
   const content = body.body || body.message || 'Notification received';
-  const payload = body.payload || {};
+  const rawPayload = body.payload ?? body.metadata ?? {};
+  const payloadObj =
+    rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+      ? rawPayload
+      : { value: String(rawPayload) };
   const recipient = body.recipient || body.phone || merchantId;
   const orderId = body.orderId || null;
   const supplierId = body.supplierId || null;
@@ -2810,12 +2871,12 @@ app.post("/merchants/:merchantId/notifications", async (req, reply) => {
         ${event_type},
         ${title},
         ${content},
-        ${JSON.stringify(payload)}::jsonb,
+        ${jsonb(payloadObj)}::jsonb,
         'sent'::notification_status,
         NOW(),
         NOW()
       )
-      RETURNING id, event_type, subject, body, channel, priority, recipient, status, created_at
+      RETURNING id, event_type, subject, body, payload, channel, priority, recipient, status, created_at
     `;
     return reply.send({ ok: true, id: inserted.id, notification: inserted });
   } catch (err: any) {
@@ -4909,12 +4970,13 @@ app.post('/auth/merchant/finish-profile', async (req, reply) => {
     ? `${Number(dobYear)}-${String(parsedMonthNum).padStart(2, '0')}-${String(dobDay).padStart(2, '0')}`
     : null;
 
-  const cleanBank = bankAccount && bankAccount.accountNumber
-    ? JSON.stringify({
+  const cleanBankObj = bankAccount && bankAccount.accountNumber
+    ? {
         accountNumber: String(bankAccount.accountNumber),
         bankName: String(bankAccount.bankName || 'Verified Bank'),
+        bankCode: String(bankAccount.bankCode || ''),
         accountName: String(bankAccount.accountName || businessName || `${firstName || ''} ${lastName || ''}`).trim(),
-      })
+      }
     : null;
 
   const cleanAddr = physicalAddress
@@ -4956,7 +5018,7 @@ app.post('/auth/merchant/finish-profile', async (req, reply) => {
         default_discount_pct = COALESCE(${maxDiscountPct !== undefined ? Number(maxDiscountPct) : null}, default_discount_pct),
         fee_padding_model = COALESCE(${feePaddingModel || null}, fee_padding_model),
         bank_account_number = COALESCE(${bankAccount?.accountNumber ? String(bankAccount.accountNumber) : null}, bank_account_number),
-        bank_details = COALESCE(${cleanBank ? sql`${cleanBank}::jsonb` : null}, bank_details),
+        bank_details = ${cleanBankObj ? sql`(CASE WHEN jsonb_typeof(bank_details) = 'object' THEN bank_details ELSE '{}'::jsonb END) || ${jsonb(cleanBankObj)}::jsonb` : sql`bank_details`},
         age_verified = true,
         updated_at = NOW()
       WHERE id = ${merchantId}::uuid

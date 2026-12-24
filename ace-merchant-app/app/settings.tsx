@@ -64,6 +64,8 @@ import {
   BentoCard,
   BentoNavTile,
   BentoToggleTile,
+  BentoCompactRow,
+  BentoMiniSquare,
 } from '../src/components/SettingsRows';
 import { StatusPill } from '../src/components/StatusPill';
 import { safeHaptics, sanitizeDisplayPhone } from '../src/utils/sanitizers';
@@ -314,6 +316,14 @@ export default function SettingsScreen() {
     );
   };
 
+  const savedBankAcc = String(
+    config?.bank_details?.accountNumber || config?.bank_account_number || '',
+  ).trim();
+  const savedBankTail = savedBankAcc.length >= 4 ? `•••${savedBankAcc.slice(-4)}` : '';
+  const bankSubtitle = savedBankTail
+    ? `${config?.bank_details?.provider === 'providus' ? 'Providus' : 'Paystack'} · ${savedBankTail}`
+    : 'Connect settlement account';
+
   return (
     <View style={{ backgroundColor: c.bg }} className="flex-1">
       <ScreenHeader
@@ -338,29 +348,30 @@ export default function SettingsScreen() {
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* ── 1. Bento Hero: Autopilot + Store Profile ── */}
+          {/* ── 1. Asymmetric Hero Bento: Tall Autopilot Card + 2 Stacked Rectangles ── */}
           <BentoSectionHeader title="Account & Autonomy" icon={Bot} delay={15} />
-          <Animated.View entering={FadeInDown.delay(25).springify()} className="gap-3">
-            <View className="flex-row gap-3">
-              <BentoCard flex={1.2} accentTint={!isAcePaused}>
+          <Animated.View entering={FadeInDown.delay(25).springify()} className="gap-2.5">
+            <View className="flex-row gap-2.5 items-stretch">
+              {/* Tall Vertical Bento Hero */}
+              <BentoCard flex={1.08} accentTint={!isAcePaused}>
                 <View>
-                  <View className="flex-row items-center justify-between mb-2.5">
+                  <View className="flex-row items-center justify-between mb-3">
                     <View
                       style={{ backgroundColor: isAcePaused ? `${c.review}24` : `${c.accent}24` }}
-                      className="w-9 h-9 rounded-2xl items-center justify-center"
+                      className="w-10 h-10 rounded-2xl items-center justify-center"
                     >
-                      <Bot size={18} color={isAcePaused ? c.review : c.accent} />
+                      <Bot size={20} color={isAcePaused ? c.review : c.accent} />
                     </View>
-                    <StatusPill label={isAcePaused ? 'Paused' : 'Active'} tone={isAcePaused ? 'review' : 'settled'} />
+                    <StatusPill label={isAcePaused ? 'Paused' : 'Live'} tone={isAcePaused ? 'review' : 'settled'} />
                   </View>
                   <Text style={{ color: c.textPrimary }} className="font-bold text-base mb-1" numberOfLines={1}>
-                    Shop Autopilot
+                    Autopilot
                   </Text>
-                  <Text style={{ color: c.textSecondary }} className="text-xs leading-snug mb-3">
-                    Auto-approves orders up to{' '}
-                    <Text style={[{ color: c.textPrimary, fontWeight: '700' }, typography.tabularNums]}>
-                      ₦{Number(maxAutoValue || 50000).toLocaleString()}
-                    </Text>
+                  <Text style={[{ color: c.textPrimary }, typography.tabularNums]} className="text-xl font-extrabold mb-0.5">
+                    ₦{Number(maxAutoValue || 50000).toLocaleString()}
+                  </Text>
+                  <Text style={{ color: c.textSecondary }} className="text-[11px] leading-snug mb-3">
+                    Auto-approves up to limit
                   </Text>
                 </View>
                 <Pressable
@@ -386,41 +397,53 @@ export default function SettingsScreen() {
                 </Pressable>
               </BentoCard>
 
-              <BentoNavTile
-                flex={0.95}
-                title={config?.name || 'Store Profile'}
-                subtitle="Owner, shop bio, location & language"
-                icon={User}
-                badge="Account"
-                onPress={() => router.navigate('/(tabs)/profile' as any)}
-              />
+              {/* Right Column: 2 Stacked Horizontal Rectangles */}
+              <View className="flex-1 gap-2.5 justify-between">
+                <BentoCompactRow
+                  flex={1}
+                  title={config?.name || 'Store Profile'}
+                  subtitle="Owner, location & bio"
+                  icon={User}
+                  onPress={() => router.navigate('/(tabs)/profile' as any)}
+                />
+                <BentoCompactRow
+                  flex={1}
+                  title="Dark Mode"
+                  subtitle={colorScheme === 'dark' ? 'Dark active' : 'Light active'}
+                  icon={Sun}
+                  toggleValue={colorScheme === 'dark'}
+                  onToggleChange={(enableDark) => {
+                    const next = enableDark ? 'dark' : 'light';
+                    setTheme(next);
+                    setColorScheme(next);
+                  }}
+                />
+              </View>
             </View>
 
-            {/* ── Spend & Discount Limits Wide Bento Card ── */}
+            {/* ── Full-Width Horizontal Rectangle: Spend & Discount Guardrails ── */}
             <BentoCard>
-              <View className="flex-row items-center justify-between mb-3">
-                <View className="flex-row items-center gap-2 flex-1 pr-2">
-                  <View style={{ backgroundColor: c.accentSoft }} className="w-8 h-8 rounded-xl items-center justify-center">
-                    <Sliders size={16} color={c.accent} />
-                  </View>
-                  <View className="flex-1">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm" numberOfLines={1}>
-                      Order & Discount Guardrails
-                    </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-[11px]" numberOfLines={1}>
-                      Cap autonomous orders & buyer discounts
-                    </Text>
-                  </View>
+              <View className="flex-row items-center gap-2 mb-3">
+                <View style={{ backgroundColor: c.accentSoft }} className="w-8 h-8 rounded-xl items-center justify-center">
+                  <Sliders size={16} color={c.accent} />
+                </View>
+                <View className="flex-1">
+                  <Text style={{ color: c.textPrimary }} className="font-bold text-sm" numberOfLines={1}>
+                    Order & Discount Guardrails
+                  </Text>
+                  <Text style={{ color: c.textSecondary }} className="text-[11px]" numberOfLines={1}>
+                    Cap autonomous orders and buyer discounts
+                  </Text>
                 </View>
               </View>
 
-              <View className="flex-row gap-2.5 mb-3">
+              <View className="flex-row gap-2.5 mb-2.5">
                 <View className="flex-1 min-w-0">
                   <Text style={{ color: c.textSecondary }} className="text-[11px] font-semibold mb-1" numberOfLines={1}>
-                    Max Auto Order (₦)
+                    Max Order (₦)
                   </Text>
                   <View
-                    style={{ backgroundColor: c.wellBg, borderColor: c.border, borderRadius: radius.sm, height: 44 }}
+                    style={{ backgroundColor: c.wellBg, borderColor: c.border, borderRadius: radius.sm, height: 42 }}
                     className="flex-row items-center border px-3"
                   >
                     <Text style={{ color: c.textTertiary }} className="mr-1.5 font-bold text-sm">₦</Text>
@@ -438,10 +461,10 @@ export default function SettingsScreen() {
 
                 <View className="flex-1 min-w-0">
                   <Text style={{ color: c.textSecondary }} className="text-[11px] font-semibold mb-1" numberOfLines={1}>
-                    Max Loyalty Disc (%)
+                    Max Disc (%)
                   </Text>
                   <View
-                    style={{ backgroundColor: c.wellBg, borderColor: c.border, borderRadius: radius.sm, height: 44 }}
+                    style={{ backgroundColor: c.wellBg, borderColor: c.border, borderRadius: radius.sm, height: 42 }}
                     className="flex-row items-center border px-3"
                   >
                     <Text style={{ color: c.textTertiary }} className="mr-1.5 font-bold text-sm">%</Text>
@@ -462,17 +485,18 @@ export default function SettingsScreen() {
                 onPress={saveNumericBoundaries}
                 disabled={updateConfigMutation.isPending}
                 style={{ backgroundColor: c.accent, borderRadius: radius.pill }}
-                className="h-10 items-center justify-center active:opacity-85"
+                className="h-9 items-center justify-center active:opacity-85"
               >
                 <Text className="text-white font-bold text-xs">Save Limits</Text>
               </Pressable>
             </BentoCard>
 
-            {/* ── 2x2 Autonomy Toggle & Navigation Bento Tiles ── */}
-            <View className="flex-row gap-3">
+            {/* ── Asymmetric 3-Piece: Left Square Rider Card + Right 2 Stacked Toggles ── */}
+            <View className="flex-row gap-2.5 items-stretch">
               <BentoToggleTile
+                flex={1}
                 title="Auto-Dispatch Riders"
-                subtitle="Book riders automatically after payment clears."
+                subtitle="Book couriers automatically once paid."
                 icon={Truck}
                 value={autoDispatch}
                 onValueChange={(next) => {
@@ -481,97 +505,81 @@ export default function SettingsScreen() {
                   void persistSetting({ autoDispatchRiders: next }, 'Rider setting saved', () => setAutoDispatch(prev));
                 }}
               />
-              <BentoToggleTile
-                title="Restock Drafts"
-                subtitle="Draft supplier reorders when SKU stock dips."
-                icon={Package}
-                value={autoRestock}
-                onValueChange={(next) => {
-                  const prev = autoRestock;
-                  setAutoRestock(next);
-                  void persistSetting({ autoRestock: next }, 'Restock setting saved', () => setAutoRestock(prev));
-                }}
-              />
+              <View className="flex-1.15 gap-2.5 justify-between" style={{ flex: 1.15 }}>
+                <BentoCompactRow
+                  flex={1}
+                  title="Restock Drafts"
+                  subtitle="Auto-draft on low stock"
+                  icon={Package}
+                  toggleValue={autoRestock}
+                  onToggleChange={(next) => {
+                    const prev = autoRestock;
+                    setAutoRestock(next);
+                    void persistSetting({ autoRestock: next }, 'Restock setting saved', () => setAutoRestock(prev));
+                  }}
+                />
+                <BentoCompactRow
+                  flex={1}
+                  title="Cooling Period"
+                  subtitle="Hold first-time buyers"
+                  icon={Clock}
+                  toggleValue={coolingPeriod}
+                  onToggleChange={(next) => {
+                    const prev = coolingPeriod;
+                    setCoolingPeriod(next);
+                    void persistSetting({ coolingPeriod: next }, 'Cooling period saved', () => setCoolingPeriod(prev));
+                  }}
+                />
+              </View>
             </View>
 
-            <View className="flex-row gap-3">
-              <BentoToggleTile
-                title="Buyer Cooling Period"
-                subtitle="Hold first-time buyer orders for brief review."
-                icon={Clock}
-                value={coolingPeriod}
-                onValueChange={(next) => {
-                  const prev = coolingPeriod;
-                  setCoolingPeriod(next);
-                  void persistSetting({ coolingPeriod: next }, 'Cooling period saved', () => setCoolingPeriod(prev));
-                }}
-              />
-              <BentoNavTile
-                title="Tone & Dialect"
-                subtitle="Pidgin mix, formality & reply style."
+            {/* ── 3-Up Mini Square Strip ── */}
+            <View className="flex-row gap-2.5">
+              <BentoMiniSquare
+                title="Tone"
+                subtitle="Pidgin & voice"
                 icon={MessageSquare}
                 onPress={() => openPanel('tone')}
               />
-            </View>
-
-            <View className="flex-row gap-3">
-              <BentoNavTile
-                title="Voice Calling"
-                subtitle="Call triggers & buyer voice approvals."
+              <BentoMiniSquare
+                title="Voice Calls"
+                subtitle="Auto calling"
                 icon={PhoneCall}
                 onPress={() => openPanel('voice_calls')}
               />
-              <BentoNavTile
-                title="Guardrails & Approvals"
-                subtitle="Review held orders and safety veto caps."
+              <BentoMiniSquare
+                title="Guardrails"
+                subtitle="Veto & holds"
                 icon={ShieldAlert}
                 onPress={() => router.push('/veto')}
               />
             </View>
           </Animated.View>
 
-          {/* ── 2. Outside-App Biblio & Desktop Widget Bento ── */}
+          {/* ── 2. Outside-App & Widget Bento: Tall Card Left + 2 Stacked Rectangles Right ── */}
           <BentoSectionHeader title="Outside-App & Desktop Widget" icon={Layers} delay={45} />
-          <Animated.View entering={FadeInDown.delay(55).springify()} className="gap-3">
-            <BentoCard accentTint={overAppsOverlayOn}>
-              <View className="flex-row items-center justify-between gap-3">
-                <View className="flex-row items-center gap-3 flex-1 min-w-0">
-                  <View
-                    style={{ backgroundColor: overAppsOverlayOn ? `${c.accent}28` : c.surfaceAlt }}
-                    className="w-10 h-10 rounded-2xl items-center justify-center"
-                  >
-                    <Sparkles size={19} color={overAppsOverlayOn ? c.accent : c.textTertiary} />
-                  </View>
-                  <View className="flex-1 min-w-0">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm" numberOfLines={1}>
-                      Ask Biblio Over Other Apps
-                    </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-xs leading-snug mt-0.5">
-                      Float Gemini-style orb over WhatsApp, IG & Gmail to draft floor-safe replies.
-                    </Text>
-                  </View>
-                </View>
-                <Switch
-                  value={overAppsOverlayOn}
-                  onValueChange={handleToggleOverApps}
-                  trackColor={{ false: c.border, true: c.accent }}
-                  thumbColor={c.surface}
-                />
-              </View>
-            </BentoCard>
-
-            <View className="flex-row gap-3">
-              <BentoNavTile
-                title="Overlay & Widget Studio"
-                subtitle="Theme, reply training, orb side & widget stats."
+          <Animated.View entering={FadeInDown.delay(55).springify()} className="flex-row gap-2.5 items-stretch">
+            <BentoToggleTile
+              flex={1.08}
+              title="Floating Orb"
+              subtitle="Float Ask Biblio over WhatsApp, IG & Gmail."
+              icon={Sparkles}
+              value={overAppsOverlayOn}
+              onValueChange={handleToggleOverApps}
+            />
+            <View className="flex-1.15 gap-2.5 justify-between" style={{ flex: 1.15 }}>
+              <BentoCompactRow
+                flex={1}
+                title="Overlay Studio"
+                subtitle="Theme, replies & widget"
                 icon={Sparkles}
-                badge="Studio"
                 onPress={() => openPanel('outside_app')}
               />
               {Platform.OS === 'android' ? (
-                <BentoNavTile
-                  title="Pin Desktop Widget"
-                  subtitle="Drop Biblio Live card onto home screen."
+                <BentoCompactRow
+                  flex={1}
+                  title="Pin Widget"
+                  subtitle="Place on home screen"
                   icon={LayoutGrid}
                   onPress={async () => {
                     safeHaptics.impact();
@@ -587,9 +595,10 @@ export default function SettingsScreen() {
                   }}
                 />
               ) : (
-                <BentoNavTile
-                  title="Status Auto-Engine"
-                  subtitle="Automated WhatsApp Status broadcasts."
+                <BentoCompactRow
+                  flex={1}
+                  title="Status Engine"
+                  subtitle="WhatsApp broadcasts"
                   icon={Sparkles}
                   onPress={() => openPanel('status')}
                 />
@@ -597,129 +606,108 @@ export default function SettingsScreen() {
             </View>
           </Animated.View>
 
-          {/* ── 3. Appearance & Notifications Bento ── */}
-          <BentoSectionHeader title="Appearance & Alerts" icon={Sun} delay={75} />
-          <Animated.View entering={FadeInDown.delay(85).springify()} className="gap-3">
-            <View className="flex-row gap-3">
+          {/* ── 3. Alerts & Effects Bento: Asymmetric Stacked + Tall Square ── */}
+          <BentoSectionHeader title="Alerts & Effects" icon={Bell} delay={75} />
+          <Animated.View entering={FadeInDown.delay(85).springify()} className="gap-2.5">
+            <View className="flex-row gap-2.5 items-stretch">
+              <View className="flex-1.15 gap-2.5 justify-between" style={{ flex: 1.15 }}>
+                <BentoCompactRow
+                  flex={1}
+                  title="Notification Prefs"
+                  subtitle="Push & quiet hours"
+                  icon={Bell}
+                  onPress={() => router.push('/notifications')}
+                />
+                <BentoCompactRow
+                  flex={1}
+                  title="Alert History"
+                  subtitle="Full delivery logs"
+                  icon={History}
+                  onPress={() => router.push('/notification-history')}
+                />
+              </View>
               <BentoToggleTile
-                title="Dark Mode"
-                subtitle={colorScheme === 'dark' ? 'Battery-friendly dark UI active.' : 'Clean paper light theme.'}
-                icon={Sun}
-                value={colorScheme === 'dark'}
-                onValueChange={(enableDark) => {
-                  const next = enableDark ? 'dark' : 'light';
-                  setTheme(next);
-                  setColorScheme(next);
-                }}
-              />
-              <BentoToggleTile
+                flex={0.95}
                 title="Reduce Effects"
-                subtitle="Use solid cards on overlays for faster scrolling."
+                subtitle="Solid surfaces for smoother scrolling."
                 icon={Layers}
                 value={reduceEffects}
                 onValueChange={setReduceEffects}
               />
             </View>
-
-            <View className="flex-row gap-3">
-              <BentoNavTile
-                title="Notification Prefs"
-                subtitle="Push pings, order alerts & quiet hours."
-                icon={Bell}
-                onPress={() => router.push('/notifications')}
-              />
-              <BentoNavTile
-                title="Alert History"
-                subtitle="Push, WhatsApp & SMS delivery logs."
-                icon={History}
-                onPress={() => router.push('/notification-history')}
-              />
-            </View>
-
-            <BentoCard>
-              <View className="flex-row items-center justify-between gap-3">
-                <View className="flex-row items-center gap-3 flex-1 min-w-0">
-                  <View style={{ backgroundColor: c.accentSoft }} className="w-9 h-9 rounded-2xl items-center justify-center">
-                    <MessageSquare size={17} color={c.accent} />
-                  </View>
-                  <View className="flex-1 min-w-0">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm" numberOfLines={1}>
-                      SMS Escalation Alerts
-                    </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-xs leading-snug">
-                      Send an offline SMS whenever an urgent order needs you.
-                    </Text>
-                  </View>
-                </View>
-                <Switch
-                  value={smsEscalation}
-                  onValueChange={(next) => {
-                    const prev = smsEscalation;
-                    setSmsEscalation(next);
-                    void persistSetting({ smsEscalation: next }, 'SMS alert setting saved', () => setSmsEscalation(prev));
-                  }}
-                  trackColor={{ false: c.border, true: c.accent }}
-                  thumbColor={c.surface}
-                />
-              </View>
-            </BentoCard>
+            <BentoCompactRow
+              title="SMS Escalation Alerts"
+              subtitle="Send an offline SMS when an urgent order needs you."
+              icon={MessageSquare}
+              toggleValue={smsEscalation}
+              onToggleChange={(next) => {
+                const prev = smsEscalation;
+                setSmsEscalation(next);
+                void persistSetting({ smsEscalation: next }, 'SMS alert setting saved', () => setSmsEscalation(prev));
+              }}
+            />
           </Animated.View>
 
-          {/* ── 4. Billing & Payouts Bento ── */}
+          {/* ── 4. Billing & Payouts Bento: Wide Banner + Asymmetric Split ── */}
           <BentoSectionHeader title="Billing & Payouts" icon={Crown} delay={105} />
-          <Animated.View entering={FadeInDown.delay(115).springify()} className="gap-3">
-            <BentoNavTile
+          <Animated.View entering={FadeInDown.delay(115).springify()} className="gap-2.5">
+            <BentoCompactRow
+              accentTint
               title={`Plan & Allowances · ${String(config?.subscription_tier || 'Starter').toUpperCase()}`}
-              subtitle="Manage your Biblio tier, WhatsApp automation quota, and unlocked AI workflows."
+              subtitle="Manage subscription tier, quotas & unlocked features"
               icon={Crown}
-              badge={String(config?.subscription_tier || 'Starter').toUpperCase()}
               onPress={() => openPanel('plan')}
             />
-            <View className="flex-row gap-3">
+            <View className="flex-row gap-2.5 items-stretch">
               <BentoNavTile
-                title="Tokens & Spend"
-                subtitle="AI token balance & monthly limits."
+                flex={0.92}
+                title="Tokens"
+                subtitle="AI balance & caps"
                 icon={Coins}
                 onPress={() => router.push('/tokens')}
               />
               <BentoNavTile
+                flex={1.25}
                 title="Bank & Payouts"
-                subtitle="Settlement bank account for payouts."
+                subtitle={bankSubtitle}
                 icon={ShieldCheck}
+                badge={savedBankTail ? 'Saved' : undefined}
                 onPress={() => openPanel('ledger')}
               />
             </View>
           </Animated.View>
 
-          {/* ── 5. Developer, Tunnel URL & OTA Bento ── */}
+          {/* ── 5. Developer & Sync Bento: 2 Compact Rectangles + Full-Width Server Card ── */}
           <BentoSectionHeader title="Developer & Sync" icon={Key} delay={135} />
-          <Animated.View entering={FadeInDown.delay(145).springify()} className="gap-3">
-            <View className="flex-row gap-3">
-              <BentoNavTile
-                title="API & LLM Keys"
-                subtitle="Paystack, custom AI & webhook secrets."
+          <Animated.View entering={FadeInDown.delay(145).springify()} className="gap-2.5">
+            <View className="flex-row gap-2.5">
+              <BentoCompactRow
+                flex={1}
+                title="API Keys"
+                subtitle="Paystack & LLM"
                 icon={Key}
                 onPress={() => openPanel('developer')}
               />
-              <BentoNavTile
-                title="Dispatch Carriers"
-                subtitle="Kwik, Gokada & MAX delivery keys."
+              <BentoCompactRow
+                flex={1}
+                title="Carriers"
+                subtitle="Kwik & Gokada"
                 icon={Truck}
                 onPress={() => openPanel('dispatch')}
               />
             </View>
 
             <BentoCard>
-              <View className="mb-2.5">
-                <Text style={{ color: c.textPrimary }} className="font-bold text-sm mb-0.5">
+              <View className="mb-2">
+                <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
                   Backend Server URL
                 </Text>
-                <Text style={{ color: c.textSecondary }} className="text-xs">
-                  Override live API URL for tunnel or LAN testing.
+                <Text style={{ color: c.textSecondary }} className="text-[11px]">
+                  Tunnel or local LAN API endpoint
                 </Text>
               </View>
               <View
-                style={{ backgroundColor: c.wellBg, borderColor: c.border, borderRadius: radius.sm, height: 48 }}
+                style={{ backgroundColor: c.wellBg, borderColor: c.border, borderRadius: radius.sm, height: 46 }}
                 className="flex-row items-center border px-3.5 mb-2.5"
               >
                 <TextInput
@@ -734,7 +722,7 @@ export default function SettingsScreen() {
                   autoCorrect={false}
                 />
               </View>
-              <View className="flex-row gap-2 mb-3">
+              <View className="flex-row gap-2 mb-2.5">
                 <Pressable
                   onPress={async () => {
                     const saved = await setCustomApiUrl(customServerUrl);
@@ -795,19 +783,21 @@ export default function SettingsScreen() {
             </BentoCard>
           </Animated.View>
 
-          {/* ── 6. Support, Privacy & Account Bento ── */}
-          <BentoSectionHeader title="Support, Privacy & Session" icon={HelpCircle} delay={165} />
-          <Animated.View entering={FadeInDown.delay(175).springify()} className="gap-3">
-            <View className="flex-row gap-3">
+          {/* ── 6. Support & Privacy Bento ── */}
+          <BentoSectionHeader title="Support & Privacy" icon={HelpCircle} delay={165} />
+          <Animated.View entering={FadeInDown.delay(175).springify()} className="gap-2.5">
+            <View className="flex-row gap-2.5 items-stretch">
               <BentoNavTile
+                flex={1.1}
                 title="Help & Support"
-                subtitle="Guides, system health & support."
+                subtitle="Guides, system status & support tickets."
                 icon={HelpCircle}
                 onPress={() => router.push('/support')}
               />
               <BentoToggleTile
-                title="AI Research Data"
-                subtitle="Share redacted commerce insights."
+                flex={0.95}
+                title="AI Research"
+                subtitle="Share redacted patterns."
                 icon={ShieldCheck}
                 value={dataConsent}
                 onValueChange={async (next) => {
@@ -828,43 +818,73 @@ export default function SettingsScreen() {
               />
             </View>
 
-            <View className="flex-row gap-3">
-              <BentoNavTile
+            <View className="flex-row gap-2.5">
+              <BentoCompactRow
+                flex={1}
                 title="Privacy Policy"
-                subtitle="NDPA 2023 data rights."
+                subtitle="NDPA 2023"
                 icon={ShieldCheck}
                 onPress={() => Linking.openURL(`${apiBase}/legal/privacy`)}
               />
-              <BentoNavTile
-                title="Terms of Service"
-                subtitle="Merchant platform agreement."
+              <BentoCompactRow
+                flex={1}
+                title="Terms"
+                subtitle="Agreement"
                 icon={FileText}
                 onPress={() => Linking.openURL(`${apiBase}/legal/terms`)}
               />
             </View>
 
-            <View className="flex-row gap-3">
-              <BentoNavTile
-                title="Export My Data"
-                subtitle="Share shop profile JSON copy."
-                icon={Download}
-                onPress={handleExportMyData}
-              />
-              <BentoNavTile
-                title="Sign Out"
-                subtitle="Disconnect this phone session."
-                icon={LogOut}
-                onPress={handleSignOut}
-              />
-            </View>
-
-            <BentoNavTile
-              title="Delete Account"
-              subtitle="Permanently erase your shop, products, WhatsApp session, and history."
-              icon={Trash2}
-              dangerTint
-              onPress={() => router.push('/delete-account')}
+            <BentoCompactRow
+              title="Export My Data"
+              subtitle="Download a JSON copy of your shop profile and account record"
+              icon={Download}
+              onPress={handleExportMyData}
             />
+          </Animated.View>
+
+          {/* ── 7. Standalone Sign Out (Own Dedicated Full-Width Action) ── */}
+          <Animated.View entering={FadeInDown.delay(205).springify()} className="mt-6">
+            <Pressable
+              onPress={handleSignOut}
+              style={{
+                backgroundColor: c.surface,
+                borderColor: c.border,
+                borderRadius: radius.pill,
+              }}
+              className="h-12 border flex-row items-center justify-center gap-2 active:opacity-80"
+            >
+              <LogOut size={17} color={c.textPrimary} />
+              <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                Sign Out
+              </Text>
+            </Pressable>
+          </Animated.View>
+
+          {/* ── 8. Separated Danger Zone ── */}
+          <BentoSectionHeader title="Danger Zone" icon={Trash2} delay={225} />
+          <Animated.View entering={FadeInDown.delay(235).springify()}>
+            <Pressable
+              onPress={() => router.push('/delete-account')}
+              style={{
+                backgroundColor: c.dangerSoft,
+                borderColor: `${c.danger}44`,
+                borderRadius: radius.md,
+              }}
+              className="px-4 py-3.5 border flex-row items-center active:opacity-80"
+            >
+              <View style={{ backgroundColor: `${c.danger}20` }} className="w-9 h-9 rounded-xl items-center justify-center mr-3">
+                <Trash2 size={17} color={c.danger} />
+              </View>
+              <View className="flex-1">
+                <Text style={{ color: c.danger }} className="font-bold text-sm">
+                  Delete Account
+                </Text>
+                <Text style={{ color: c.textSecondary }} className="text-[11px]">
+                  Permanently erase your shop, products & history
+                </Text>
+              </View>
+            </Pressable>
           </Animated.View>
         </ScrollView>
       </KeyboardAvoidingView>

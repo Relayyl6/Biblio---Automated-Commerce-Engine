@@ -1159,6 +1159,8 @@ export const useUpdateBankAccount = () => {
       accountNumber: string;
       bankCode: string;
       accountName: string;
+      bankName?: string;
+      provider?: 'paystack' | 'providus';
     }) => {
       const res = await api.post(`/merchants/${merchantId}/bank-account`, data);
       return res.data;
