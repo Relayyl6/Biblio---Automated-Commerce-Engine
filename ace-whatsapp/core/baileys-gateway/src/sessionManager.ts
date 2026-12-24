@@ -24,7 +24,8 @@
 // - getMessage() returns undefined on cache miss (never empty conversation), preventing retry loops.
 // - msgRetryCounterCache prevents retry storms on failed message delivery.
 
-import makeWASocket, {
+import makeWASocketDefault, {
+  makeWASocket as makeWASocketNamed,
   DisconnectReason,
   makeCacheableSignalKeyStore,
   BufferJSON,
@@ -35,6 +36,14 @@ import makeWASocket, {
   type AuthenticationCreds,
   type CacheStore,
 } from "@whiskeysockets/baileys";
+
+const resolveMakeWASocket = (): typeof makeWASocketNamed => {
+  if (typeof makeWASocketNamed === "function") return makeWASocketNamed;
+  if (typeof makeWASocketDefault === "function") return makeWASocketDefault;
+  const nested = (makeWASocketDefault as any)?.makeWASocket ?? (makeWASocketDefault as any)?.default;
+  if (typeof nested === "function") return nested;
+  throw new Error("Could not resolve makeWASocket function from @whiskeysockets/baileys");
+};
 import { encryptTenantSecret, decryptTenantSecret } from "@ace/shared/crypto/tenantEncryption.js";
 import os from "os";
 
@@ -602,7 +611,8 @@ export async function createSession(vendorId: string, isPairing = false): Promis
 
   const { version } = await getCachedBaileysVersion();
 
-  const sock = makeWASocket({
+  const createSocket = resolveMakeWASocket();
+  const sock = createSocket({
     version,
     auth: {
       creds,
