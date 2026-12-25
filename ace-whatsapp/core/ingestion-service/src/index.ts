@@ -91,13 +91,13 @@ async function resolveMerchantId(phoneNumberId: string): Promise<string | null> 
   return merchantId;
 }
 
-// ─── Health check ───────────────────────────────────────────────────────────
+// ─── Health check (checks Postgres so Upstash 500k quota never triggers 503 restart loops) ───
 app.get("/health", async (_req, reply) => {
   try {
-    await redis.ping();
+    await sql`SELECT 1`;
     return reply.code(200).send({ status: "ok" });
   } catch (err) {
-    app.log.error(err, "health check failed: redis unreachable");
+    app.log.error(err, "health check failed: postgres unreachable");
     return reply.code(503).send({ status: "degraded" });
   }
 });
@@ -160,7 +160,14 @@ app.post(
 
 async function processMessage(msg: InboundMessage): Promise<void> {
   const dedupeKey = `idempotency:wa_msg:${msg.waMessageId}`;
-  const isNew = await redis.set(dedupeKey, "1", "EX", 60 * 60 * 24, "NX");
+  let isNew = true;
+  try {
+    const res = await redis.set(dedupeKey, "1", "EX", 60 * 60 * 24, "NX");
+    isNew = Boolean(res);
+  } catch (err: any) {
+    // PG queue jobId (`wa_inbound_${waMessageId}`) already deduplicates webhooks
+    app.log.warn({ waMessageId: msg.waMessageId, err: err?.message }, "Redis dedupe unavailable — relying on PG jobId dedupe");
+  }
   if (!isNew) {
     app.log.info({ waMessageId: msg.waMessageId }, "duplicate message, skipping");
     return;
@@ -173,14 +180,14 @@ async function processMessage(msg: InboundMessage): Promise<void> {
       return;
     }
 
-    // Refresh the 24h WhatsApp free-reply service window for this customer.
+    // Refresh the 24h WhatsApp free-reply service window for this customer (best-effort Redis cache).
     const windowKey = `conv:${merchantId}:${msg.fromPhone}:window`;
     const windowExpiresAt = msg.timestamp + 24 * 60 * 60 * 1000;
-    await redis.set(windowKey, String(windowExpiresAt), "EX", 60 * 60 * 25);
+    await redis.set(windowKey, String(windowExpiresAt), "EX", 60 * 60 * 25).catch(() => {});
 
     await enqueueInboundMessage({ ...msg, merchantId });
   } catch (err) {
-    // If downstream enqueuing fails, delete the idempotency key so BullMQ retry attempts can succeed!
+    // If downstream enqueuing fails, delete the idempotency key so retries can succeed!
     await redis.del(dedupeKey).catch(() => {});
     throw err;
   }

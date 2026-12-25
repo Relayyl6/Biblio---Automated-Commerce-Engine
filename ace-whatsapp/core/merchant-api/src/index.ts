@@ -2642,14 +2642,32 @@ app.post("/vendors/:vendorId/pair", async (req, reply) => {
 
   const cleanPhone = phoneNumber.replace(/^\+/, "");
 
-  const vCheck = await sql`SELECT id FROM vendors WHERE id = ${vendorId}::uuid LIMIT 1`;
+  const vCheck = await sql<{ id: string; merchant_id: string }[]>`
+    SELECT id, merchant_id FROM vendors WHERE id = ${vendorId}::uuid LIMIT 1
+  `;
   if (!vCheck[0]) return reply.code(404).send({ error: "vendor not found" });
+  const ownerMerchantId = vCheck[0].merchant_id;
 
-  // Clear this number from any old/orphaned vendor records first to prevent unique constraint errors
+  // Never wipe another merchant's active WhatsApp business line
+  const otherOwner = await sql<{ id: string; merchant_id: string }[]>`
+    SELECT id, merchant_id FROM vendors
+    WHERE business_line_number = ${cleanPhone}
+      AND id != ${vendorId}::uuid
+    LIMIT 1
+  `;
+  if (otherOwner[0] && otherOwner[0].merchant_id !== ownerMerchantId) {
+    return reply.code(409).send({
+      error: "This phone number is already linked to another merchant account.",
+      code: "PHONE_ALREADY_LINKED",
+    });
+  }
+
+  // Clear duplicate only within the same merchant's orphaned vendor records
   await sql`
-    UPDATE vendors 
-    SET business_line_number = NULL 
-    WHERE business_line_number = ${cleanPhone} 
+    UPDATE vendors
+    SET business_line_number = NULL
+    WHERE business_line_number = ${cleanPhone}
+      AND merchant_id = ${ownerMerchantId}::uuid
       AND id != ${vendorId}::uuid
   `;
 
@@ -3546,28 +3564,38 @@ function normalizeDialect(v: unknown): Dialect {
 // ─── Google OAuth Integration ──────────────────────────────────────────────────
 
 app.get("/oauth/google", async (req, reply) => {
-  const { merchantId } = req.query as { merchantId: string };
-  if (!merchantId) return reply.code(400).send({ error: "merchantId required" });
+  const { merchantId } = req.query as { merchantId?: string };
+  if (!merchantId || !isUuid(merchantId)) {
+    return reply.code(400).send({ error: "Valid merchantId UUID is required" });
+  }
+  const authedMerchantId = (req as any).merchantId;
+  const authedRole = (req as any).role;
+  if (authedRole !== "admin" && authedMerchantId !== merchantId) {
+    return reply.code(403).send({ error: "Forbidden: cannot initiate OAuth for another merchant" });
+  }
 
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const redirectUri = process.env.GOOGLE_REDIRECT_URI || `http://localhost:${port}/oauth/google/callback`;
-  
+
   if (!clientId) {
     return reply.code(500).send({ error: "Google OAuth is not configured on the server" });
   }
 
-  // Pass merchantId in the state parameter to recover it in the callback
-  const state = Buffer.from(JSON.stringify({ merchantId })).toString('base64');
-
-  const scope = encodeURIComponent("https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/calendar.events");
-  const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${state}`;
-
-  return reply.redirect(authUrl);
+  try {
+    const { createSignedGoogleOAuthState } = await import("@ace/shared/integrations/googleCalendar.js");
+    const state = await createSignedGoogleOAuthState(merchantId);
+    const scope = encodeURIComponent("https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/calendar.events");
+    const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${encodeURIComponent(state)}`;
+    return reply.redirect(authUrl);
+  } catch (err: any) {
+    req.log.error(err, "Failed to initiate Google OAuth CSRF state");
+    return reply.code(500).send({ error: "Failed to initialize OAuth flow" });
+  }
 });
 
 app.get("/oauth/google/callback", async (req, reply) => {
   const { code, state, error } = req.query as { code?: string; state?: string; error?: string };
-  
+
   if (error) {
     req.log.error({ error }, "Google OAuth error");
     return reply.code(400).send({ error: `OAuth failed: ${error}` });
@@ -3584,13 +3612,10 @@ app.get("/oauth/google/callback", async (req, reply) => {
     return reply.code(500).send({ error: "Google OAuth is not configured" });
   }
 
-  let merchantId: string;
-  try {
-    const stateObj = JSON.parse(Buffer.from(state, 'base64').toString('utf-8'));
-    merchantId = stateObj.merchantId;
-    if (!merchantId) throw new Error("merchantId missing in state");
-  } catch (err) {
-    return reply.code(400).send({ error: "Invalid state parameter" });
+  const { verifyAndConsumeGoogleOAuthState } = await import("@ace/shared/integrations/googleCalendar.js");
+  const merchantId = await verifyAndConsumeGoogleOAuthState(state);
+  if (!merchantId || !isUuid(merchantId)) {
+    return reply.code(400).send({ error: "Invalid, expired, or replayed OAuth state parameter" });
   }
 
   // Exchange code for tokens
@@ -3617,14 +3642,14 @@ app.get("/oauth/google/callback", async (req, reply) => {
     const { access_token, refresh_token, expires_in } = tokenData;
 
     // Calculate expiry
-    const expiresAt = new Date(Date.now() + expires_in * 1000);
+    const expiresAt = new Date(Date.now() + (Number(expires_in) || 3600) * 1000);
 
-    // Save tokens in merchant_integrations
+    // Save tokens in merchant_integrations under canonical 'google_calendar' provider key
     await sql`
       INSERT INTO merchant_integrations 
         (merchant_id, provider, access_token, refresh_token, token_expires_at)
       VALUES 
-        (${merchantId}, 'google', ${access_token}, ${refresh_token || null}, ${expiresAt.toISOString()})
+        (${merchantId}::uuid, 'google_calendar', ${access_token}, ${refresh_token || null}, ${expiresAt.toISOString()}::timestamptz)
       ON CONFLICT (merchant_id, provider) DO UPDATE SET
         access_token = EXCLUDED.access_token,
         refresh_token = COALESCE(EXCLUDED.refresh_token, merchant_integrations.refresh_token),
@@ -3978,15 +4003,23 @@ app.post("/merchants/:id/inbox/:cardId/execute", async (req, reply) => {
     });
   }
 
-  const dbIdRaw = cardId.slice(2);
-  if (!isUuid(dbIdRaw)) {
+  const dbIdRaw = cardId.slice(2).trim();
+  if (!dbIdRaw || dbIdRaw.length > 128 || /[^a-zA-Z0-9_-]/.test(dbIdRaw)) {
     return reply.code(400).send({
       error: "Bad Request",
-      message: "Invalid cardId: draft ID must be a valid UUID",
+      message: "Invalid cardId format",
+      code: "INVALID_CARD_ID"
+    });
+  }
+  // Only dispatch_drafts uses a UUID primary key; winback_drafts & restock_drafts use TEXT IDs (win_*, rst_*)
+  if (cardId.startsWith('d_') && !isUuid(dbIdRaw)) {
+    return reply.code(400).send({
+      error: "Bad Request",
+      message: "Invalid cardId: dispatch draft ID must be a valid UUID",
       code: "INVALID_UUID"
     });
   }
-  
+
   const targetStatus =
     action === 'approve' ? 'approved' :
     action === 'snooze' ? 'snoozed' :
@@ -4001,19 +4034,23 @@ app.post("/merchants/:id/inbox/:cardId/execute", async (req, reply) => {
           const { RetentionApprovalGate } = await import('../../retention-engine/src/gate.js');
           const retentionGate = new RetentionApprovalGate();
           await retentionGate.approveAndSend(dbId, id);
-        } catch (_) {}
-        const updated = await sql`UPDATE winback_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        } catch (gateErr: any) {
+          req.log.warn({ gateErr, dbId }, "RetentionApprovalGate approveAndSend warning");
+        }
+        const updated = await sql`UPDATE winback_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid RETURNING id`;
         if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       } else if (action === 'reject') {
         try {
           const { RetentionApprovalGate } = await import('../../retention-engine/src/gate.js');
           const retentionGate = new RetentionApprovalGate();
           await retentionGate.reject(dbId, id);
-        } catch (_) {}
-        const updated = await sql`UPDATE winback_drafts SET status = 'rejected', updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        } catch (gateErr: any) {
+          req.log.warn({ gateErr, dbId }, "RetentionApprovalGate reject warning");
+        }
+        const updated = await sql`UPDATE winback_drafts SET status = 'rejected', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid RETURNING id`;
         if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       } else {
-        const updated = await sql`UPDATE winback_drafts SET status = ${targetStatus}, updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        const updated = await sql`UPDATE winback_drafts SET status = ${targetStatus}, updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid RETURNING id`;
         if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       }
     } else if (cardId.startsWith('r_')) {
@@ -4023,19 +4060,23 @@ app.post("/merchants/:id/inbox/:cardId/execute", async (req, reply) => {
           const { ApprovalGate: SupplierGate } = await import('../../supplier-integration/src/gate.js');
           const supplierGate = new SupplierGate();
           await supplierGate.approveAndSend(dbId, id);
-        } catch (_) {}
-        const updated = await sql`UPDATE restock_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        } catch (gateErr: any) {
+          req.log.warn({ gateErr, dbId }, "SupplierGate approveAndSend warning");
+        }
+        const updated = await sql`UPDATE restock_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid RETURNING id`;
         if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       } else if (action === 'reject') {
         try {
           const { ApprovalGate: SupplierGate } = await import('../../supplier-integration/src/gate.js');
           const supplierGate = new SupplierGate();
           await supplierGate.reject(dbId, id);
-        } catch (_) {}
-        const updated = await sql`UPDATE restock_drafts SET status = 'rejected', updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        } catch (gateErr: any) {
+          req.log.warn({ gateErr, dbId }, "SupplierGate reject warning");
+        }
+        const updated = await sql`UPDATE restock_drafts SET status = 'rejected', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid RETURNING id`;
         if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       } else {
-        const updated = await sql`UPDATE restock_drafts SET status = ${targetStatus}, updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        const updated = await sql`UPDATE restock_drafts SET status = ${targetStatus}, updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid RETURNING id`;
         if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       }
     } else if (cardId.startsWith('d_')) {
@@ -5369,12 +5410,19 @@ app.post('/auth/merchant/finish-profile', async (req, reply) => {
 
     if (maxDiscountPct !== undefined) {
       const dec = Math.max(0, Math.min(0.4, Number(maxDiscountPct) / 100));
+      const tierDiscounts = {
+        new: Number(Math.min(dec, 0.1).toFixed(4)),
+        returning: Number(dec.toFixed(4)),
+        loyal: Number(Math.min(0.4, dec + 0.05).toFixed(4)),
+        vip: Number(Math.min(0.45, dec + 0.1).toFixed(4)),
+      };
       sideTasks.push(
         sql`
-          INSERT INTO merchant_pricing_rules (merchant_id, max_discount_pct, floor_margin_pct)
-          VALUES (${merchantId}::uuid, ${dec}, ${Math.max(0.05, 0.25 - dec)})
-          ON CONFLICT (merchant_id) DO UPDATE SET max_discount_pct = ${dec}
-        `.catch(() => {})
+          INSERT INTO merchant_pricing_rules (merchant_id, max_discount_by_tier, updated_at)
+          VALUES (${merchantId}::uuid, ${jsonb(tierDiscounts)}, NOW())
+          ON CONFLICT (merchant_id) DO UPDATE
+          SET max_discount_by_tier = ${jsonb(tierDiscounts)}, updated_at = NOW()
+        `.catch((err) => req.log.warn({ err, merchantId }, "Failed to save onboarding pricing rules"))
       );
     }
 
@@ -5616,15 +5664,36 @@ app.post("/merchants/:id/quarantine/:quarantineId/resolve", async (req, reply) =
     }[]>`
       SELECT id, contact_raw_phone, sender_name, trigger_message
       FROM quarantine_chats
-      WHERE id = ${quarantineId}::uuid AND merchant_id = ${id}::uuid
+      WHERE id = ${quarantineId}::uuid
+        AND merchant_id = ${id}::uuid
+        AND status = 'quarantined'
       LIMIT 1;
     `;
 
     if (!record) {
-      return reply.status(404).send({ error: "Quarantine record not found" });
+      return reply.status(404).send({ error: "Quarantine record not found or already resolved" });
     }
 
     if (action === "reply_as_biblio" || action === "draft_for_me") {
+      // Atomic claim prevents duplicate promotion/messages on concurrent requests
+      const claimedQ = await sql`
+        UPDATE quarantine_chats
+        SET status = 'promoted_business', updated_at = NOW()
+        WHERE id = ${quarantineId}::uuid AND merchant_id = ${id}::uuid AND status = 'quarantined'
+        RETURNING id
+      `;
+      if (claimedQ.length === 0) {
+        return reply.status(409).send({ error: "Quarantine record already resolved" });
+      }
+
+      // Persist explicit business override in Postgres so debounce respects it even if Redis is at 500k
+      await sql`
+        INSERT INTO chat_classifications (merchant_id, chat_id, customer_id, classification, confidence, vendor_override, reasons, updated_at)
+        VALUES (${id}::uuid, ${record.contact_raw_phone}, ${record.contact_raw_phone}, 'business', 1.0, 'business', ${jsonb(["Vendor manual resolution: promoted_business"])}, NOW())
+        ON CONFLICT (merchant_id, chat_id) DO UPDATE SET
+          classification = 'business', confidence = 1.0, vendor_override = 'business', updated_at = NOW()
+      `.catch(() => {});
+
       // 1. Promote contact to CRM customer links
       await sql`
         INSERT INTO customer_merchant_links (customer_id, merchant_id)
@@ -5641,13 +5710,6 @@ app.post("/merchants/:id/quarantine/:quarantineId/resolve", async (req, reply) =
       await sql`
         INSERT INTO conversation_messages (id, merchant_id, customer_id, source, content, metadata, created_at)
         VALUES (gen_random_uuid(), ${id}::uuid, ${record.contact_raw_phone}, 'customer', ${record.trigger_message}, ${JSON.stringify({ quarantined_promoted: true })}, NOW())
-      `;
-
-      // 3. Mark quarantine record promoted
-      await sql`
-        UPDATE quarantine_chats
-        SET status = 'promoted_business', updated_at = NOW()
-        WHERE id = ${quarantineId}::uuid
       `;
 
       if (action === "reply_as_biblio") {
@@ -5672,21 +5734,36 @@ app.post("/merchants/:id/quarantine/:quarantineId/resolve", async (req, reply) =
         return reply.send({ ok: true, status: "promoted", reply: replyText });
       }
 
+      const resolvedDraft = (typeof draftText === "string" && draftText.trim())
+        ? draftText.trim()
+        : `Hello ${record.sender_name || ""}! Thanks for reaching out. Regarding your inquiry on "${record.trigger_message}", it is available.`;
       return reply.send({
         ok: true,
         status: "promoted",
-        draft: `Hello ${record.sender_name || ""}! Thanks for reaching out. Regarding your inquiry on "${record.trigger_message}", it is available.`
+        draft: resolvedDraft,
       });
     }
 
     if (action === "ignore") {
-      await sql`
+      const ignored = await sql`
         UPDATE quarantine_chats
         SET status = 'confirmed_personal', trigger_message = '[PURGED_PERSONAL]', updated_at = NOW()
-        WHERE id = ${quarantineId}::uuid
+        WHERE id = ${quarantineId}::uuid AND merchant_id = ${id}::uuid AND status = 'quarantined'
+        RETURNING id
       `;
+      if (ignored.length === 0) {
+        return reply.status(409).send({ error: "Quarantine record already resolved" });
+      }
 
-      await redis.set(`contact:class:${id}:${record.contact_raw_phone}`, "personal", "EX", 60 * 60 * 24 * 365);
+      // Persist vendor_override = 'ignore' in Postgres so debounce skips this contact even during Upstash quota exhaustion
+      await sql`
+        INSERT INTO chat_classifications (merchant_id, chat_id, customer_id, classification, confidence, vendor_override, reasons, updated_at)
+        VALUES (${id}::uuid, ${record.contact_raw_phone}, ${record.contact_raw_phone}, 'personal', 1.0, 'ignore', ${jsonb(["Vendor manual resolution: ignore"])}, NOW())
+        ON CONFLICT (merchant_id, chat_id) DO UPDATE SET
+          classification = 'personal', confidence = 1.0, vendor_override = 'ignore', updated_at = NOW()
+      `.catch(() => {});
+
+      await redis.set(`contact:class:${id}:${record.contact_raw_phone}`, "personal", "EX", 60 * 60 * 24 * 365).catch(() => {});
       return reply.send({ ok: true, status: "ignored" });
     }
 

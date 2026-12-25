@@ -118,7 +118,12 @@ export const analyticsHandlers: Record<string, (merchantId: string, args: any) =
       const rows = await sql`
         SELECT event_type, payload, created_at
         FROM outbox_events
-        WHERE payload::text ILIKE ${q}
+        WHERE (
+          payload->>'merchantId' = ${merchantId}
+          OR payload->>'merchant_id' = ${merchantId}
+          OR payload->>'tenantId' = ${merchantId}
+        )
+          AND payload::text ILIKE ${q}
         ORDER BY created_at DESC
         LIMIT 10
       `.catch(() => []);

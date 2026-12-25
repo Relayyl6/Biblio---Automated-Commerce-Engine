@@ -360,15 +360,25 @@ async function handlePayment(payment: NormalizedPayment): Promise<void> {
 
   const lockKey = `lock:payment:${order.orderId}`;
   let lock: string | null = null;
-  // Retry acquiring lock with brief backoff so transient cron/concurrency doesn't drop payment
+  let acquiredRedisLock = false;
+  // Best-effort Redis lock; fall through to Postgres atomic state guard if Upstash quota is exhausted
   for (let attempt = 0; attempt < 5; attempt++) {
-    lock = await redis.set(lockKey, "1", "EX", LOCK_TTL_SECONDS, "NX");
-    if (lock) break;
-    await new Promise((r) => setTimeout(r, 200));
+    try {
+      lock = await redis.set(lockKey, "1", "EX", LOCK_TTL_SECONDS, "NX");
+      if (lock) {
+        acquiredRedisLock = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    } catch (lockErr: any) {
+      app.log.warn({ orderId: order.orderId, err: lockErr?.message }, "Redis payment lock unavailable — continuing with Postgres atomic guard");
+      lock = "pg_fallback";
+      break;
+    }
   }
 
   if (!lock) {
-    app.log.warn({ orderId: order.orderId }, "Payment lock acquisition failed after retries — throwing retryable error for BullMQ backoff");
+    app.log.warn({ orderId: order.orderId }, "Payment lock acquisition failed after retries — throwing retryable error for queue backoff");
     throw new Error(`PAYMENT_LOCK_BUSY:${order.orderId}`);
   }
 
@@ -583,7 +593,7 @@ async function handlePayment(payment: NormalizedPayment): Promise<void> {
       amountKobo: ngnBoundaryToKoboInt(payment.amountNgn),
     }).catch(() => {});
 
-    await redis.del(`order:${order.orderId}:timer`);
+    await redis.del(`order:${order.orderId}:timer`).catch(() => {});
 
     let receiptImageUrl: string | undefined;
     try {
@@ -682,7 +692,9 @@ async function handlePayment(payment: NormalizedPayment): Promise<void> {
       });
     }
   } finally {
-    await redis.del(lockKey).catch(() => {});
+    if (acquiredRedisLock) {
+      await redis.del(lockKey).catch(() => {});
+    }
   }
 }
 
@@ -859,8 +871,14 @@ async function processLogisticsWebhookBody(b: Record<string, any>) {
   const dispatchId = (b.dispatchId || b.trackingNumber || "") as string;
 
   const lockKey = `lock:delivery:${orderId}`;
-  const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
-  if (!lock) return { ok: true, status: "locked" };
+  let acquiredRedisLock = false;
+  try {
+    const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
+    if (!lock) return { ok: true, status: "locked" };
+    acquiredRedisLock = true;
+  } catch (lockErr: any) {
+    app.log.warn({ orderId, err: lockErr?.message }, "Redis delivery lock unavailable — continuing with Postgres state guard");
+  }
 
   try {
     const rows = await sql<{ id: string; merchant_id: string; customer_id: string; state: OrderState }[]>`
@@ -928,7 +946,9 @@ async function processLogisticsWebhookBody(b: Record<string, any>) {
 
     return { ok: true, ignored: true };
   } finally {
-    await redis.del(lockKey).catch(() => {});
+    if (acquiredRedisLock) {
+      await redis.del(lockKey).catch(() => {});
+    }
   }
 }
 

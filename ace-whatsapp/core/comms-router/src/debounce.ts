@@ -70,6 +70,55 @@ async function resolveToUuid(merchantId: string): Promise<string | null> {
   return rows[0]?.id ?? null;
 }
 
+// Bounded in-memory scratch fallback when Upstash Redis hits 500k quota so inbound WhatsApp messages are never dropped
+const localScratchFallback = new Map<string, string[]>();
+
+async function pushScratchMessage(key: string, serialized: string): Promise<void> {
+  try {
+    await redis.rpush(key, serialized);
+  } catch (err: any) {
+    logger.warn("[Debounce] Redis rpush unavailable — buffering turn in local memory", { key, err: err?.message });
+    const list = localScratchFallback.get(key) ?? [];
+    list.push(serialized);
+    localScratchFallback.set(key, list);
+  }
+}
+
+async function drainScratchMessages(key: string): Promise<string[]> {
+  const local = localScratchFallback.get(key) ?? [];
+  if (local.length > 0) localScratchFallback.delete(key);
+  try {
+    const tx = redis.multi();
+    tx.lrange(key, 0, -1);
+    tx.del(key);
+    const results = await tx.exec();
+    const lrangeErr = results?.[0]?.[0];
+    const redisMsgs = !lrangeErr && Array.isArray(results?.[0]?.[1]) ? (results![0][1] as string[]) : [];
+    return [...redisMsgs, ...local];
+  } catch (err: any) {
+    logger.warn("[Debounce] Redis multi drain unavailable — draining local fallback buffer", { key, err: err?.message });
+    return local;
+  }
+}
+
+async function countScratchRemaining(key: string): Promise<number> {
+  const localLen = localScratchFallback.get(key)?.length ?? 0;
+  try {
+    const redisLen = await redis.llen(key);
+    return (Number(redisLen) || 0) + localLen;
+  } catch {
+    return localLen;
+  }
+}
+
+function safeParseInbound(raw: string): InboundMessage | null {
+  try {
+    return JSON.parse(raw) as InboundMessage;
+  } catch {
+    return null;
+  }
+}
+
 export async function enqueueBiblioAgentMessage(msg: InboundMessage): Promise<void> {
   const customerId = msg.fromPhone;
   const rawMerchantId = msg.merchantId || msg.toPhoneNumberId;
@@ -79,7 +128,7 @@ export async function enqueueBiblioAgentMessage(msg: InboundMessage): Promise<vo
   const merchantId = resolvedUuid || rawMerchantId;
 
   const key = biblioScratchKey(merchantId, customerId);
-  await redis.rpush(key, JSON.stringify(msg));
+  await pushScratchMessage(key, JSON.stringify(msg));
 
   const bullJobId = `biblio_turn_${merchantId}_${customerId}`;
   const existing = await biblioAgentQueue.getJob(bullJobId);
@@ -120,8 +169,8 @@ export async function shouldBiblioTakeTurn(
     let resolvedId = isUuid ? merchantId : await resolveToUuid(merchantId);
     if (!resolvedId) return { proceed: true };
 
-    // 1. Hands-off (per-chat silence / Layer 5 Veto)
-    const cachedHandsOff = await redis.get(`killswitch:chat:${resolvedId}:${customerId}`);
+    // 1. Hands-off (per-chat silence / Layer 5 Veto) — catch Redis errors so DB killswitches always execute
+    const cachedHandsOff = await redis.get(`killswitch:chat:${resolvedId}:${customerId}`).catch(() => null);
     if (cachedHandsOff) return { proceed: false, reason: "chat_killswitch_active" };
 
     const overrideRows = await sql<{ hands_off: boolean }[]>`
@@ -135,7 +184,7 @@ export async function shouldBiblioTakeTurn(
     }
 
     // 2. Global pause / killswitch (Layer 6 Veto)
-    const globalPause = await redis.get(`killswitch:global:${resolvedId}`);
+    const globalPause = await redis.get(`killswitch:global:${resolvedId}`).catch(() => null);
     if (globalPause) return { proceed: false, reason: "global_killswitch_active" };
 
     // 3. Personal-Contact Pre-Authorizations & Chat Classification
@@ -195,7 +244,7 @@ export async function shouldBiblioTakeTurn(
     const presence = presenceRows[0];
 
     // Cover Me overrides everything else (Instant Biblio duty)
-    const cachedCoverMe = await redis.get(`vendor:cover_me:${resolvedId}`);
+    const cachedCoverMe = await redis.get(`vendor:cover_me:${resolvedId}`).catch(() => null);
     if (cachedCoverMe === "1" || presence?.cover_me) {
       return { proceed: true, reason: "cover_me_active" };
     }
@@ -206,9 +255,9 @@ export async function shouldBiblioTakeTurn(
 
     // 6. Live Barge-In (Layer 2 Veto: Vendor Typing or Recent Manual Reply — 5m window)
     const [humanOverride, vendorPresence, globalVendorPresence] = await Promise.all([
-      redis.get(`human_override:${customerId}`),
-      redis.get(`presence:vendor:${resolvedId}:chat:${customerId}`),
-      redis.get(`presence:vendor:${resolvedId}:global`),
+      redis.get(`human_override:${customerId}`).catch(() => null),
+      redis.get(`presence:vendor:${resolvedId}:chat:${customerId}`).catch(() => null),
+      redis.get(`presence:vendor:${resolvedId}:global`).catch(() => null),
     ]);
     if (humanOverride) {
       return { proceed: false, reason: "human_override_active" };
@@ -225,7 +274,7 @@ export async function shouldBiblioTakeTurn(
 
     // 7. Read Grace Window Check
     const readGraceMinutes = presence?.read_grace_minutes ?? 5;
-    const readReceiptTimestamp = await redis.get(`presence:read:${resolvedId}:${customerId}`);
+    const readReceiptTimestamp = await redis.get(`presence:read:${resolvedId}:${customerId}`).catch(() => null);
     if (readReceiptTimestamp) {
       const readElapsedMs = Date.now() - Number(readReceiptTimestamp);
       if (readElapsedMs < readGraceMinutes * 60 * 1000) {
@@ -236,7 +285,7 @@ export async function shouldBiblioTakeTurn(
     // 8. Presence Schedule & SLA Window
     if (presence?.state === 'present') {
       const slaMinutes = presence?.sla_minutes ?? 10;
-      const lastInboundTimestamp = await redis.get(`last_inbound_time:${resolvedId}:${customerId}`);
+      const lastInboundTimestamp = await redis.get(`last_inbound_time:${resolvedId}:${customerId}`).catch(() => null);
       if (lastInboundTimestamp) {
         const elapsedMinutes = (Date.now() - Number(lastInboundTimestamp)) / (60 * 1000);
         if (elapsedMinutes < slaMinutes) {
@@ -268,15 +317,13 @@ export const biblioWorker = createWorker<{ customerId: string; merchantId: strin
 
     const key = biblioScratchKey(merchantId, customerId);
 
-    const tx = redis.multi();
-    tx.lrange(key, 0, -1);
-    tx.del(key);
-    const results = await tx.exec();
-    const rawMessages = (results?.[0]?.[1] as string[]) ?? [];
-
+    const rawMessages = await drainScratchMessages(key);
     if (rawMessages.length === 0) return;
 
-    const messages: InboundMessage[] = rawMessages.map((r) => JSON.parse(r));
+    const messages: InboundMessage[] = rawMessages
+      .map(safeParseInbound)
+      .filter((m): m is InboundMessage => m !== null);
+    if (messages.length === 0) return;
     const turn: ConversationTurn = { customerId, merchantId, messages, orderState: { status: "no_order" } };
     try {
       await runBiblioAgentTurn(turn);
@@ -285,7 +332,7 @@ export const biblioWorker = createWorker<{ customerId: string; merchantId: strin
     }
 
     // Check if new burst messages arrived while worker was executing
-    const remaining = await redis.llen(key);
+    const remaining = await countScratchRemaining(key);
     if (remaining > 0) {
       const bullJobId = `biblio_turn_${merchantId}_${customerId}`;
       await biblioAgentQueue.add(
@@ -335,7 +382,7 @@ export async function enqueueInboundMessage(msg: InboundMessage): Promise<void> 
 
   // Push raw message onto this merchant-customer conversation buffer
   const key = scratchKey(merchantId, customerId);
-  await redis.rpush(key, JSON.stringify(msg));
+  await pushScratchMessage(key, JSON.stringify(msg));
 
   // Upsert customer-merchant link asynchronously
   if (resolvedUuid) {
@@ -389,18 +436,18 @@ export const turnWorker = createWorker<{ customerId: string; merchantId: string 
     }
     const key = scratchKey(merchantId, customerId);
 
-    // Atomically read-and-clear the buffer
-    const tx = redis.multi();
-    tx.lrange(key, 0, -1);
-    tx.del(key);
-    const results = await tx.exec();
-    const rawMessages = (results?.[0]?.[1] as string[]) ?? [];
-
+    // Atomically read-and-clear the buffer (with local fallback when Redis quota is exhausted)
+    const rawMessages = await drainScratchMessages(key);
     if (rawMessages.length === 0) {
       return;
     }
 
-    const messages: InboundMessage[] = rawMessages.map((r) => JSON.parse(r));
+    const messages: InboundMessage[] = rawMessages
+      .map(safeParseInbound)
+      .filter((m): m is InboundMessage => m !== null);
+    if (messages.length === 0) {
+      return;
+    }
     const orderState = await loadOrderState(customerId, merchantId);
 
     const { downloadWhatsAppMedia } = await import('./whatsapp.js');
@@ -438,7 +485,7 @@ export const turnWorker = createWorker<{ customerId: string; merchantId: string 
     }
 
     // Check if new burst messages arrived while negotiator was thinking
-    const remaining = await redis.llen(key);
+    const remaining = await countScratchRemaining(key);
     if (remaining > 0) {
       const bullJobId = `turn_${merchantId}_${customerId}`;
       await turnQueue.add(

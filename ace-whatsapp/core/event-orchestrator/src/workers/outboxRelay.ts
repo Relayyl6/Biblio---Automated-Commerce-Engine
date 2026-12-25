@@ -167,7 +167,7 @@ export async function setupOutboxRelay() {
           await sql`
             UPDATE outbox_events 
             SET status = 'processed', locked_at = NULL, published_at = NOW(), last_error = NULL 
-            WHERE id = ANY(${processedIds})
+            WHERE id = ANY(${processedIds}::uuid[])
           `;
         }
 

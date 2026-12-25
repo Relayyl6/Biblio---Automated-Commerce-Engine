@@ -41,10 +41,13 @@ import { watchTaskToolDefinitions, handleWatchTaskTool } from "./tools/watchTask
 
 
 import {
+  computeAuthorizedRange,
   validateProposedPrice,
   validateBundlePivot,
   resolveCustomerTier,
   type AuthorizedPriceRange,
+  type CustomerTier,
+  type MerchantPricingRules,
 } from "./pricingService";
 import {
   advanceArc,
@@ -837,59 +840,197 @@ async function closeDeal(
     }
   }
 
-  // Edge case 4: Product catalog validation & atomic stock reservation (eliminating zero stock, negative stock, and race conditions)
-  const reservedProducts: { id: string; qty: number }[] = [];
+  // Edge case 4: Multi-SKU catalog lookup, per-SKU floor verification & atomic stock reservation
+  const merchantRuleRows = await sql<{
+    absolute_floor: number | null;
+    max_discount_by_tier: Record<string, number> | null;
+    max_bundle_value_add_by_tier: Record<string, number> | null;
+    future_credit_cap_by_tier: Record<string, number> | null;
+  }[]>`
+    SELECT
+      absolute_floor,
+      max_discount_by_tier,
+      max_bundle_value_add_by_tier,
+      future_credit_cap_by_tier
+    FROM merchant_pricing_rules
+    WHERE merchant_id = ${ctx.merchantId}::uuid
+    LIMIT 1
+  `;
+  const mRules = merchantRuleRows[0];
+  const globalAbsFloor = Number(mRules?.absolute_floor ?? 0) || 0;
+  const maxDiscountByTier = (mRules?.max_discount_by_tier ?? {
+    new: 0.05,
+    returning: 0.15,
+    loyal: 0.22,
+    vip: 0.30,
+  }) as Record<CustomerTier, number>;
+  const maxBundleValueAddByTier = (mRules?.max_bundle_value_add_by_tier ?? {
+    new: 0,
+    returning: 0.10,
+    loyal: 0.20,
+    vip: 0.30,
+  }) as Record<CustomerTier, number>;
+  const futureCreditCapByTier = (mRules?.future_credit_cap_by_tier ?? {
+    new: 0,
+    returning: 1000,
+    loyal: 2500,
+    vip: 5000,
+  }) as Record<CustomerTier, number>;
+
+  const resolvedProducts: Array<{
+    item: OrderItem;
+    prodId: string;
+    sku: string;
+    name: string;
+    qty: number;
+    stock: number;
+    unitFloor: number;
+  }> = [];
+
+  for (const it of items) {
+    const qty = Number(it.quantity);
+    const prodRows = await sql<{
+      id: string;
+      sku: string;
+      name: string;
+      price: number;
+      metadata: any;
+      stock: number;
+    }[]>`
+      SELECT id, sku, name, price, metadata, COALESCE(stock, quantity, 0) as stock
+      FROM products
+      WHERE (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+        AND (sku = ${it.sku} OR id::text = ${it.sku})
+        AND deleted_at IS NULL
+      LIMIT 1
+    `;
+
+    if (prodRows.length === 0) {
+      return { output: { ok: false, error: `Product '${it.name || it.sku}' not found in store catalog.` } };
+    }
+
+    const prod = prodRows[0];
+    const basePrice = Number(prod.price) || 0;
+    const rawMetaFloor = Number(prod.metadata?.floor ?? prod.metadata?.min_price ?? 0);
+    const productFloor = Number.isFinite(rawMetaFloor) && rawMetaFloor > 0 ? rawMetaFloor : 0;
+
+    let unitFloor = Math.max(globalAbsFloor, productFloor);
+    if (basePrice > 0) {
+      const skuRules: MerchantPricingRules = {
+        basePrice,
+        absoluteFloor: Math.max(globalAbsFloor, productFloor),
+        maxDiscountByTier,
+        maxBundleValueAddByTier,
+        futureCreditCapByTier,
+      };
+      const skuRange = computeAuthorizedRange(skuRules, ctx.arc.tier);
+      unitFloor = Math.max(unitFloor, skuRange.floor);
+    }
+
+    if (Number(it.unitPrice) < unitFloor) {
+      return {
+        output: {
+          ok: false,
+          error: `Unit price ₦${it.unitPrice} for '${prod.name}' (SKU: ${prod.sku}) is below authorized floor ₦${unitFloor}.`,
+        },
+      };
+    }
+
+    resolvedProducts.push({
+      item: it,
+      prodId: prod.id,
+      sku: prod.sku,
+      name: prod.name,
+      qty,
+      stock: Number(prod.stock) || 0,
+      unitFloor,
+    });
+  }
+
+  // Enforce basket-level sum of authorized SKU floors & reconcile with line-item total
+  const totalFloor = resolvedProducts.reduce((sum, rp) => sum + rp.unitFloor * rp.qty, 0);
+  const lineItemsTotal = resolvedProducts.reduce((sum, rp) => sum + Number(rp.item.unitPrice) * rp.qty, 0);
+  if (finalPrice < totalFloor) {
+    return {
+      output: {
+        ok: false,
+        error: `Final price ₦${finalPrice} is below combined multi-SKU floor ₦${totalFloor}.`,
+      },
+    };
+  }
+  if (Math.abs(finalPrice - lineItemsTotal) > 1) {
+    return {
+      output: {
+        ok: false,
+        error: `Final price ₦${finalPrice} does not match line-item total ₦${lineItemsTotal}.`,
+      },
+    };
+  }
+
+  // Aggregate duplicate SKUs before atomic stock reservation so single-SKU checks never split incorrectly
+  const aggregated = new Map<string, { prodId: string; sku: string; name: string; qty: number; stock: number }>();
+  for (const rp of resolvedProducts) {
+    const existing = aggregated.get(rp.prodId);
+    if (existing) {
+      existing.qty += rp.qty;
+    } else {
+      aggregated.set(rp.prodId, { prodId: rp.prodId, sku: rp.sku, name: rp.name, qty: rp.qty, stock: rp.stock });
+    }
+  }
+
+  const reservedProducts: { id: string; prevStock: number | null; prevQuantity: number | null; qty: number }[] = [];
   try {
-    for (const it of items) {
-      const qty = Number(it.quantity);
-      const prodRows = await sql<{ id: string; sku: string; name: string; stock: number }[]>`
-        SELECT id, sku, name, COALESCE(stock, quantity, 0) as stock
-        FROM products
-        WHERE (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
-          AND (sku = ${it.sku} OR id::text = ${it.sku})
-          AND deleted_at IS NULL
-        LIMIT 1
-      `.catch(() => []);
-
-      if (prodRows.length === 0) {
-        // Rollback any earlier reservations
-        for (const res of reservedProducts) {
-          await sql`UPDATE products SET stock = stock + ${res.qty}, quantity = quantity + ${res.qty} WHERE id = ${res.id}::uuid`.catch(() => {});
-        }
-        return { output: { ok: false, error: `Product '${it.name || it.sku}' not found in store catalog.` } };
-      }
-
-      const prod = prodRows[0];
-      // Atomic reservation under condition: stock >= requested quantity
-      const updateRes = await sql<{ id: string; stock: number }[]>`
-        UPDATE products
-        SET stock = stock - ${qty},
-            quantity = GREATEST(quantity - ${qty}, 0),
+    for (const agg of aggregated.values()) {
+      const updateRes = await sql<{ id: string; prev_stock: number | null; prev_quantity: number | null }[]>`
+        WITH target AS (
+          SELECT id, stock, quantity
+          FROM products
+          WHERE id = ${agg.prodId}::uuid
+            AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+            AND COALESCE(stock, quantity, 0) >= ${agg.qty}
+          FOR UPDATE
+        )
+        UPDATE products p
+        SET stock = COALESCE(p.stock, p.quantity, 0) - ${agg.qty},
+            quantity = COALESCE(p.quantity, p.stock, 0) - ${agg.qty},
             updated_at = NOW()
-        WHERE id = ${prod.id}::uuid
-          AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
-          AND COALESCE(stock, quantity, 0) >= ${qty}
-        RETURNING id, stock
-      `.catch(() => []);
+        FROM target t
+        WHERE p.id = t.id
+        RETURNING p.id, t.stock AS prev_stock, t.quantity AS prev_quantity
+      `;
 
       if (updateRes.length === 0) {
-        // Insufficient stock or concurrent race condition lost
         for (const res of reservedProducts) {
-          await sql`UPDATE products SET stock = stock + ${res.qty}, quantity = quantity + ${res.qty} WHERE id = ${res.id}::uuid`.catch(() => {});
+          await sql`
+            UPDATE products
+            SET stock = ${res.prevStock}, quantity = ${res.prevQuantity}, updated_at = NOW()
+            WHERE id = ${res.id}::uuid
+              AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+          `.catch(() => {});
         }
         return {
           output: {
             ok: false,
-            error: `Insufficient stock for product '${prod.name}' (SKU: ${prod.sku}). Requested: ${qty}, Available: ${prod.stock}.`
-          }
+            error: `Insufficient stock for product '${agg.name}' (SKU: ${agg.sku}). Requested: ${agg.qty}, Available: ${agg.stock}.`,
+          },
         };
       }
 
-      reservedProducts.push({ id: prod.id, qty });
+      reservedProducts.push({
+        id: agg.prodId,
+        prevStock: updateRes[0].prev_stock,
+        prevQuantity: updateRes[0].prev_quantity,
+        qty: agg.qty,
+      });
     }
   } catch (err: any) {
     for (const res of reservedProducts) {
-      await sql`UPDATE products SET stock = stock + ${res.qty}, quantity = quantity + ${res.qty} WHERE id = ${res.id}::uuid`.catch(() => {});
+      await sql`
+        UPDATE products
+        SET stock = ${res.prevStock}, quantity = ${res.prevQuantity}, updated_at = NOW()
+        WHERE id = ${res.id}::uuid
+          AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+      `.catch(() => {});
     }
     return { output: { ok: false, error: `Stock reservation check failed: ${err.message}` } };
   }
@@ -916,36 +1057,32 @@ async function closeDeal(
     });
     const newArc = advanceArc(ctx.arc, { type: "DEAL_ACCEPTED", finalPrice });
 
-    // Persist draft order
-    try {
-      const totalQty = items.reduce((s, it) => s + Number(it.quantity || 1), 0);
-      await sql`
-        INSERT INTO orders (
-          id, merchant_id, tenant_id, customer_id, items, qty, total_amount, state, status, fulfillment_type, pickup_address, created_at, updated_at
-        )
-        VALUES (
-          ${orderId}::uuid,
-          ${ctx.merchantId}::uuid,
-          ${ctx.merchantId}::uuid,
-          ${rawCustomerId},
-          ${jsonb(items)},
-          ${totalQty},
-          ${finalPrice},
-          ${jsonb(newOrderState)},
-          'pending'::order_status,
-          ${chosenFulfillment},
-          ${chosenFulfillment === 'pickup' ? pickupAddress : null},
-          now(),
-          now()
-        )
-        ON CONFLICT (id) DO UPDATE SET
-          state = ${jsonb(newOrderState)},
-          total_amount = ${finalPrice},
-          updated_at = now()
-      `;
-    } catch (dbErr) {
-      logger.warn("[closeDeal] DB insert notice (continuing in-memory state):", dbErr);
-    }
+    // Persist draft order (throw on failure so reserved stock rolls back instead of leaking)
+    const totalQty = items.reduce((s, it) => s + Number(it.quantity || 1), 0);
+    await sql`
+      INSERT INTO orders (
+        id, merchant_id, tenant_id, customer_id, items, qty, total_amount, state, status, fulfillment_type, pickup_address, created_at, updated_at
+      )
+      VALUES (
+        ${orderId}::uuid,
+        ${ctx.merchantId}::uuid,
+        ${ctx.merchantId}::uuid,
+        ${rawCustomerId},
+        ${jsonb(items)},
+        ${totalQty},
+        ${finalPrice},
+        ${jsonb(newOrderState)},
+        'pending'::order_status,
+        ${chosenFulfillment},
+        ${chosenFulfillment === 'pickup' ? pickupAddress : null},
+        now(),
+        now()
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        state = ${jsonb(newOrderState)},
+        total_amount = ${finalPrice},
+        updated_at = now()
+    `;
 
     // Telemetry: Capture state transition for TrustScore signals
     dataIntelligence.captureOrderStateChange({
@@ -969,9 +1106,14 @@ async function closeDeal(
       newArc,
     };
   } catch (err) {
-    // If state machine transition failed, release reserved inventory
+    // If state machine transition or order insert failed, restore exact pre-decrement inventory
     for (const res of reservedProducts) {
-      await sql`UPDATE products SET stock = stock + ${res.qty}, quantity = quantity + ${res.qty} WHERE id = ${res.id}::uuid`.catch(() => {});
+      await sql`
+        UPDATE products
+        SET stock = ${res.prevStock}, quantity = ${res.prevQuantity}, updated_at = NOW()
+        WHERE id = ${res.id}::uuid
+          AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+      `.catch(() => {});
     }
     if (err instanceof TransitionError) return { output: { ok: false, error: err.message } };
     throw err;
@@ -1691,7 +1833,8 @@ async function bookAppointment(merchantId: string, customerId: string, serviceId
       try {
         const vendor = await sql<{contact_phone: string}[]>`SELECT contact_phone FROM merchants WHERE id = ${merchantId} LIMIT 1`;
         if (vendor.length && vendor[0].contact_phone) {
-           const oauthLink = `https://biblio.com/oauth/google?merchantId=${merchantId}`;
+           const apiBase = (process.env.MERCHANT_API_PUBLIC_URL || process.env.API_PUBLIC_URL || `http://localhost:${process.env.MERCHANT_API_PORT || 3004}`).replace(/\/+$/, "");
+           const oauthLink = `${apiBase}/oauth/google?merchantId=${encodeURIComponent(merchantId)}`;
            const alertText = `⚠️ *Biblio Alert:* A customer just booked an appointment (*${serviceName}* on *${formattedDateTime}*), but your Google Calendar isn't connected!\n\nPlease link your calendar to sync this and future bookings automatically: ${oauthLink}`;
            await sendCustomerMessage({ toPhone: vendor[0].contact_phone, text: alertText }, undefined, merchantId);
         }

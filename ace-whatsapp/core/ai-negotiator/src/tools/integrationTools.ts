@@ -364,13 +364,15 @@ Scopes: Full Merchant Engine API Access.`;
   connect_google_calendar: async (merchantId: string, args: any) => {
     try {
       if (args.action === 'check_status') {
-        const rows = await sql`SELECT 1 FROM merchant_integrations WHERE merchant_id = ${merchantId} AND provider = 'google_calendar' LIMIT 1`;
+        const rows = await sql`
+          SELECT 1 FROM merchant_integrations
+          WHERE merchant_id = ${merchantId} AND provider IN ('google_calendar', 'google')
+          LIMIT 1
+        `;
         return { connected: rows.length > 0 };
       } else if (args.action === 'get_link') {
-        const clientId = process.env.GOOGLE_CLIENT_ID || '';
-        const redirectUri = process.env.GOOGLE_REDIRECT_URI || '';
-        const url = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${clientId}&redirect_uri=${redirectUri}&response_type=code&scope=https://www.googleapis.com/auth/calendar&access_type=offline&prompt=consent&state=${merchantId}`;
-        return { url };
+        const baseUrl = (process.env.MERCHANT_API_PUBLIC_URL || process.env.API_PUBLIC_URL || `http://localhost:${process.env.MERCHANT_API_PORT || 3004}`).replace(/\/+$/, '');
+        return { url: `${baseUrl}/oauth/google?merchantId=${encodeURIComponent(merchantId)}` };
       }
       return { error: 'invalid action' };
     } catch (e: any) {

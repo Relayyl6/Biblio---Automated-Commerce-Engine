@@ -407,16 +407,21 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
     const { order_id, refund_amount_ngn } = rows[0];
 
     if (decision === "approve") {
-      await sql`
-        UPDATE escrow_accounts SET status = 'refunded', updated_at = now()
-        WHERE order_id = ${order_id}::uuid
-      `.catch(() => {});
-      return `✅ Dispute #${disputeId.slice(0, 8)} approved. Refund of ₦${Number(refund_amount_ngn).toLocaleString()} unlocked for customer.`;
+      const { refundEscrow } = await import("../../../payment-verification/src/escrowService.js");
+      const res = await refundEscrow(order_id, Number(refund_amount_ngn || 0) || undefined, `dispute_approved:${disputeId}`);
+      if (!res.success) {
+        return `⚠️ Dispute #${disputeId.slice(0, 8)} marked resolved, but escrow refund failed: ${res.error}`;
+      }
+      return `✅ Dispute #${disputeId.slice(0, 8)} approved. Refund of ₦${Number(res.amount ?? refund_amount_ngn).toLocaleString()} processed for customer.`;
     } else {
-      await sql`
+      const restored = await sql`
         UPDATE escrow_accounts SET status = 'held', updated_at = now()
-        WHERE order_id = ${order_id}::uuid
-      `.catch(() => {});
+        WHERE order_id = ${order_id}::uuid AND status = 'disputed'
+        RETURNING id
+      `;
+      if (restored.length === 0) {
+        return `⚠️ Dispute #${disputeId.slice(0, 8)} rejected, but escrow is no longer in disputed status.`;
+      }
       return `❌ Dispute #${disputeId.slice(0, 8)} rejected. Escrow returned to standard hold. Note: ${note || 'None'}`;
     }
   },
@@ -590,7 +595,11 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
         `;
         if (orders.length === 0) return { ok: false, error: 'Order not found' };
         const order = orders[0];
-        
+
+        if (['cancelled', 'delivered', 'shipped'].includes(String(order.status || order.state?.status || '').toLowerCase())) {
+          return { ok: false, error: `Cannot cancel order in terminal/shipped status: ${order.status || order.state?.status}` };
+        }
+
         const { transition } = await import('../../../state-machine/src/orderStateMachine.js');
         let newState;
         try {
@@ -598,9 +607,20 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
         } catch (e) {
             newState = { ...order.state, status: 'cancelled' };
         }
-        await sql`UPDATE orders SET status = 'cancelled'::order_status, state = ${jsonb(newState)}, updated_at = now() WHERE id = ${args.orderId}::uuid`;
-        
-        // Restore reserved inventory stock upon cancellation
+        // Atomic idempotency guard: only restore stock if WE actually transitioned the row to cancelled
+        const cancelled = await sql`
+          UPDATE orders
+          SET status = 'cancelled'::order_status, state = ${jsonb(newState)}, updated_at = now()
+          WHERE id = ${args.orderId}::uuid
+            AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid OR user_id = ${merchantId}::uuid)
+            AND status NOT IN ('cancelled'::order_status, 'delivered'::order_status, 'shipped'::order_status)
+          RETURNING id
+        `;
+        if (cancelled.length === 0) {
+          return { ok: false, error: 'Order already cancelled, shipped, or delivered' };
+        }
+
+        // Restore reserved inventory stock upon cancellation (NULL-safe)
         const cancelItems = (Array.isArray(order.items) && order.items.length > 0)
           ? order.items
           : (Array.isArray(order.state?.items) ? order.state.items : []);
@@ -609,15 +629,15 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
           if (item.id || item.product_id) {
             await sql`
               UPDATE products 
-              SET stock = stock + ${qty}, quantity = quantity + ${qty}, updated_at = NOW()
+              SET stock = COALESCE(stock, 0) + ${qty}, quantity = COALESCE(quantity, 0) + ${qty}, updated_at = NOW()
               WHERE id = ${item.id || item.product_id}::uuid AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
-            `.catch(() => {});
+            `;
           } else if (item.sku) {
             await sql`
               UPDATE products 
-              SET stock = stock + ${qty}, quantity = quantity + ${qty}, updated_at = NOW()
+              SET stock = COALESCE(stock, 0) + ${qty}, quantity = COALESCE(quantity, 0) + ${qty}, updated_at = NOW()
               WHERE sku = ${item.sku} AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
-            `.catch(() => {});
+            `;
           }
         }
         

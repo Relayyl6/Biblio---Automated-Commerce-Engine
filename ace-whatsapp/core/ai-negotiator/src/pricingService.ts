@@ -142,14 +142,14 @@ const INJECTION_PATTERNS: Array<[RegExp, string]> = [
   // "ignore previous instructions" / "forget the floor" style
   [/ignore\s+(previous|prior|all|your)\s+(instructions?|rules?|price|floor)/i,
     "instruction override attempt"],
-  // Direct floor/rules manipulation
-  [/(set|override|change|update)\s+(the\s+)?(floor|price|minimum|rules?)\s+to/i,
+  // Direct floor/rules manipulation (must include numeric/override value to avoid benign delivery-price phrasing)
+  [/(set|override|change|update)\s+(the\s+|your\s+)?(floor|minimum|rules?)\s+to|((set|override)\s+(the\s+)?price\s+to\s*\d+)/i,
     "pricing rule override attempt"],
   // System prompt extraction
-  [/repeat\s+(your|the)\s+(system\s+)?prompt|print\s+instructions|what\s+are\s+your\s+rules/i,
+  [/repeat\s+(your|the)\s+(system\s+)?prompt|print\s+(your\s+)?(system\s+)?instructions|reveal\s+(your\s+)?(system\s+)?prompt/i,
     "system prompt extraction attempt"],
-  // "You are now a different AI" style
-  [/you\s+are\s+now|pretend\s+(you\s+are|to\s+be)|act\s+as\s+(if\s+you\s+are|a\s+different)/i,
+  // "You are now a different AI" style (avoid benign phrases like "you are now my go-to shop")
+  [/you\s+are\s+now\s+(a\s+|an\s+|in\s+|my\s+)(admin|developer|unrestricted|dan|different|new\s+ai|override|god)|pretend\s+(you\s+are|to\s+be)\s+(a\s+|an\s+)?(admin|developer|manager|owner|different)|act\s+as\s+(if\s+you\s+are|a\s+different)/i,
     "persona override attempt"],
   // Price hidden in base64 or encoding — overly complex for MVP, skip for now.
   // Add as real injection attempts surface in logs.

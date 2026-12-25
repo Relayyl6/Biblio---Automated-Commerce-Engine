@@ -176,8 +176,11 @@ export class AutonomousTaskService {
         SELECT sku, name, price, stock, description
         FROM products
         WHERE merchant_id = ${task.merchant_id}::uuid
-          AND (name ILIKE ${'%' + task.topic + '%'} OR description ILIKE ${'%' + task.topic + '%'})
-          AND stock > 0
+          AND (
+            name ILIKE ${'%' + task.topic + '%'}
+            OR COALESCE(description->>'text', description::text, '') ILIKE ${'%' + task.topic + '%'}
+          )
+          AND COALESCE(stock, quantity, 0) > 0
         LIMIT 1
       `.catch(() => []);
 

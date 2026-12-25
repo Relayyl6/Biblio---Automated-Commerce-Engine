@@ -153,17 +153,38 @@ export function ensurePgJobsTable(): Promise<void> {
           run_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           locked_at TIMESTAMPTZ,
           last_error TEXT,
-          dedupe_key TEXT UNIQUE,
+          dedupe_key TEXT,
           repeat_pattern TEXT,
           repeat_every_ms INT,
           remove_on_complete BOOLEAN NOT NULL DEFAULT true,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (queue_name, dedupe_key)
         )
       `;
       await sql`
         ALTER TABLE pg_jobs
         ADD COLUMN IF NOT EXISTS repeat_every_ms INT
+      `;
+      // Migrate legacy global UNIQUE(dedupe_key) to per-queue UNIQUE(queue_name, dedupe_key)
+      await sql`
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'pg_jobs'::regclass
+              AND conname = 'pg_jobs_dedupe_key_key'
+          ) THEN
+            ALTER TABLE pg_jobs DROP CONSTRAINT pg_jobs_dedupe_key_key;
+          END IF;
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'pg_jobs'::regclass
+              AND conname = 'pg_jobs_queue_dedupe_key'
+          ) THEN
+            ALTER TABLE pg_jobs ADD CONSTRAINT pg_jobs_queue_dedupe_key UNIQUE (queue_name, dedupe_key);
+          END IF;
+        END $$;
       `;
       await sql`
         CREATE INDEX IF NOT EXISTS idx_pg_jobs_waiting
@@ -406,7 +427,8 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
     await ensurePgJobsTable();
 
     const merged: JobCompatOpts = { ...this.defaultJobOptions, ...(opts ?? {}) };
-    const maxAttempts = Math.max(1, Math.round(Number(merged.attempts ?? 3)));
+    const rawAttempts = Number(merged.attempts ?? 3);
+    const maxAttempts = Number.isFinite(rawAttempts) ? Math.max(1, Math.round(rawAttempts)) : 3;
     const { type: backoffType, delay: backoffMs } = parseBackoff(merged.backoff);
     const repeatPattern = merged.repeat?.pattern ?? null;
     const repeatEveryMs =
@@ -439,49 +461,87 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
     const payloadJson = jsonb(data ?? {});
 
     try {
-      const inserted = await sql<PgJobRow[]>`
-        INSERT INTO pg_jobs (
-          queue_name,
-          job_name,
-          payload,
-          status,
-          attempts,
-          max_attempts,
-          backoff_ms,
-          backoff_type,
-          run_at,
-          dedupe_key,
-          repeat_pattern,
-          repeat_every_ms,
-          remove_on_complete
-        )
-        VALUES (
-          ${this.name},
-          ${jobName},
-          ${payloadJson},
-          'waiting',
-          0,
-          ${maxAttempts},
-          ${backoffMs},
-          ${backoffType},
-          ${runAt.toISOString()}::timestamptz,
-          ${dedupeKey},
-          ${repeatPattern},
-          ${repeatEveryMs},
-          ${removeOnComplete}
-        )
-        ON CONFLICT (dedupe_key) DO NOTHING
-        RETURNING *
-      `;
+      const inserted = delayMs > 0
+        ? await sql<PgJobRow[]>`
+            INSERT INTO pg_jobs (
+              queue_name,
+              job_name,
+              payload,
+              status,
+              attempts,
+              max_attempts,
+              backoff_ms,
+              backoff_type,
+              run_at,
+              dedupe_key,
+              repeat_pattern,
+              repeat_every_ms,
+              remove_on_complete
+            )
+            VALUES (
+              ${this.name},
+              ${jobName},
+              ${payloadJson},
+              'waiting',
+              0,
+              ${maxAttempts},
+              ${backoffMs},
+              ${backoffType},
+              NOW() + (${delayMs} * INTERVAL '1 millisecond'),
+              ${dedupeKey},
+              ${repeatPattern},
+              ${repeatEveryMs},
+              ${removeOnComplete}
+            )
+            ON CONFLICT (queue_name, dedupe_key) DO NOTHING
+            RETURNING *
+          `
+        : await sql<PgJobRow[]>`
+            INSERT INTO pg_jobs (
+              queue_name,
+              job_name,
+              payload,
+              status,
+              attempts,
+              max_attempts,
+              backoff_ms,
+              backoff_type,
+              run_at,
+              dedupe_key,
+              repeat_pattern,
+              repeat_every_ms,
+              remove_on_complete
+            )
+            VALUES (
+              ${this.name},
+              ${jobName},
+              ${payloadJson},
+              'waiting',
+              0,
+              ${maxAttempts},
+              ${backoffMs},
+              ${backoffType},
+              ${runAt.toISOString()}::timestamptz,
+              ${dedupeKey},
+              ${repeatPattern},
+              ${repeatEveryMs},
+              ${removeOnComplete}
+            )
+            ON CONFLICT (queue_name, dedupe_key) DO NOTHING
+            RETURNING *
+          `;
 
       if (inserted.length > 0) {
         return buildHandleFromRow<T>(inserted[0]);
       }
 
-      // Dedupe conflict: return existing job handle cleanly without throwing.
+      // Dedupe conflict (scoped to this queue): return existing job handle cleanly without throwing.
       if (dedupeKey) {
         const existing = await sql<PgJobRow[]>`
-          SELECT * FROM pg_jobs WHERE dedupe_key = ${dedupeKey} LIMIT 1
+          SELECT * FROM pg_jobs
+          WHERE queue_name = ${this.name}
+            AND dedupe_key = ${dedupeKey}
+          LIMIT 1
         `;
         if (existing.length > 0) {
           return buildHandleFromRow<T>(existing[0]);
@@ -641,6 +701,7 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
   private timer: NodeJS.Timeout | null = null;
   private closed = false;
   private isPolling = false;
+  private activeTickPromise: Promise<void> | null = null;
   private inFlight = new Set<Promise<void>>();
   private lastRecoveryAt = 0;
   private lastErrorLogAt = 0;
@@ -668,7 +729,10 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
     if (this.closed) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
-      void this.tick();
+      const p = this.tick().finally(() => {
+        if (this.activeTickPromise === p) this.activeTickPromise = null;
+      });
+      this.activeTickPromise = p;
     }, delayMs);
   }
 
@@ -698,6 +762,11 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
             WHEN attempts >= max_attempts AND repeat_pattern IS NULL AND repeat_every_ms IS NULL
               THEN 'failed'
             ELSE 'waiting'
+          END,
+          attempts = CASE
+            WHEN attempts >= max_attempts AND (repeat_pattern IS NOT NULL OR repeat_every_ms IS NOT NULL)
+              THEN 0
+            ELSE attempts
           END,
           run_at = CASE
             WHEN attempts >= max_attempts AND (repeat_pattern IS NOT NULL OR repeat_every_ms IS NOT NULL)
@@ -753,6 +822,18 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
       claimedCount = rows.length;
       this.lastErrorMessage = "";
 
+      if (this.closed && rows.length > 0) {
+        // Release rows claimed during shutdown back to waiting instead of running mid-close
+        for (const row of rows) {
+          await sql`
+            UPDATE pg_jobs
+            SET status = 'waiting', locked_at = NULL, attempts = GREATEST(attempts - 1, 0), updated_at = NOW()
+            WHERE id = ${row.id}::uuid AND status = 'active' AND locked_at = ${row.locked_at ? new Date(row.locked_at).toISOString() : null}::timestamptz
+          `.catch(() => {});
+        }
+        return;
+      }
+
       for (const row of rows) {
         const p = this.processRow(row).finally(() => {
           this.inFlight.delete(p);
@@ -797,10 +878,13 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
     };
 
     const isRepeatable = Boolean(row.repeat_pattern || row.repeat_every_ms);
+    const fencedLockAt = row.locked_at ? new Date(row.locked_at).toISOString() : null;
 
     try {
       const result = await this.processor(job);
 
+      // Fence completion/deletion by (status = 'active' AND locked_at = claimed locked_at)
+      // so a slow worker whose lock expired can never delete or overwrite a newer claimant's row.
       if (isRepeatable) {
         const nextRunAt =
           computeNextRepeatDate(row.repeat_pattern, row.repeat_every_ms, new Date()) ??
@@ -814,9 +898,16 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
               last_error = NULL,
               updated_at = NOW()
           WHERE id = ${row.id}::uuid
+            AND status = 'active'
+            AND locked_at = ${fencedLockAt}::timestamptz
         `;
       } else if (row.remove_on_complete) {
-        await sql`DELETE FROM pg_jobs WHERE id = ${row.id}::uuid`;
+        await sql`
+          DELETE FROM pg_jobs
+          WHERE id = ${row.id}::uuid
+            AND status = 'active'
+            AND locked_at = ${fencedLockAt}::timestamptz
+        `;
       } else {
         await sql`
           UPDATE pg_jobs
@@ -825,6 +916,8 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
               last_error = NULL,
               updated_at = NOW()
           WHERE id = ${row.id}::uuid
+            AND status = 'active'
+            AND locked_at = ${fencedLockAt}::timestamptz
         `;
       }
 
@@ -850,6 +943,8 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
                   last_error = ${errMsg},
                   updated_at = NOW()
               WHERE id = ${row.id}::uuid
+                AND status = 'active'
+                AND locked_at = ${fencedLockAt}::timestamptz
             `;
           } else {
             await sql`
@@ -859,6 +954,8 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
                   last_error = ${errMsg},
                   updated_at = NOW()
               WHERE id = ${row.id}::uuid
+                AND status = 'active'
+                AND locked_at = ${fencedLockAt}::timestamptz
             `;
           }
         } else {
@@ -877,6 +974,8 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
                 last_error = ${errMsg},
                 updated_at = NOW()
             WHERE id = ${row.id}::uuid
+              AND status = 'active'
+              AND locked_at = ${fencedLockAt}::timestamptz
           `;
         }
       } catch (updateErr) {
@@ -892,6 +991,9 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.activeTickPromise) {
+      await Promise.allSettled([this.activeTickPromise]);
     }
     if (this.inFlight.size > 0) {
       await Promise.allSettled(Array.from(this.inFlight));

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { sql } from "@ace/shared/clients";
 import { logger } from "@ace/shared/logger.js";
 
@@ -10,12 +11,136 @@ export interface CalendarEvent {
   timezone?: string;
 }
 
-// Load tokens from merchant_integrations table
+let oauthNoncesEnsured: Promise<void> | null = null;
+function ensureOAuthStateNoncesTable(): Promise<void> {
+  if (!oauthNoncesEnsured) {
+    oauthNoncesEnsured = (async () => {
+      await sql`
+        CREATE TABLE IF NOT EXISTS oauth_state_nonces (
+          nonce TEXT PRIMARY KEY,
+          merchant_id TEXT NOT NULL,
+          provider TEXT NOT NULL DEFAULT 'google_calendar',
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_oauth_state_nonces_expires
+        ON oauth_state_nonces (expires_at)
+      `;
+    })().catch((err) => {
+      oauthNoncesEnsured = null;
+      throw err;
+    });
+  }
+  return oauthNoncesEnsured;
+}
+
+function getOAuthStateSecret(): string {
+  const secret =
+    process.env.OAUTH_STATE_SECRET ||
+    process.env.JWT_SECRET ||
+    process.env.INTERNAL_SERVICE_SECRET ||
+    process.env.GOOGLE_CLIENT_SECRET ||
+    "";
+  if (!secret) {
+    throw new Error("Missing OAuth state signing secret (set OAUTH_STATE_SECRET, JWT_SECRET, or GOOGLE_CLIENT_SECRET)");
+  }
+  return secret;
+}
+
+/**
+ * Generates an HMAC-SHA256 signed, single-use OAuth CSRF state token backed by Postgres `oauth_state_nonces`.
+ * Works with zero Redis dependency.
+ */
+export async function createSignedGoogleOAuthState(
+  merchantId: string,
+  ttlMs: number = 10 * 60 * 1000,
+): Promise<string> {
+  await ensureOAuthStateNoncesTable();
+  const nonce = crypto.randomBytes(24).toString("base64url");
+  const exp = Date.now() + ttlMs;
+  const expiresAt = new Date(exp);
+
+  // Best-effort prune expired nonces
+  await sql`DELETE FROM oauth_state_nonces WHERE expires_at <= NOW()`.catch(() => {});
+
+  await sql`
+    INSERT INTO oauth_state_nonces (nonce, merchant_id, provider, expires_at)
+    VALUES (${nonce}, ${merchantId}, 'google_calendar', ${expiresAt.toISOString()}::timestamptz)
+  `;
+
+  const payloadB64 = Buffer.from(JSON.stringify({ merchantId, nonce, exp }), "utf-8").toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", getOAuthStateSecret())
+    .update(payloadB64)
+    .digest("base64url");
+
+  return `${payloadB64}.${sig}`;
+}
+
+/**
+ * Verifies HMAC signature, expiry, and atomically consumes the one-time nonce to prevent CSRF and replay attacks.
+ */
+export async function verifyAndConsumeGoogleOAuthState(state: string): Promise<string | null> {
+  try {
+    if (!state || typeof state !== "string") return null;
+    const dotIdx = state.lastIndexOf(".");
+    if (dotIdx <= 0) return null;
+
+    const payloadB64 = state.slice(0, dotIdx);
+    const sig = state.slice(dotIdx + 1);
+    if (!payloadB64 || !sig) return null;
+
+    const expectedSig = crypto
+      .createHmac("sha256", getOAuthStateSecret())
+      .update(payloadB64)
+      .digest("base64url");
+
+    const sigBuf = Buffer.from(sig, "utf-8");
+    const expectedBuf = Buffer.from(expectedSig, "utf-8");
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
+
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf-8")) as {
+      merchantId?: string;
+      nonce?: string;
+      exp?: number;
+    };
+    if (!parsed?.merchantId || !parsed?.nonce || !parsed?.exp || Date.now() > parsed.exp) {
+      return null;
+    }
+
+    await ensureOAuthStateNoncesTable();
+    const consumed = await sql<{ merchant_id: string }[]>`
+      DELETE FROM oauth_state_nonces
+      WHERE nonce = ${parsed.nonce}
+        AND merchant_id = ${parsed.merchantId}
+        AND expires_at > NOW()
+      RETURNING merchant_id
+    `;
+    return consumed[0]?.merchant_id ?? null;
+  } catch (err) {
+    logger.warn("[googleCalendar] Invalid OAuth state verification attempt", err);
+    return null;
+  }
+}
+
+// Load tokens from merchant_integrations table (supports both 'google_calendar' and legacy 'google' provider key)
 async function loadGoogleTokens(merchantId: string) {
-  const rows = await sql<{ access_token: string; refresh_token: string; expires_at: Date }[]>`
-    SELECT access_token, refresh_token, expires_at
+  const rows = await sql<{
+    provider: string;
+    access_token: string;
+    refresh_token: string | null;
+    token_expires_at: Date | null;
+  }[]>`
+    SELECT provider, access_token, refresh_token, token_expires_at
     FROM merchant_integrations
-    WHERE merchant_id = ${merchantId} AND provider = 'google_calendar'
+    WHERE merchant_id = ${merchantId}
+      AND provider IN ('google_calendar', 'google')
+    ORDER BY (provider = 'google_calendar') DESC, updated_at DESC
+    LIMIT 1
   `;
   return rows[0] || null;
 }
@@ -55,13 +180,17 @@ export async function refreshGoogleTokens(merchantId: string): Promise<string | 
 
     const data = await response.json() as any;
     const newAccessToken = data.access_token;
-    const expiresIn = Number(data.expires_in) || 3600; // in seconds
+    const parsedExpiresIn = Number(data.expires_in);
+    const expiresIn = Number.isFinite(parsedExpiresIn) && parsedExpiresIn > 0 ? parsedExpiresIn : 3600;
     const expiresAt = new Date(Date.now() + expiresIn * 1000);
 
     await sql`
       UPDATE merchant_integrations
-      SET access_token = ${newAccessToken}, expires_at = ${expiresAt}
-      WHERE merchant_id = ${merchantId} AND provider = 'google_calendar'
+      SET access_token = ${newAccessToken},
+          token_expires_at = ${expiresAt.toISOString()}::timestamptz,
+          updated_at = NOW()
+      WHERE merchant_id = ${merchantId}
+        AND provider = ${tokens.provider}
     `;
 
     return newAccessToken;
@@ -80,8 +209,8 @@ export async function createCalendarEvent(merchantId: string, event: CalendarEve
 
     let accessToken = tokens.access_token;
     
-    // Check expiry
-    if (tokens.token_expires_at && new Date() >= new Date(tokens.token_expires_at.getTime() - 60000)) {
+    // Check expiry (driver may return Date or ISO string)
+    if (tokens.token_expires_at && new Date() >= new Date(new Date(tokens.token_expires_at).getTime() - 60000)) {
        const newToken = await refreshGoogleTokens(merchantId);
        if (!newToken) return { calEventId: null, calLink: null };
        accessToken = newToken;
@@ -140,13 +269,14 @@ export async function deleteCalendarEvent(merchantId: string, googleEventId: str
 
     let accessToken = tokens.access_token;
 
-    if (tokens.token_expires_at && new Date() >= new Date(tokens.token_expires_at.getTime() - 60000)) {
+    if (tokens.token_expires_at && new Date() >= new Date(new Date(tokens.token_expires_at).getTime() - 60000)) {
        const newToken = await refreshGoogleTokens(merchantId);
        if (!newToken) return false;
        accessToken = newToken;
     }
 
-    let res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${googleEventId}`, {
+    const encodedEventId = encodeURIComponent(googleEventId);
+    let res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodedEventId}`, {
       method: 'DELETE',
       headers: { 'Authorization': `Bearer ${accessToken}` },
     });
@@ -156,7 +286,7 @@ export async function deleteCalendarEvent(merchantId: string, googleEventId: str
       if (!newToken) return false;
       accessToken = newToken;
 
-      res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${googleEventId}`, {
+      res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodedEventId}`, {
         method: 'DELETE',
         headers: { 'Authorization': `Bearer ${accessToken}` },
       });
@@ -182,7 +312,7 @@ export async function checkFreeBusy(merchantId: string, timeMin: string, timeMax
 
     let accessToken = tokens.access_token;
 
-    if (tokens.token_expires_at && new Date() >= new Date(tokens.token_expires_at.getTime() - 60000)) {
+    if (tokens.token_expires_at && new Date() >= new Date(new Date(tokens.token_expires_at).getTime() - 60000)) {
        const newToken = await refreshGoogleTokens(merchantId);
        if (!newToken) return [];
        accessToken = newToken;

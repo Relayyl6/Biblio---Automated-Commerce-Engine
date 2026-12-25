@@ -131,11 +131,11 @@ export class OrderFulfillmentService {
 
     const order = orderRows[0];
     const logisticsApiKey =
-      (await sql<{ api_key: string }[]>`
-        SELECT api_key FROM merchant_integrations
-        WHERE merchant_id = ${merchantId}::uuid AND provider = ${courierPreference} AND is_active = true
+      (await sql<{ access_token: string }[]>`
+        SELECT access_token FROM merchant_integrations
+        WHERE merchant_id = ${merchantId}::uuid AND provider = ${courierPreference}
         LIMIT 1
-      `.then((r) => r[0]?.api_key).catch(() => null)) ||
+      `.then((r) => r[0]?.access_token).catch(() => null)) ||
       process.env.KWIK_API_KEY?.trim() ||
       process.env.SENDBOX_API_KEY?.trim();
 
@@ -199,15 +199,13 @@ export class OrderFulfillmentService {
     `.catch(() => []);
 
     let isVerified = false;
-    let confidence = 0.75;
+    let confidence = 0.0;
 
+    // SECURITY: NEVER mark an order paid/escrow_locked based on self-attested customer text/amount alone.
+    // Verification requires an authoritative match against confirmed webhook deposits in DB.
     if (ledgerMatch.length > 0) {
       isVerified = true;
       confidence = 1.0;
-    } else if (claimedAmount && extractedAmount === claimedAmount) {
-      // Amount matches customer claim
-      isVerified = true;
-      confidence = 0.85;
     }
 
     // Log receipt verification attempt
@@ -220,7 +218,7 @@ export class OrderFulfillmentService {
       )
     `.catch(() => {});
 
-    // If order provided and verified, transition payment status to paid/escrow_locked
+    // If order provided and authoritatively verified, transition payment status (tenant-scoped)
     if (orderId && isVerified) {
       await sql`
         UPDATE orders
@@ -228,6 +226,7 @@ export class OrderFulfillmentService {
             payment_reference = ${extractedReference},
             updated_at = now()
         WHERE id = ${orderId}::uuid
+          AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
       `;
     }
 
@@ -332,23 +331,34 @@ export class OrderFulfillmentService {
 
     const disputeId = `DSP-${Date.now().toString(36).toUpperCase()}`;
 
-    // Place escrow funds on dispute hold
-    await sql`
+    // Place escrow funds on dispute hold (tenant-scoped)
+    const updatedOrder = await sql`
       UPDATE orders
       SET payment_status = 'disputed',
           updated_at = now()
       WHERE id = ${orderId}::uuid
+        AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+      RETURNING id, total_amount
     `;
+    if (updatedOrder.length === 0) {
+      throw new Error(`Order ${orderId} not found or unauthorized for merchant ${merchantId}`);
+    }
 
-    // Record dispute in registry
+    // Record dispute in registry matching live schema (evidence_urls jsonb, refund_amount_ngn NOT NULL)
     await sql`
       INSERT INTO order_disputes (
-        dispute_id, order_id, merchant_id, customer_id, reason, evidence_url, status, created_at, updated_at
+        order_id, merchant_id, customer_id, reason, refund_amount_ngn, evidence_urls, status, created_at
       ) VALUES (
-        ${disputeId}, ${orderId}::uuid, ${merchantId}::uuid, ${customerId}, ${reason},
-        ${evidenceImageUrl || null}, 'under_review', now(), now()
+        ${orderId}::uuid,
+        ${merchantId}::uuid,
+        ${customerId},
+        ${reason},
+        ${Number(updatedOrder[0].total_amount || 0)},
+        ${jsonb(evidenceImageUrl ? [evidenceImageUrl] : [])},
+        'under_review',
+        now()
       )
-    `.catch(() => {});
+    `;
 
     logger.warn('[OrderFulfillmentService] Opened customer dispute and froze escrow', { disputeId, orderId });
 

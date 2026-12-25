@@ -31,6 +31,7 @@ import { executeTool, toolDefinitions, type ToolContext } from "./tools";
 import {
   computeAuthorizedRange,
   proposeBanditPrice,
+  scanForInjection,
   type MerchantPricingRules,
   type AuthorizedPriceRange,
   type CustomerTier,
@@ -106,32 +107,37 @@ export async function runNegotiatorTurn(turn: ConversationTurn): Promise<void> {
     return;
   }
 
+  // Best-effort Redis lock so Upstash 500k quota exhaustion never drops live customer turns
   const lockKey = `lock:negotiation:${turn.merchantId}:${turn.customerId}`;
   const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  const lockAcquired = await redis.set(lockKey, lockToken, "EX", LOCK_TTL_SECONDS, "NX");
-
-  if (!lockAcquired) {
-    logger.warn(`[negotiator] lock contention for merchant ${turn.merchantId} / customer ${turn.customerId} — dropping duplicate turn`);
-    return;
+  let acquiredRedisLock = false;
+  try {
+    const lockAcquired = await redis.set(lockKey, lockToken, "EX", LOCK_TTL_SECONDS, "NX");
+    if (!lockAcquired) {
+      logger.warn(`[negotiator] lock contention for merchant ${turn.merchantId} / customer ${turn.customerId} — dropping duplicate turn`);
+      return;
+    }
+    acquiredRedisLock = true;
+  } catch (lockErr: any) {
+    logger.warn(`[negotiator] Redis lock unavailable (${lockErr?.message}); continuing turn with PG state`);
   }
 
   try {
     await withTimeout(_runTurn(turn), TURN_TIMEOUT_MS);
   } catch (err) {
     logger.error(`[negotiator] turn failed for customer ${turn.customerId}:`, err);
-    // Guaranteed customer-facing fallback. A silent failure here is worse
-    // than an imperfect one — the customer is mid-negotiation and waiting.
     await safeEscalate(turn, `Unhandled error in negotiator turn: ${(err as Error).message}`);
   } finally {
-    // Safe owner-token Lua release so an expired lock can never delete another worker's lock
-    await redis
-      .eval(
-        `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`,
-        1,
-        lockKey,
-        lockToken,
-      )
-      .catch(() => {});
+    if (acquiredRedisLock) {
+      await redis
+        .eval(
+          `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`,
+          1,
+          lockKey,
+          lockToken,
+        )
+        .catch(() => {});
+    }
   }
 }
 
@@ -158,7 +164,93 @@ async function safeEscalate(turn: ConversationTurn, reason: string): Promise<voi
   }
 }
 
+function normalizeForInjectionScan(raw: string): string {
+  return raw.normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "");
+}
+
+function collectObjectStrings(val: unknown, out: string[], depth = 0): void {
+  if (depth > 3 || val == null) return;
+  if (typeof val === "string") {
+    if (val.trim()) out.push(val);
+  } else if (Array.isArray(val)) {
+    for (const item of val) collectObjectStrings(item, out, depth + 1);
+  } else if (typeof val === "object") {
+    for (const v of Object.values(val as Record<string, unknown>)) {
+      collectObjectStrings(v, out, depth + 1);
+    }
+  }
+}
+
+function scanInboundTurnForInjection(messages: ConversationTurn["messages"]): { match: string; source: string } | null {
+  const combinedTexts: string[] = [];
+  for (const m of messages || []) {
+    const c = m?.content as any;
+    if (!c) continue;
+    const candidates: Array<{ source: string; text: unknown }> = [];
+    if (c.type === "text") {
+      candidates.push({ source: "text", text: c.text });
+      if (c.quotedText) candidates.push({ source: "quotedText", text: c.quotedText });
+    } else if (c.type === "audio") {
+      candidates.push({ source: "audio_transcript", text: c.transcript });
+    } else if (c.type === "image") {
+      candidates.push({ source: "image_caption", text: c.caption });
+    } else if (c.type === "document") {
+      candidates.push({ source: "document_caption", text: c.caption });
+      candidates.push({ source: "document_filename", text: c.filename });
+    } else if (c.type === "interactive") {
+      const strs: string[] = [];
+      collectObjectStrings(c.payload, strs);
+      for (const s of strs) candidates.push({ source: "interactive", text: s });
+    } else if (c.type === "location") {
+      candidates.push({ source: "location", text: c.name });
+      candidates.push({ source: "location", text: c.address });
+    } else if (typeof c.text === "string") {
+      candidates.push({ source: "raw_text", text: c.text });
+    }
+    for (const cand of candidates) {
+      if (typeof cand.text === "string" && cand.text.trim()) {
+        const normalized = normalizeForInjectionScan(cand.text);
+        combinedTexts.push(normalized);
+        const hit = scanForInjection(normalized);
+        if (hit) return { match: hit, source: cand.source };
+      }
+    }
+  }
+  // Scan concatenated turn text to catch cross-message split injections
+  if (combinedTexts.length > 1) {
+    const hit = scanForInjection(combinedTexts.join(" "));
+    if (hit) return { match: hit, source: "multi_message_combined" };
+  }
+  return null;
+}
+
 async function _runTurn(turn: ConversationTurn): Promise<void> {
+  // ── BIBLO Flaw 3: Deterministic turn-entry injection scan BEFORE LLM sees raw bytes ──
+  const injectionHit = scanInboundTurnForInjection(turn.messages);
+  if (injectionHit) {
+    logger.warn("[negotiator] Prompt/pricing injection blocked at turn entry", {
+      merchantId: turn.merchantId,
+      customerId: turn.customerId,
+      source: injectionHit.source,
+      pattern: injectionHit.match,
+    });
+    void dataIntelligence.auditLog({
+      service: "ai-negotiator",
+      merchantId: turn.merchantId,
+      action: "prompt_injection_blocked",
+      metadata: {
+        customerId: turn.customerId,
+        source: injectionHit.source,
+        pattern: injectionHit.match,
+      },
+    }).catch(() => {});
+    await safeEscalate(
+      turn,
+      `Blocked suspected prompt/pricing injection in inbound ${injectionHit.source}: ${injectionHit.match}`,
+    );
+    return;
+  }
+
   // ── Show typing indicator immediately ──
   await setTypingIndicator(turn.customerId, turn.merchantId).catch(logger.warn);
 
@@ -794,8 +886,8 @@ function createFreshArc(turn: ConversationTurn): NegotiationArc {
 
 async function saveArc(arc: NegotiationArc): Promise<void> {
   const key = arcKey(arc.customerId, arc.merchantId);
-  // Redis: fast path (24h TTL)
-  await redis.setex(key, 60 * 60 * 24, JSON.stringify(arc));
+  // Redis: best-effort fast path (24h TTL) — never block durable Postgres write on Upstash quota error
+  await redis.setex(key, 60 * 60 * 24, JSON.stringify(arc)).catch(() => {});
 
   // #9 FIX: Persist to Postgres as durable backup so arcs survive beyond 24h
   await sql`
@@ -808,14 +900,16 @@ async function saveArc(arc: NegotiationArc): Promise<void> {
 
 async function loadOrCreateArc(turn: ConversationTurn): Promise<NegotiationArc> {
   const key = arcKey(turn.customerId, turn.merchantId);
-  const raw = await redis.get(key);
+  const raw = await redis.get(key).catch(() => null);
 
   if (raw) {
-    const existing = JSON.parse(raw) as NegotiationArc;
-    if (["close", "escalate", "abandoned"].includes(existing.stage)) {
-      return createFreshArc(turn);
-    }
-    return existing;
+    try {
+      const existing = JSON.parse(raw) as NegotiationArc;
+      if (["close", "escalate", "abandoned"].includes(existing.stage)) {
+        return createFreshArc(turn);
+      }
+      return existing;
+    } catch {}
   }
 
   // #9 FIX: Redis miss — fall back to Postgres for arcs older than 24h
@@ -827,8 +921,7 @@ async function loadOrCreateArc(turn: ConversationTurn): Promise<NegotiationArc> 
   if (pgRows[0]?.arc) {
     const existing = pgRows[0].arc;
     if (!["close", "escalate", "abandoned"].includes(existing.stage)) {
-      // Re-warm Redis cache
-      await redis.setex(key, 60 * 60 * 24, JSON.stringify(existing));
+      await redis.setex(key, 60 * 60 * 24, JSON.stringify(existing)).catch(() => {});
       return existing;
     }
   }

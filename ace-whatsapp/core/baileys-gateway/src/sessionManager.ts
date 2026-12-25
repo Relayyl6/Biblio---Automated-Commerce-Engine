@@ -70,6 +70,8 @@ async function acquireSessionLease(vendorId: string): Promise<boolean> {
   }
 }
 
+const localDedupeMap = new Map<string, number>();
+
 function startSessionHeartbeat(vendorId: string, merchantId?: string) {
   stopSessionHeartbeat(vendorId);
   const pulse = async () => {
@@ -82,8 +84,11 @@ function startSessionHeartbeat(vendorId: string, merchantId?: string) {
       state: sessions.has(vendorId) ? "connected" : "reconnecting",
       ts: Date.now(),
     });
-    await redis.set(leaseKey, WORKER_ID, "EX", SESSION_LEASE_TTL_SEC).catch(() => {});
-    await redis.set(hbKey, payload, "EX", HEARTBEAT_TTL_SEC).catch(() => {});
+    const shouldWriteRedis = !Boolean((await import("@ace/shared/clients.js")).isRedisQuotaExceeded?.());
+    if (shouldWriteRedis) {
+      await redis.set(leaseKey, WORKER_ID, "EX", SESSION_LEASE_TTL_SEC).catch(() => {});
+      await redis.set(hbKey, payload, "EX", HEARTBEAT_TTL_SEC).catch(() => {});
+    }
     await sql`
       UPDATE whatsapp_sessions
       SET state = 'connected', owner_worker_id = ${WORKER_ID},
@@ -519,11 +524,13 @@ export async function getOrCreateVendorByPhone(phoneNumber: string, merchantId?:
 
     await sql`
       INSERT INTO merchant_pricing_rules (
-        merchant_id, max_discount_pct, bundle_discount_pct, loyalty_discount_pct,
-        floor_margin_pct, bulk_threshold_units, payment_method_discounts, dynamic_pricing_enabled
+        merchant_id, max_discount_by_tier, max_bundle_value_add_by_tier, future_credit_cap_by_tier, updated_at
       ) VALUES (
-        ${targetMerchantId}, 0.20, 0.10, 0.15,
-        0.10, 3, '{"transfer": 0.05, "card": 0.0}'::jsonb, true
+        ${targetMerchantId}::uuid,
+        '{"new":0.05,"returning":0.15,"loyal":0.22,"vip":0.30}'::jsonb,
+        '{"new":0,"returning":0.10,"loyal":0.20,"vip":0.30}'::jsonb,
+        '{"new":0,"returning":1000,"loyal":2500,"vip":5000}'::jsonb,
+        NOW()
       )
       ON CONFLICT (merchant_id) DO NOTHING
     `;
@@ -1015,8 +1022,8 @@ export async function createSession(vendorId: string, isPairing = false): Promis
 
       // Vendor manual reply detection
       if (msg.key.fromMe) {
-        await redis.set(`presence:vendor:${vendorId}:chat:${remoteJid}`, "replied", "EX", 600);
-        await redis.set(`presence:vendor:${vendorId}:last_manual_reply`, Date.now().toString());
+        await redis.set(`presence:vendor:${vendorId}:chat:${remoteJid}`, "replied", "EX", 600).catch(() => {});
+        await redis.set(`presence:vendor:${vendorId}:last_manual_reply`, Date.now().toString()).catch(() => {});
         logger.info(
           { vendorId, remoteJid },
           "[SessionManager] Vendor manually replied in chat — Biblio silenced for 10 mins."
@@ -1030,9 +1037,24 @@ export async function createSession(vendorId: string, isPairing = false): Promis
           .catch(err => logger.warn({ err }, "[SessionManager] Failed to cache inbound message"));
       }
 
-      // Deduplicate — Baileys can re-deliver the same message ID on reconnect
+      // Deduplicate — Baileys can re-deliver the same message ID on reconnect (in-memory fallback if Redis quota exhausted)
       const dedupeKey = `idempotency:baileys:${msg.key.id}`;
-      const isNew = await redis.set(dedupeKey, "1", "EX", 60 * 60 * 24, "NX");
+      let isNew: unknown = null;
+      try {
+        isNew = await redis.set(dedupeKey, "1", "EX", 60 * 60 * 24, "NX");
+      } catch {
+        // Fall back to bounded in-memory dedupe set so inbound messages are never dropped when Upstash is at 500k
+        const memKey = msg.key.id || "";
+        const now = Date.now();
+        if (localDedupeMap.size > 5000) {
+          for (const [k, exp] of localDedupeMap) if (exp < now) localDedupeMap.delete(k);
+        }
+        const prevExp = localDedupeMap.get(memKey);
+        if (!prevExp || prevExp < now) {
+          localDedupeMap.set(memKey, now + 60 * 60 * 1000);
+          isNew = "OK";
+        }
+      }
       if (!isNew) {
         logger.debug({ msgId: msg.key.id }, "Duplicate Baileys message — skipping");
         continue;

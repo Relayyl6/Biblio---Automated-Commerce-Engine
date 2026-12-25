@@ -131,9 +131,16 @@ export const adminHandlers = {
       return ok ? `Win-back draft ${draftId} approved and queued for sending.` : `Failed to approve win-back draft ${draftId}.`;
     } else if (draftId.startsWith('d_')) {
       const cleanId = draftId.slice(2);
-      await sql`UPDATE dispatch_drafts SET status = 'approved' WHERE id = ${cleanId}::uuid AND merchant_id = ${merchantId}::uuid`;
-      const orderRows = await sql`SELECT order_id FROM dispatch_drafts WHERE id = ${cleanId}::uuid`;
-      const orderId = orderRows[0]?.order_id;
+      const updated = await sql<{ order_id: string | null }[]>`
+        UPDATE dispatch_drafts
+        SET status = 'approved'
+        WHERE id = ${cleanId}::uuid AND merchant_id = ${merchantId}::uuid
+        RETURNING order_id
+      `;
+      if (updated.length === 0) {
+        return `Dispatch draft ${draftId} not found or unauthorized.`;
+      }
+      const orderId = updated[0]?.order_id;
       if (orderId) {
         const { createQueue } = await import('@ace/shared/pgQueue.js');
         const queue = createQueue('logistics-dispatch');

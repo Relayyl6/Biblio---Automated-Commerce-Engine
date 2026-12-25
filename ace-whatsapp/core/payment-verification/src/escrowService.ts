@@ -24,6 +24,37 @@ import { ngnToKobo } from "./paymentService";
 import { buildEscrowRefundLegs, buildEscrowReleaseLegs, postLedgerJournal } from "./doubleEntryLedger";
 import { recordSagaForwardStep } from "./orderSaga";
 
+// Best-effort Redis lock helper so Upstash quota exhaustion never blocks escrow ops.
+// Postgres atomic status transitions (WHERE status IN (...)) are the primary correctness guard.
+async function tryAcquireEscrowLock(lockKey: string, ttlSec: number = 30): Promise<{ acquired: boolean; useRedis: boolean }> {
+  try {
+    const lock = await redis.set(lockKey, "1", "EX", ttlSec, "NX");
+    return { acquired: Boolean(lock), useRedis: Boolean(lock) };
+  } catch (err: any) {
+    logger.warn(`[Escrow] Redis lock unavailable (${err?.message}); falling back to Postgres atomic guard`);
+    return { acquired: true, useRedis: false };
+  }
+}
+
+async function releaseEscrowLock(lockKey: string, useRedis: boolean): Promise<void> {
+  if (!useRedis) return;
+  await redis.del(lockKey).catch(() => {});
+}
+
+let escrowCompletedColsEnsured: Promise<void> | null = null;
+function ensureEscrowCompletedColumns(): Promise<void> {
+  if (!escrowCompletedColsEnsured) {
+    escrowCompletedColsEnsured = (async () => {
+      await sql`ALTER TABLE escrow_accounts ADD COLUMN IF NOT EXISTS transfer_completed_at TIMESTAMPTZ`;
+      await sql`ALTER TABLE escrow_accounts ADD COLUMN IF NOT EXISTS refund_completed_at TIMESTAMPTZ`;
+    })().catch((err) => {
+      escrowCompletedColsEnsured = null;
+      throw err;
+    });
+  }
+  return escrowCompletedColsEnsured;
+}
+
 export type EscrowStatus =
   | "held"
   | "releasing"
@@ -141,8 +172,8 @@ export async function releaseEscrow(
   options?: { triggeredBy?: string; amount?: number }
 ): Promise<EscrowResult> {
   const lockKey = `lock:escrow_release:${orderId}`;
-  const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
-  if (!lock) {
+  const lockState = await tryAcquireEscrowLock(lockKey, 30);
+  if (!lockState.acquired) {
     return { success: false, error: "Concurrent escrow release in progress" };
   }
 
@@ -183,7 +214,8 @@ export async function releaseEscrow(
     const payoutAmount = Math.round((options?.amount ?? heldAmount) * 100) / 100;
     if (!Number.isFinite(payoutAmount) || payoutAmount <= 0 || payoutAmount > heldAmount + 0.01) {
       await sql`
-        UPDATE escrow_accounts SET status = ${escrow.status}, updated_at = NOW() WHERE id = ${escrow.id}
+        UPDATE escrow_accounts SET status = ${escrow.status}, updated_at = NOW()
+        WHERE id = ${escrow.id} AND status = 'releasing'
       `;
       return {
         success: false,
@@ -199,7 +231,8 @@ export async function releaseEscrow(
       const orderStateStatus = orderRows[0]?.status_text;
       if (orderStateStatus !== "delivered" && orderStateStatus !== "ready_for_pickup") {
         await sql`
-          UPDATE escrow_accounts SET status = ${escrow.status}, updated_at = NOW() WHERE id = ${escrow.id}
+          UPDATE escrow_accounts SET status = ${escrow.status}, updated_at = NOW()
+          WHERE id = ${escrow.id} AND status = 'releasing'
         `;
         return {
           success: false,
@@ -252,7 +285,7 @@ export async function releaseEscrow(
           await sql`
             UPDATE escrow_accounts
             SET status = ${priorStatus}, updated_at = NOW()
-            WHERE id = ${escrow.id}
+            WHERE id = ${escrow.id} AND status = 'releasing'
           `;
           return { success: false, error: `Transfer API failed: ${errText}` };
         }
@@ -264,7 +297,7 @@ export async function releaseEscrow(
         await sql`
           UPDATE escrow_accounts
           SET status = ${priorStatus}, updated_at = NOW()
-          WHERE id = ${escrow.id}
+          WHERE id = ${escrow.id} AND status = 'releasing'
         `;
         return { success: false, error: `Transfer network error: ${err.message}` };
       }
@@ -312,7 +345,7 @@ export async function releaseEscrow(
 
     return { success: true, status: "released", escrowId: escrow.id, amount: payoutAmount };
   } finally {
-    await redis.del(lockKey);
+    await releaseEscrowLock(lockKey, lockState.useRedis);
   }
 }
 
@@ -327,8 +360,8 @@ export async function raiseDispute(
   raisedBy: string
 ): Promise<EscrowResult> {
   const lockKey = `lock:escrow_dispute:${orderId}`;
-  const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
-  if (!lock) return { success: false, error: "Dispute operation in progress" };
+  const lockState = await tryAcquireEscrowLock(lockKey, 30);
+  if (!lockState.acquired) return { success: false, error: "Dispute operation in progress" };
 
   try {
     const rows = await sql<EscrowRecord[]>`
@@ -369,7 +402,7 @@ export async function raiseDispute(
 
     return { success: true, status: "disputed", escrowId: escrow.id, amount: Number(escrow.amount) };
   } finally {
-    await redis.del(lockKey);
+    await releaseEscrowLock(lockKey, lockState.useRedis);
   }
 }
 
@@ -385,16 +418,19 @@ export async function resolveDispute(
   splitOptions?: { merchantAmountNgn: number; customerAmountNgn: number }
 ): Promise<EscrowResult> {
   const lockKey = `lock:escrow_dispute_resolution:${orderId}`;
-  const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
-  if (!lock) return { success: false, error: "Dispute resolution already in progress" };
+  const lockState = await tryAcquireEscrowLock(lockKey, 30);
+  if (!lockState.acquired) return { success: false, error: "Dispute resolution already in progress" };
 
   try {
-    const rows = await sql<EscrowRecord[]>`
+    await ensureEscrowCompletedColumns().catch(() => {});
+    const rows = await sql<(EscrowRecord & { transfer_completed_at?: string | null; refund_completed_at?: string | null })[]>`
       SELECT * FROM escrow_accounts WHERE order_id = ${orderId} LIMIT 1
     `;
     const escrow = rows[0];
     if (!escrow) return { success: false, error: "No escrow found for order" };
-    if (escrow.status !== "disputed") {
+    // Allow resuming split resolution if a previous split attempt partially completed in 'releasing'
+    const canResumeSplit = resolution === "split" && escrow.status === "releasing";
+    if (escrow.status !== "disputed" && !canResumeSplit) {
       return { success: false, error: `Escrow is not in disputed state (Current: ${escrow.status})` };
     }
 
@@ -409,32 +445,98 @@ export async function resolveDispute(
     if (resolution === "split") {
       if (!splitOptions) return { success: false, error: "Missing split amounts" };
       const { merchantAmountNgn, customerAmountNgn } = splitOptions;
-      if (typeof merchantAmountNgn !== "number" || typeof customerAmountNgn !== "number") {
-        return { success: false, error: "Invalid split amounts: numbers required" };
+      if (
+        typeof merchantAmountNgn !== "number" ||
+        typeof customerAmountNgn !== "number" ||
+        !Number.isFinite(merchantAmountNgn) ||
+        !Number.isFinite(customerAmountNgn)
+      ) {
+        return { success: false, error: "Invalid split amounts: finite numbers required" };
       }
       if (merchantAmountNgn < 0 || customerAmountNgn < 0) {
         return { success: false, error: "Split amounts cannot be negative" };
       }
-      if (merchantAmountNgn === 0 && customerAmountNgn === 0) {
+
+      const merchantKobo = ngnBoundaryToKoboInt(merchantAmountNgn);
+      const customerKobo = ngnBoundaryToKoboInt(customerAmountNgn);
+      const totalAmount = Number(escrow.amount);
+      const totalKobo = ngnBoundaryToKoboInt(totalAmount);
+
+      if (merchantKobo === 0 && customerKobo === 0) {
         return { success: false, error: "Total split amount must be greater than zero" };
       }
+      if (merchantKobo + customerKobo !== totalKobo) {
+        return {
+          success: false,
+          error: `Split amounts (₦${(merchantKobo + customerKobo) / 100}) must equal total escrow held balance (₦${totalKobo / 100}) so no funds are stranded`,
+        };
+      }
 
-      const totalAmount = Number(escrow.amount);
-      if (merchantAmountNgn + customerAmountNgn > totalAmount + 0.01) {
-        return { success: false, error: "Split amounts exceed total escrow held balance" };
+      // Atomic state claim BEFORE any external Paystack transfer/refund (prevents concurrent double-payout;
+      // allows explicit resume only when already in 'releasing' from a prior partial split attempt).
+      const claimedRows = escrow.status === "releasing"
+        ? [escrow]
+        : await sql<EscrowRecord[]>`
+            UPDATE escrow_accounts
+            SET status = 'releasing', updated_at = NOW()
+            WHERE id = ${escrow.id} AND status = 'disputed'
+            RETURNING *
+          `;
+      if (claimedRows.length === 0) {
+        return { success: false, error: "Escrow split resolution already claimed or status changed" };
       }
 
       const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY;
-      const splitTransferRef = escrow.transfer_reference || `escrow_split_rel_${escrow.id}`;
-      const splitRefundRef = escrow.refund_reference || `escrow_split_ref_${escrow.id}`;
+      const splitTransferRef = `escrow_split_rel_${escrow.id}`;
+      const splitRefundRef = `escrow_split_ref_${escrow.id}`;
+      let merchantTransferCompleted = Boolean(escrow.transfer_completed_at);
+      let customerRefundCompleted = Boolean(escrow.refund_completed_at);
 
-      // 1. Partial payout to merchant (skip if transfer_reference already persisted as completed)
-      if (merchantAmountNgn > 0 && paystackSecretKey && !escrow.transfer_reference) {
-        const merchantRows = await sql<{ paystack_recipient_code: string }[]>`
-          SELECT paystack_recipient_code FROM merchants WHERE id = ${escrow.merchant_id} LIMIT 1
-        `;
-        const recipientCode = merchantRows[0]?.paystack_recipient_code;
-        if (recipientCode && !recipientCode.includes("your_")) {
+      // Helper to post ledger journals immediately upon leg completion
+      const postSplitMerchantLedger = async () => {
+        if (merchantKobo <= 0) return;
+        await postLedgerJournal({
+          orderId,
+          currency: "NGN",
+          idempotencyKey: `split_release:${orderId}:${splitTransferRef}`,
+          description: `Dispute split partial release to merchant for order ${orderId}`,
+          legs: buildEscrowReleaseLegs({
+            merchantId: escrow.merchant_id,
+            grossHeldKobo: merchantKobo,
+            platformFeeKobo: 0,
+            logisticsFeeKobo: 0,
+          }),
+          metadata: { splitTransferRef, totalKobo, merchantKobo, customerKobo },
+        }).catch((err) => logger.warn(`[Escrow] Split release ledger warning for ${orderId}:`, err));
+      };
+      const postSplitCustomerLedger = async () => {
+        if (customerKobo <= 0) return;
+        await postLedgerJournal({
+          orderId,
+          currency: "NGN",
+          idempotencyKey: `split_refund:${orderId}:${splitRefundRef}`,
+          description: `Dispute split partial refund to customer for order ${orderId}`,
+          legs: buildEscrowRefundLegs({
+            merchantId: escrow.merchant_id,
+            refundKobo: customerKobo,
+          }),
+          metadata: { splitRefundRef, totalKobo, merchantKobo, customerKobo },
+        }).catch((err) => logger.warn(`[Escrow] Split refund ledger warning for ${orderId}:`, err));
+      };
+
+      // 1. Partial payout to merchant (only skip if transfer_completed_at is actually recorded)
+      if (merchantKobo > 0 && !merchantTransferCompleted) {
+        if (paystackSecretKey) {
+          const merchantRows = await sql<{ paystack_recipient_code: string }[]>`
+            SELECT paystack_recipient_code FROM merchants WHERE id = ${escrow.merchant_id} LIMIT 1
+          `;
+          const recipientCode = merchantRows[0]?.paystack_recipient_code;
+          if (!recipientCode || recipientCode.includes("your_")) {
+            if (!customerRefundCompleted) {
+              await sql`UPDATE escrow_accounts SET status = 'disputed', updated_at = NOW() WHERE id = ${escrow.id} AND status = 'releasing'`.catch(() => {});
+            }
+            return { success: false, error: "Merchant payout recipient code is missing — cannot execute live split payout" };
+          }
           try {
             const transferRes = await fetch("https://api.paystack.co/transfer", {
               method: "POST",
@@ -444,7 +546,7 @@ export async function resolveDispute(
               },
               body: JSON.stringify({
                 source: "balance",
-                amount: ngnToKobo(merchantAmountNgn),
+                amount: merchantKobo,
                 recipient: recipientCode,
                 reference: splitTransferRef,
                 reason: `Biblio Dispute Partial Settlement #${orderId}`,
@@ -454,25 +556,41 @@ export async function resolveDispute(
             if (!transferRes.ok) {
               const errText = await transferRes.text();
               logger.error(`[Escrow] Partial split transfer to merchant rejected (${transferRes.status}): ${errText}`);
+              if (!customerRefundCompleted) {
+                await sql`UPDATE escrow_accounts SET status = 'disputed', updated_at = NOW() WHERE id = ${escrow.id} AND status = 'releasing'`.catch(() => {});
+              }
               return { success: false, error: `Merchant split payout failed: ${errText}` };
             }
-            await sql`
-              UPDATE escrow_accounts SET transfer_reference = ${splitTransferRef}, updated_at = NOW() WHERE id = ${escrow.id}
-            `;
           } catch (err: any) {
             logger.error(`[Escrow] Network error in merchant split payout:`, err);
+            if (!customerRefundCompleted) {
+              await sql`UPDATE escrow_accounts SET status = 'disputed', updated_at = NOW() WHERE id = ${escrow.id} AND status = 'releasing'`.catch(() => {});
+            }
             return { success: false, error: `Merchant split payout network error: ${err.message}` };
           }
         }
+        await sql`
+          UPDATE escrow_accounts
+          SET transfer_reference = ${splitTransferRef}, transfer_completed_at = NOW(), updated_at = NOW()
+          WHERE id = ${escrow.id}
+        `;
+        merchantTransferCompleted = true;
+        await postSplitMerchantLedger();
       }
 
       // 2. Partial refund to customer
-      if (customerAmountNgn > 0 && paystackSecretKey && !escrow.refund_reference) {
-        const txRows = await sql<{ provider_ref: string }[]>`
-          SELECT provider_ref FROM transactions WHERE order_id = ${orderId} LIMIT 1
-        `;
-        const providerRef = txRows[0]?.provider_ref;
-        if (providerRef) {
+      if (customerKobo > 0 && !customerRefundCompleted) {
+        if (paystackSecretKey) {
+          const txRows = await sql<{ provider_ref: string }[]>`
+            SELECT provider_ref FROM transactions WHERE order_id = ${orderId} LIMIT 1
+          `;
+          const providerRef = txRows[0]?.provider_ref;
+          if (!providerRef) {
+            if (!merchantTransferCompleted) {
+              await sql`UPDATE escrow_accounts SET status = 'disputed', updated_at = NOW() WHERE id = ${escrow.id} AND status = 'releasing'`.catch(() => {});
+            }
+            return { success: false, error: "Original transaction reference missing — cannot execute live split refund" };
+          }
           try {
             const refRes = await fetch("https://api.paystack.co/refund", {
               method: "POST",
@@ -482,7 +600,7 @@ export async function resolveDispute(
               },
               body: JSON.stringify({
                 transaction: providerRef,
-                amount: ngnToKobo(customerAmountNgn),
+                amount: customerKobo,
                 merchant_note: `Dispute Split Partial Refund for Order #${orderId} [${splitRefundRef}]`,
               }),
               signal: AbortSignal.timeout(8000),
@@ -490,23 +608,33 @@ export async function resolveDispute(
             if (!refRes.ok) {
               const errText = await refRes.text();
               logger.error(`[Escrow] Customer split refund rejected (${refRes.status}): ${errText}`);
+              if (!merchantTransferCompleted) {
+                await sql`UPDATE escrow_accounts SET status = 'disputed', updated_at = NOW() WHERE id = ${escrow.id} AND status = 'releasing'`.catch(() => {});
+              }
               return { success: false, error: `Customer split refund failed: ${errText}` };
             }
-            await sql`
-              UPDATE escrow_accounts SET refund_reference = ${splitRefundRef}, updated_at = NOW() WHERE id = ${escrow.id}
-            `;
           } catch (err: any) {
             logger.error(`[Escrow] Customer split refund network error:`, err);
+            if (!merchantTransferCompleted) {
+              await sql`UPDATE escrow_accounts SET status = 'disputed', updated_at = NOW() WHERE id = ${escrow.id} AND status = 'releasing'`.catch(() => {});
+            }
             return { success: false, error: `Customer split refund network error: ${err.message}` };
           }
         }
+        await sql`
+          UPDATE escrow_accounts
+          SET refund_reference = ${splitRefundRef}, refund_completed_at = NOW(), updated_at = NOW()
+          WHERE id = ${escrow.id}
+        `;
+        customerRefundCompleted = true;
+        await postSplitCustomerLedger();
       }
 
-      // Atomic update to partially_released
+      // Final atomic transition: releasing -> partially_released
       await sql`
         UPDATE escrow_accounts
-        SET status = 'partially_released', updated_at = NOW()
-        WHERE id = ${escrow.id} AND status = 'disputed'
+        SET status = 'partially_released', released_at = NOW(), updated_at = NOW()
+        WHERE id = ${escrow.id} AND status = 'releasing'
       `;
 
       logger.log(`[Escrow] Dispute resolved with split for order ${orderId}: Merchant: ₦${merchantAmountNgn}, Customer: ₦${customerAmountNgn}`);
@@ -523,7 +651,7 @@ export async function resolveDispute(
 
     return { success: false, error: "Unknown dispute resolution" };
   } finally {
-    await redis.del(lockKey);
+    await releaseEscrowLock(lockKey, lockState.useRedis);
   }
 }
 
@@ -537,8 +665,8 @@ export async function refundEscrow(
   reason: string = "order_cancelled"
 ): Promise<EscrowResult> {
   const lockKey = `lock:escrow_refund:${orderId}`;
-  const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
-  if (!lock) return { success: false, error: "Concurrent refund in progress" };
+  const lockState = await tryAcquireEscrowLock(lockKey, 30);
+  if (!lockState.acquired) return { success: false, error: "Concurrent refund in progress" };
 
   try {
     const rows = await sql<EscrowRecord[]>`
@@ -624,7 +752,7 @@ export async function refundEscrow(
         await sql`
           UPDATE escrow_accounts
           SET status = ${priorStatus}, updated_at = NOW()
-          WHERE id = ${escrow.id}
+          WHERE id = ${escrow.id} AND status = 'releasing'
         `;
         return { success: false, error: `Refund network error: ${err.message}` };
       }
@@ -681,7 +809,7 @@ export async function refundEscrow(
 
     return { success: true, status: "refunded", escrowId: escrow.id, amount: refundAmount };
   } finally {
-    await redis.del(lockKey);
+    await releaseEscrowLock(lockKey, lockState.useRedis);
   }
 }
 

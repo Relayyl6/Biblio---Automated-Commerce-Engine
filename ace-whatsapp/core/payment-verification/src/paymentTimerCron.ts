@@ -72,11 +72,17 @@ export async function checkExpiredPayments() {
     `;
 
     for (const order of rows) {
-      // UNIFIED LOCK: Matches lock:payment:${orderId} in handlePayment to prevent race conditions
-      // where customer pays at the exact moment the timer expires.
+      // UNIFIED LOCK: Matches lock:payment:${orderId} in handlePayment (best-effort if Redis quota exhausted;
+      // Postgres atomic UPDATE ... WHERE state->>'status' = 'awaiting_payment' guards cancellation).
       const lockKey = `lock:payment:${order.id}`;
-      const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
-      if (!lock) continue;
+      let acquiredRedisLock = false;
+      try {
+        const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
+        if (!lock) continue;
+        acquiredRedisLock = true;
+      } catch (lockErr: any) {
+        logger.warn(`[payment-timer] Redis lock unavailable (${lockErr?.message}); continuing with PG atomic guard`);
+      }
 
       try {
         // Re-verify current state under the lock to prevent acting on stale data
@@ -89,20 +95,28 @@ export async function checkExpiredPayments() {
         }
 
         const reminderKey = `order_reminded:${order.id}`;
-        const alreadyReminded = await redis.get(reminderKey);
+        const alreadyReminded =
+          Boolean((currentState as any).reminderSentAt) ||
+          Boolean(await redis.get(reminderKey).catch(() => null));
 
         const explicitExpiresAt = (currentState as any).expiresAt;
         const isExpiredByTimestamp = explicitExpiresAt && nowMs > explicitExpiresAt;
         const isOlderThan60 = new Date(order.updated_at || order.created_at || 0).getTime() < (nowMs - 60 * 60 * 1000);
 
         if (!alreadyReminded && !isExpiredByTimestamp) {
-          // Send reminder
+          // Persist reminderSentAt in Postgres BEFORE/after send so Redis quota loss never sends duplicate reminders
+          const remState = { ...currentState, reminderSentAt: Date.now() };
+          await sql`
+            UPDATE orders SET state = ${jsonb(remState)}, updated_at = NOW()
+            WHERE id = ${order.id} AND state->>'status' = 'awaiting_payment'
+          `.catch(() => {});
+
           await sendCustomerMessage({
             toPhone: order.customer_id,
             text: "Hello! We noticed your payment for the order hasn't been completed yet. Please send the transfer so we can fulfill your order! 🙏"
           }, order.phone_number_id, order.merchant_id);
-          
-          await redis.set(reminderKey, "1", "EX", 60 * 60 * 24);
+
+          await redis.set(reminderKey, "1", "EX", 60 * 60 * 24).catch(() => {});
           logger.log(`[payment-timer] Sent payment reminder for order ${order.id}`);
         } else if (alreadyReminded || isExpiredByTimestamp) {
           if (isOlderThan60 || isExpiredByTimestamp) {
@@ -160,7 +174,9 @@ export async function checkExpiredPayments() {
       } catch (orderErr) {
         logger.error(`[payment-timer] Error processing order ${order.id}:`, orderErr);
       } finally {
-        await redis.del(lockKey);
+        if (acquiredRedisLock) {
+          await redis.del(lockKey).catch(() => {});
+        }
       }
     }
   } catch (err) {

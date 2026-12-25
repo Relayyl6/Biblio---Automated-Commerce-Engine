@@ -645,10 +645,17 @@ export async function sendApprovedLeadReply(params: {
   // Dispatch real email via configured provider (Brevo -> Mailjet -> SMTP)
   let dispatchResult: { sent: boolean; provider: string; messageId?: string; error?: string };
   if (lead.primary_channel === "email" && targetEmail) {
+    const escapedHtml = finalBody
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/\n/g, "<br/>");
     dispatchResult = await dispatchTransactionalOrCampaignEmail({
       to: targetEmail,
       subject: params.subject.slice(0, 240),
       text: finalBody,
+      html: `<div style="font-family:Inter,Arial,sans-serif;line-height:1.5;color:#111827">${escapedHtml}</div>`,
+      kind: "service",
     });
   } else {
     dispatchResult = {

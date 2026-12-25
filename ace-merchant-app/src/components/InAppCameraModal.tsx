@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useId } from 'react';
 import {
   View,
   Text,
@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { CameraView, CameraType, FlashMode, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
+import Svg, { Defs, LinearGradient as SvgLinearGradient, Rect, Stop } from 'react-native-svg';
 import { safeHaptics } from '../utils/sanitizers';
 import { useKeyboardBottomInset } from '../hooks/useKeyboardBottomInset';
 import {
@@ -103,6 +104,8 @@ export default function InAppCameraModal({
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView | null>(null);
 
+  const rawScrimId = useId().replace(/[^a-zA-Z0-9]/g, '') || 'cam';
+  const scrimGradId = `camBottomScrim-${rawScrimId}`;
   const [facing, setFacing] = useState<CameraType>('back');
   const [flash, setFlash] = useState<FlashMode>('off');
   const [category, setCategory] = useState<AttachmentType>(initialCategory);
@@ -150,9 +153,18 @@ export default function InAppCameraModal({
       });
 
       if (photo && photo.uri) {
+        let base64 = photo.base64 || '';
+        if (!base64) {
+          try {
+            const FS = require('expo-file-system/legacy');
+            if (FS?.readAsStringAsync) {
+              base64 = await FS.readAsStringAsync(photo.uri, { encoding: FS.EncodingType?.Base64 ?? 'base64' });
+            }
+          } catch {}
+        }
         setCapturedPhoto({
           uri: photo.uri,
-          base64: photo.base64 || '',
+          base64,
         });
       }
     } catch (err) {
@@ -176,9 +188,19 @@ export default function InAppCameraModal({
       });
 
       if (!result.canceled && result.assets?.[0]?.uri) {
+        const asset = result.assets[0];
+        let base64 = asset.base64 || '';
+        if (!base64) {
+          try {
+            const FS = require('expo-file-system/legacy');
+            if (FS?.readAsStringAsync) {
+              base64 = await FS.readAsStringAsync(asset.uri, { encoding: FS.EncodingType?.Base64 ?? 'base64' });
+            }
+          } catch {}
+        }
         setCapturedPhoto({
-          uri: result.assets[0].uri,
-          base64: result.assets[0].base64 || '',
+          uri: asset.uri,
+          base64,
         });
       }
     } catch (err) {
@@ -465,8 +487,20 @@ export default function InAppCameraModal({
               </View>
             </View>
 
-            {/* Bottom Controls Bar */}
-            <View className="pb-12 pt-6 px-8 flex-row items-center justify-between bg-gradient-to-t from-black/90 via-black/60 to-transparent">
+            {/* Bottom Controls Bar with native SVG gradient scrim (RN ignores CSS bg-gradient-to-t) */}
+            <View className="relative pb-12 pt-10 px-8 flex-row items-center justify-between overflow-hidden">
+              <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+                <Svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">
+                  <Defs>
+                    <SvgLinearGradient id={scrimGradId} x1="0" y1="0" x2="0" y2="1">
+                      <Stop offset="0%" stopColor="#000000" stopOpacity="0" />
+                      <Stop offset="45%" stopColor="#000000" stopOpacity="0.62" />
+                      <Stop offset="100%" stopColor="#000000" stopOpacity="0.92" />
+                    </SvgLinearGradient>
+                  </Defs>
+                  <Rect x="0" y="0" width="100" height="100" fill={`url(#${scrimGradId})`} />
+                </Svg>
+              </View>
               {/* Photo Library Picker */}
               <Pressable
                 onPress={handlePickFromLibrary}

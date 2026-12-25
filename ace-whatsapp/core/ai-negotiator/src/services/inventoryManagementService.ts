@@ -155,22 +155,35 @@ export class InventoryManagementService {
     const p = product[0];
     const poNumber = `PO-${Date.now().toString(36).toUpperCase()}-${sku.slice(0, 4).toUpperCase()}`;
 
-    // Find supplier
+    // Find supplier (schema uses tenant_id + deleted_at + display_name/legal_name)
     let supplier: any = null;
     if (supplierId) {
       const supRows = await sql`
-        SELECT * FROM suppliers WHERE id = ${supplierId}::uuid AND merchant_id = ${merchantId}::uuid LIMIT 1
+        SELECT * FROM suppliers
+        WHERE id = ${supplierId}::uuid AND tenant_id = ${merchantId}::uuid AND deleted_at IS NULL
+        LIMIT 1
       `.catch(() => []);
       supplier = supRows[0];
     } else {
       const supRows = await sql`
-        SELECT * FROM suppliers WHERE merchant_id = ${merchantId}::uuid ORDER BY created_at ASC LIMIT 1
+        SELECT * FROM suppliers
+        WHERE tenant_id = ${merchantId}::uuid AND deleted_at IS NULL
+        ORDER BY created_at ASC
+        LIMIT 1
       `.catch(() => []);
       supplier = supRows[0];
     }
 
-    const supplierPhone = supplier?.phone || supplier?.whatsapp_phone || '+2348000000000';
-    const supplierName = supplier?.name || 'Authorized Supplier';
+    const supplierPhone =
+      supplier?.phone ||
+      supplier?.metadata?.contact_phone ||
+      supplier?.metadata?.channelId ||
+      "";
+    const supplierName =
+      supplier?.display_name ||
+      supplier?.legal_name ||
+      supplier?.metadata?.name ||
+      "Authorized Supplier";
 
     const poMessage = `Hello ${supplierName},\n\nOfficial Purchase Order from ${merchantId}:\n` +
       `PO Ref: ${poNumber}\n` +

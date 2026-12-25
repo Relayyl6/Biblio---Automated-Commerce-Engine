@@ -45,13 +45,17 @@ export class PostgresToneGuideStore implements ToneGuideStore {
 
   async rollback(operatorId: string, toVersionId: string): Promise<void> {
     await sql.begin(async (tx) => {
-      await tx`UPDATE tone_guides SET is_active = false WHERE operator_id = ${operatorId}`;
-      await tx`UPDATE tone_guides SET is_active = true WHERE id = ${toVersionId}`;
-      
-      const rows = await tx<any[]>`SELECT sections FROM tone_guides WHERE id = ${toVersionId}`;
-      if (rows.length > 0) {
-        await tx`UPDATE merchants SET tone_guide = ${JSON.stringify(rows[0].sections)} WHERE id = ${operatorId}`;
+      const targetRows = await tx<any[]>`
+        SELECT sections FROM tone_guides
+        WHERE id = ${toVersionId} AND operator_id = ${operatorId}
+        LIMIT 1
+      `;
+      if (targetRows.length === 0) {
+        throw new Error("Tone guide version not found or unauthorized");
       }
+      await tx`UPDATE tone_guides SET is_active = false WHERE operator_id = ${operatorId}`;
+      await tx`UPDATE tone_guides SET is_active = true WHERE id = ${toVersionId} AND operator_id = ${operatorId}`;
+      await tx`UPDATE merchants SET tone_guide = ${JSON.stringify(targetRows[0].sections)} WHERE id = ${operatorId}`;
     });
   }
 

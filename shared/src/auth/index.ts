@@ -131,7 +131,7 @@ export class SharedAuthEngine {
         (path.startsWith('/auth/') && path !== '/auth/merchant/finish-profile') ||
         path.startsWith('/admin-api/') ||
         path.startsWith('/legal/') ||
-        path.startsWith('/oauth/') ||
+        path === '/oauth/google/callback' ||
         path.startsWith('/media/') ||
         path === '/webhooks/email/inbound' ||
         path === '/voice/callback';

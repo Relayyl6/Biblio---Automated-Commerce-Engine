@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { sql } from '@ace/shared/clients.js';
 import { InventoryItem, Supplier, RestockDraft } from './types.js';
 import P from 'pino';
@@ -20,6 +21,8 @@ export class SupplierPinger {
         SELECT id, tenant_id, display_name, legal_name, phone, email, metadata
         FROM suppliers
         WHERE id = ${item.supplierId}::uuid
+          AND tenant_id = ${item.merchantId}::uuid
+          AND deleted_at IS NULL
       `;
 
       if (supplierRows.length === 0) {
@@ -36,7 +39,7 @@ export class SupplierPinger {
       
       const messageDraft = `Hello ${supplierName},\n\nWe need to place a restock order for:\n\nItem: ${item.name} (SKU: ${item.sku})\nQuantity: ${proposedQuantity} units\n\nPlease confirm availability and invoice us. Thank you.`;
 
-      const draftId = `rst_${Date.now()}`;
+      const draftId = `rst_${crypto.randomUUID()}`;
 
       await sql`
         INSERT INTO restock_drafts (id, merchant_id, supplier_id, inventory_item_id, proposed_quantity, message_draft, status, created_at)

@@ -695,24 +695,44 @@ export function BeanMascot({
     ],
   }));
 
-  const makeSparkStyle = (sx: number, sy: number, sc: typeof sp1Scale, op: typeof sp1Op) => {
-    const cx = (sx - 100) * k;
-    const cy = (sy - 100) * k;
-    return useAnimatedStyle(() => ({
-      opacity: op.value,
-      transform: [
-        { translateX: cx },
-        { translateY: cy },
-        { scale: sc.value },
-        { translateX: -cx },
-        { translateY: -cy },
-      ],
-    }));
-  };
+  const sp1Cx = (46 - 100) * k;
+  const sp1Cy = (42 - 100) * k;
+  const sp1Style = useAnimatedStyle(() => ({
+    opacity: sp1Op.value,
+    transform: [
+      { translateX: sp1Cx },
+      { translateY: sp1Cy },
+      { scale: sp1Scale.value },
+      { translateX: -sp1Cx },
+      { translateY: -sp1Cy },
+    ],
+  }));
 
-  const sp1Style = makeSparkStyle(46, 42, sp1Scale, sp1Op);
-  const sp2Style = makeSparkStyle(100, 14, sp2Scale, sp2Op);
-  const sp3Style = makeSparkStyle(156, 42, sp3Scale, sp3Op);
+  const sp2Cx = (100 - 100) * k;
+  const sp2Cy = (14 - 100) * k;
+  const sp2Style = useAnimatedStyle(() => ({
+    opacity: sp2Op.value,
+    transform: [
+      { translateX: sp2Cx },
+      { translateY: sp2Cy },
+      { scale: sp2Scale.value },
+      { translateX: -sp2Cx },
+      { translateY: -sp2Cy },
+    ],
+  }));
+
+  const sp3Cx = (156 - 100) * k;
+  const sp3Cy = (42 - 100) * k;
+  const sp3Style = useAnimatedStyle(() => ({
+    opacity: sp3Op.value,
+    transform: [
+      { translateX: sp3Cx },
+      { translateY: sp3Cy },
+      { scale: sp3Scale.value },
+      { translateX: -sp3Cx },
+      { translateY: -sp3Cy },
+    ],
+  }));
 
   const hasProp = (p: PropKind) => cfg.props.includes(p);
   const webOverflow = Platform.OS === 'web' ? ({ overflow: 'visible' } as any) : undefined;

@@ -81,9 +81,13 @@ async function resolveAccessToken(merchantId: string): Promise<string> {
 
 async function isWithinSessionWindow(merchantId: string, customerPhone: string): Promise<boolean> {
   const windowKey = `conv:${merchantId}:${customerPhone}:window`;
-  const expiresAtRaw = await redis.get(windowKey);
-  if (!expiresAtRaw) return false; // no record — treat as expired/never-opened, safest default
-  return Number(expiresAtRaw) > Date.now();
+  try {
+    const expiresAtRaw = await redis.get(windowKey);
+    if (!expiresAtRaw) return false; // no record — treat as expired/never-opened, safest default
+    return Number(expiresAtRaw) > Date.now();
+  } catch {
+    return false;
+  }
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────────

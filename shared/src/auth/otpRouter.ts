@@ -23,7 +23,7 @@ export interface OtpDispatchRequest {
   phone?: string;
   email?: string;
   code: string;
-  preferredChannel?: OtpChannel | "baileys";
+  preferredChannel?: OtpChannel | "baileys" | "sms";
   hasWhatsApp?: boolean;
   dailySmsSpendNgn?: number;
   dailySmsCapNgn?: number;

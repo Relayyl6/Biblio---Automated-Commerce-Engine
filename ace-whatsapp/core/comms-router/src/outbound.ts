@@ -165,9 +165,12 @@ export async function setTypingIndicator(
 ): Promise<void> {
   const toJid = targetPhone.includes("@") ? targetPhone : `${targetPhone}@s.whatsapp.net`;
   try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET?.trim();
+    if (internalSecret) headers["x-internal-secret"] = internalSecret;
     const res = await fetch(`${GATEWAY_URL}/presence`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ merchantId, toJid, presence }),
     });
     if (!res.ok) {
@@ -191,9 +194,14 @@ export function setupOutboundWorker() {
     if (job.name === "send_email" && (data.to || data.toEmail)) {
       const { dispatchTransactionalOrCampaignEmail } = await import("@ace/shared/channels/massEmailService.js");
       const to = String(data.to || data.toEmail);
-      const subject = String(data.subject || "Notification from Biblio");
+      const subject = String(data.subject || "Notification from Biblio").replace(/[\r\n]+/g, " ");
       const body = String(data.body || data.text || "");
-      const html = String(data.html || `<p>${body.replace(/\n/g, "<br/>")}</p>`);
+      const escapedBody = body
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/\n/g, "<br/>");
+      const html = String(data.html || `<p>${escapedBody}</p>`);
       const res = await dispatchTransactionalOrCampaignEmail({
         to,
         subject,
@@ -222,9 +230,16 @@ export function setupOutboundWorker() {
 
   const w1 = createWorker("outbound_messages", handler);
   const w2 = createWorker("outbound-messages", handler);
+  // Drain failed Graph API sends queued by sendCustomerMessage()
+  const wRetry = createWorker("outbound-retry", async (job: any) => {
+    const { msg, phoneNumberId, merchantId } = job.data || {};
+    if (!msg) return;
+    await sendWhatsAppMessage(msg, phoneNumberId ?? "", merchantId ?? "");
+  });
 
   w1.on("error", (err) => logger.error("[outbound_messages] Worker error:", err));
   w2.on("error", (err) => logger.error("[outbound-messages] Worker error:", err));
+  wRetry.on("error", (err) => logger.error("[outbound-retry] Worker error:", err));
 
-  return [w1, w2];
+  return [w1, w2, wRetry];
 }

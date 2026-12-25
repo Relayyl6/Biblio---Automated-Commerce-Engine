@@ -367,7 +367,7 @@ export async function processImageMultimodal(
   promptText?: string,
   attachmentType: AttachmentType = "product_photo",
   mimeType: string = "image/jpeg"
-): Promise<{ ok: boolean; analysis: string; reply: string; engineUsed: string }> {
+): Promise<{ ok: boolean; error?: string; analysis: string; reply: string; engineUsed: string }> {
   const geminiApiKey =
     process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_API_KEY ||

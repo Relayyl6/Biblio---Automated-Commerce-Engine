@@ -1,4 +1,9 @@
+import crypto from "node:crypto";
 import { sql } from "@ace/shared/clients";
+
+function hashPhone(raw: string): string {
+  return crypto.createHash("sha256").update(raw.trim().toLowerCase()).digest("hex");
+}
 
 export type ChatClass = 'business' | 'personal' | 'uncertain';
 
@@ -113,37 +118,46 @@ export class ChatClassifier {
         updated_at = NOW()
     `;
 
-    // 4. If uncertain, add message to short-TTL quarantine (24h) in both storage tables
+    // 4. If uncertain, add/refresh message in canonical short-TTL quarantine_chats table (24h, deduped per contact)
     if (classification === 'uncertain') {
-      await sql`
-        INSERT INTO chat_quarantine (merchant_id, chat_id, message_id, content, sender_phone, status, expires_at)
-        VALUES (
-          ${merchantId}::uuid,
-          ${chatId},
-          ${'msg_' + Date.now()},
-          ${messageText},
-          ${senderPhone || null},
-          'quarantined',
-          NOW() + INTERVAL '24 hours'
-        )
+      const rawPhone = senderPhone || chatId;
+      const phoneHash = hashPhone(rawPhone);
+      const existingQ = await sql<{ id: string }[]>`
+        SELECT id FROM quarantine_chats
+        WHERE merchant_id = ${merchantId}::uuid
+          AND contact_phone_hash = ${phoneHash}
+          AND status = 'quarantined'
+          AND expires_at > NOW()
+        LIMIT 1
       `;
-
-      await sql`
-        INSERT INTO quarantine_chats (
-          id, merchant_id, contact_raw_phone, trigger_message, confidence_score, intent_detected, status, expires_at, created_at, updated_at
-        ) VALUES (
-          gen_random_uuid(),
-          ${merchantId}::uuid,
-          ${senderPhone || chatId},
-          ${messageText},
-          ${confidence},
-          ${classification},
-          'quarantined',
-          NOW() + INTERVAL '24 hours',
-          NOW(),
-          NOW()
-        )
-      `;
+      if (existingQ[0]) {
+        await sql`
+          UPDATE quarantine_chats
+          SET trigger_message = ${safeMessageText},
+              confidence_score = ${confidence},
+              expires_at = NOW() + INTERVAL '24 hours',
+              updated_at = NOW()
+          WHERE id = ${existingQ[0].id}::uuid
+        `;
+      } else {
+        await sql`
+          INSERT INTO quarantine_chats (
+            id, merchant_id, contact_phone_hash, contact_raw_phone, trigger_message, confidence_score, intent_detected, status, expires_at, created_at, updated_at
+          ) VALUES (
+            gen_random_uuid(),
+            ${merchantId}::uuid,
+            ${phoneHash},
+            ${rawPhone},
+            ${safeMessageText},
+            ${confidence},
+            ${classification},
+            'quarantined',
+            NOW() + INTERVAL '24 hours',
+            NOW(),
+            NOW()
+          )
+        `;
+      }
     }
 
     const isSoftMode = classification === 'uncertain';
@@ -199,34 +213,36 @@ export class ChatClassifier {
         updated_at = NOW()
     `;
 
-    // Synchronize both quarantine tables
+    // Canonical quarantine_chats update (+ best-effort cleanup of any legacy chat_quarantine rows)
+    const phoneHash = hashPhone(chatId);
     if (resolution === 'personal' || resolution === 'ignore') {
-      await sql`
-        DELETE FROM chat_quarantine
-        WHERE merchant_id = ${merchantId}::uuid AND chat_id = ${chatId}
-      `;
       await sql`
         UPDATE quarantine_chats
         SET status = 'confirmed_personal', trigger_message = '[PURGED_PERSONAL]', updated_at = NOW()
-        WHERE merchant_id = ${merchantId}::uuid AND contact_raw_phone = ${chatId}
+        WHERE merchant_id = ${merchantId}::uuid
+          AND (contact_raw_phone = ${chatId} OR contact_phone_hash = ${phoneHash})
       `;
+      await sql`
+        DELETE FROM chat_quarantine
+        WHERE merchant_id = ${merchantId}::uuid AND chat_id = ${chatId}
+      `.catch(() => {});
     } else {
-      // Mark quarantined as approved/promoted
+      await sql`
+        UPDATE quarantine_chats
+        SET status = 'promoted_business', updated_at = NOW()
+        WHERE merchant_id = ${merchantId}::uuid
+          AND (contact_raw_phone = ${chatId} OR contact_phone_hash = ${phoneHash})
+      `;
       await sql`
         UPDATE chat_quarantine
         SET status = 'approved'
         WHERE merchant_id = ${merchantId}::uuid AND chat_id = ${chatId}
-      `;
-      await sql`
-        UPDATE quarantine_chats
-        SET status = 'promoted_business', updated_at = NOW()
-        WHERE merchant_id = ${merchantId}::uuid AND contact_raw_phone = ${chatId}
-      `;
+      `.catch(() => {});
     }
   }
 
   /**
-   * List pending quarantined chats awaiting vendor prompt
+   * List pending quarantined chats awaiting vendor prompt (from canonical quarantine_chats)
    */
   static async getQuarantinedChats(merchantId: string): Promise<any[]> {
     if (!merchantId || !isUuid(merchantId)) {
@@ -234,11 +250,23 @@ export class ChatClassifier {
     }
 
     return sql`
-      SELECT q.id, q.chat_id, q.content, q.sender_phone, q.expires_at, q.created_at,
-             c.confidence, c.reasons
-      FROM chat_quarantine q
-      LEFT JOIN chat_classifications c ON c.merchant_id = q.merchant_id AND c.chat_id = q.chat_id
-      WHERE q.merchant_id = ${merchantId}::uuid AND q.status = 'quarantined' AND q.expires_at > NOW()
+      SELECT q.id,
+             q.contact_raw_phone AS chat_id,
+             q.contact_raw_phone AS sender_phone,
+             q.sender_name,
+             q.trigger_message AS content,
+             q.confidence_score AS confidence,
+             q.intent_detected,
+             q.status,
+             q.expires_at,
+             q.created_at,
+             c.reasons
+      FROM quarantine_chats q
+      LEFT JOIN chat_classifications c
+        ON c.merchant_id = q.merchant_id AND c.chat_id = q.contact_raw_phone
+      WHERE q.merchant_id = ${merchantId}::uuid
+        AND q.status = 'quarantined'
+        AND q.expires_at > NOW()
       ORDER BY q.created_at DESC
       LIMIT 20
     `;
