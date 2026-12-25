@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Pressable, Linking, RefreshControl } from 'react-native';
+import { View, Text, ScrollView, Pressable, Switch, Linking, RefreshControl } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useColorScheme } from 'nativewind';
 import {
@@ -21,7 +21,7 @@ import {
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { colors, shadows } from '../theme';
 import { ScreenHeader } from '../src/components/ScreenHeader';
-import { getActiveApiUrl, useVetoActions, useExecuteVetoAction, useVendorPresence, useUpdatePresence } from '../src/api/client';
+import { getActiveApiUrl, useVetoActions, useExecuteVetoAction, useVendorPresence, useUpdatePresence, useCoverMe } from '../src/api/client';
 import { useAuthStore } from '../src/store/authStore';
 import { useAlert } from '../src/store/alertStore';
 import { LoadingScreen } from '../src/components/LoadingScreen';
@@ -40,6 +40,7 @@ export default function VetoPowerScreen() {
   const executeVeto = useExecuteVetoAction();
   const { data: presence, isLoading: isPresenceLoading } = useVendorPresence(merchantId || '');
   const updatePresence = useUpdatePresence();
+  const coverMeMutation = useCoverMe();
 
   const [activeTab, setActiveTab] = useState<'queue' | 'history' | 'guardrails'>('queue');
   const [exporting, setExporting] = useState(false);
@@ -228,6 +229,39 @@ export default function VetoPowerScreen() {
                 </Text>
               )}
             </Pressable>
+          </View>
+        </Animated.View>
+
+        {/* Cover Me (Away Mode) — wired to useCoverMe */}
+        <Animated.View entering={FadeInDown.delay(90).springify()}>
+          <View
+            style={{ backgroundColor: c.surface, borderColor: isCoverMe ? c.accent : c.border, ...shadows.sm }}
+            className="p-4 rounded-[22px] border mb-4 flex-row items-center justify-between"
+          >
+            <View className="flex-1 pr-3">
+              <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                Cover Me (Away Mode)
+              </Text>
+              <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5 leading-snug">
+                {isCoverMe
+                  ? 'Active — Biblio replies immediately to all incoming buyer messages.'
+                  : 'Let Biblio answer buyers promptly when you step away from your phone.'}
+              </Text>
+            </View>
+            <Switch
+              value={isCoverMe}
+              disabled={coverMeMutation.isPending}
+              onValueChange={async (next) => {
+                try {
+                  await coverMeMutation.mutateAsync({ merchantId: merchantId || '', enabled: next });
+                  alert.success(next ? 'Cover Me Enabled' : 'Cover Me Disabled', next ? 'Biblio will cover incoming chats immediately.' : 'Back to normal presence timing.');
+                } catch (e: any) {
+                  alert.error('Update Failed', e?.message || 'Could not update Cover Me mode.');
+                }
+              }}
+              trackColor={{ false: c.border, true: c.accent }}
+              thumbColor="#FFFFFF"
+            />
           </View>
         </Animated.View>
 

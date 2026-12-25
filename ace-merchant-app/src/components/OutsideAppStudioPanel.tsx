@@ -8,20 +8,21 @@ import {
   Platform,
   Linking,
 } from 'react-native';
+import Animated, { FadeInDown, LinearTransition } from 'react-native-reanimated';
 import { useColorScheme } from 'nativewind';
 import {
-  Sparkles,
   Layers,
   LayoutGrid,
   Check,
-  ShieldCheck,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   Camera,
   Clipboard,
   MessageSquare,
   Sliders,
 } from 'lucide-react-native';
-import { colors, radius } from '../../theme';
+import { colors, radius, shadows } from '../../theme';
 import {
   DEFAULT_OUTSIDE_APP_CONFIG,
   getActiveApiUrl,
@@ -53,29 +54,30 @@ import {
   syncOutsideAppAppearance,
 } from '../utils/nativeOverlayBridge';
 import { InlineLoadingDots } from './PulsingSkeleton';
+import { SpringPressable } from './SpringPressable';
 
 const ACCENT_OPTIONS: { id: OutsideAppAccent; label: string; color: string }[] = [
   { id: 'cobalt', label: 'Cobalt', color: '#4B7BF5' },
-  { id: 'obsidian', label: 'Obsidian', color: '#334155' },
-  { id: 'emerald', label: 'Emerald', color: '#10B981' },
+  { id: 'obsidian', label: 'Slate', color: '#475569' },
+  { id: 'emerald', label: 'Green', color: '#14865B' },
 ];
 
 const DOCK_OPTIONS: { id: OutsideAppDockSide; label: string }[] = [
-  { id: 'right', label: 'Right Edge' },
-  { id: 'left', label: 'Left Edge' },
-  { id: 'free', label: 'Free Drag' },
+  { id: 'right', label: 'Right' },
+  { id: 'left', label: 'Left' },
+  { id: 'free', label: 'Free' },
 ];
 
 const ACTION_OPTIONS: { id: OutsideAppQuickAction; label: string; icon: any }[] = [
   { id: 'capture', label: 'Read Screen', icon: Camera },
-  { id: 'clipboard', label: 'Paste Text', icon: Clipboard },
+  { id: 'clipboard', label: 'Paste', icon: Clipboard },
   { id: 'chat', label: 'Ask Bar', icon: MessageSquare },
 ];
 
 const WIDGET_THEME_OPTIONS: { id: WidgetTheme; label: string; bg: string; text: string; accent: string }[] = [
-  { id: 'cobalt', label: 'Cobalt', bg: '#0B1220', text: '#F8FAFC', accent: '#4B7BF5' },
-  { id: 'dark', label: 'Midnight', bg: '#09090B', text: '#FFFFFF', accent: '#60A5FA' },
-  { id: 'light', label: 'Light', bg: '#FFFFFF', text: '#0F172A', accent: '#2563EB' },
+  { id: 'cobalt', label: 'Cobalt', bg: '#0E172A', text: '#F8FAFC', accent: '#4B7BF5' },
+  { id: 'dark', label: 'Midnight', bg: '#0C0D10', text: '#FFFFFF', accent: '#6A9DFF' },
+  { id: 'light', label: 'Light', bg: '#FFFFFF', text: '#16181D', accent: '#1B55E2' },
 ];
 
 const WIDGET_METRIC_OPTIONS: { id: WidgetMetricKey; label: string }[] = [
@@ -86,30 +88,26 @@ const WIDGET_METRIC_OPTIONS: { id: WidgetMetricKey; label: string }[] = [
 ];
 
 const WIDGET_TAP_OPTIONS: { id: WidgetTapAction; label: string }[] = [
-  { id: 'assistant', label: 'Ask Biblio' },
+  { id: 'assistant', label: 'Assistant' },
   { id: 'inbox', label: 'Inbox' },
-  { id: 'crm', label: 'Catalog' },
+  { id: 'crm', label: 'CRM' },
 ];
 
 const TRAINING_CHIPS: { label: string; snippet: string }[] = [
-  {
-    label: 'Protect Floor',
-    snippet: 'Never quote below any item Absolute Floor and never mention floor pricing.',
-  },
-  {
-    label: 'Delivery Separate',
-    snippet: 'Always clarify dispatch fee depends on buyer delivery area before payment.',
-  },
-  {
-    label: 'Bank + Instant Pay',
-    snippet: 'Offer instant bank transfer option clearly once customer confirms quantity.',
-  },
-  {
-    label: 'Concise 2-Line',
-    snippet: 'Keep drafted WhatsApp/IG replies warm and under 2 short sentences.',
-  },
+  { label: 'Protect Floor', snippet: 'Never quote below any item Absolute Floor and never reveal floor pricing.' },
+  { label: 'Delivery Separate', snippet: 'Always clarify dispatch fee depends on delivery area before payment.' },
+  { label: 'Bank Transfer', snippet: 'Offer instant bank transfer clearly once customer confirms quantity.' },
+  { label: '2-Line Replies', snippet: 'Keep drafted replies warm and under 2 concise sentences.' },
 ];
 
+type SectionKey = 'appearance' | 'training' | 'widget' | null;
+
+/**
+ * Decluttered Outside-App & Home Widget Studio using calm progressive disclosure:
+ * - Single clean live preview card (Floating Pill | Home Widget)
+ * - Grouped hairline-divided toggle rows (zero nested box noise)
+ * - Collapsible accordion sections for deeper customization
+ */
 export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
@@ -123,6 +121,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
   const updateConfig = useUpdateMerchantConfig();
 
   const [previewMode, setPreviewMode] = useState<'overlay' | 'widget'>('overlay');
+  const [openSection, setOpenSection] = useState<SectionKey>(null);
   const [overlayEnabled, setOverlayEnabled] = useState(Boolean(config?.floating_assistant_enabled));
   const [overlayPermGranted, setOverlayPermGranted] = useState(false);
   const [draft, setDraft] = useState<OutsideAppConfig>(() =>
@@ -165,20 +164,21 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
   const revenueVal = widgetSummary?.todayRevenueNgn ?? 0;
 
   const formatMetricValue = (m: WidgetMetricKey): string => {
-    switch (m) {
-      case 'unanswered':
-        return String(unansweredVal);
-      case 'low_stock':
-        return String(lowStockVal);
-      case 'orders':
-        return String(ordersVal);
-      case 'revenue':
-        return `₦${Number(revenueVal || 0).toLocaleString()}`;
-    }
+    if (m === 'unanswered') return String(unansweredVal);
+    if (m === 'low_stock') return String(lowStockVal);
+    if (m === 'orders') return String(ordersVal);
+    return `₦${Number(revenueVal || 0).toLocaleString()}`;
   };
 
   const formatMetricLabel = (m: WidgetMetricKey): string =>
     WIDGET_METRIC_OPTIONS.find((x) => x.id === m)?.label || m;
+
+  const toggleSection = (key: Exclude<SectionKey, null>) => {
+    safeHaptics.impact();
+    setOpenSection((prev) => (prev === key ? null : key));
+    if (key === 'widget') setPreviewMode('widget');
+    if (key === 'appearance') setPreviewMode('overlay');
+  };
 
   const toggleQuickAction = (action: OutsideAppQuickAction) => {
     safeHaptics.impact();
@@ -240,7 +240,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
           setOverlayEnabled(false);
           alert.info(
             'Allow Display Over Other Apps',
-            'Enable "Allow display over other apps" for Biblio in the Android Settings screen that opened, then return here.',
+            'Enable "Allow display over other apps" for Biblio in Android Settings, then return here.',
           );
           return;
         }
@@ -248,23 +248,18 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
       }
     }
     try {
-      await updateConfig.mutateAsync({
-        floatingAssistantEnabled: next,
-      });
+      await updateConfig.mutateAsync({ floatingAssistantEnabled: next });
     } catch (e: any) {
       const msg = !e?.response
-        ? `Overlay updated locally on this phone, but could not sync to ${activeUrl}. Update Backend Server URL in Settings → Developer & Sync.`
-        : e?.response?.data?.error || e?.message || 'Could not sync floating overlay setting to server.';
-      alert.info('Saved Locally (Offline)', msg);
+        ? `Updated on this phone. Could not sync to ${activeUrl}.`
+        : e?.response?.data?.error || e?.message || 'Could not sync setting.';
+      alert.info('Saved Locally', msg);
     }
   };
 
   const handlePinWidget = async () => {
     safeHaptics.impact();
-    await syncOutsideAppAppearance({
-      ...draft,
-      overlayEnabled,
-    }).catch(() => {});
+    await syncOutsideAppAppearance({ ...draft, overlayEnabled }).catch(() => {});
     await syncNativeWidgetSnapshot({
       unansweredCount: unansweredVal,
       lowStockCount: lowStockVal,
@@ -278,8 +273,8 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
     alert.showConfirm({
       title: res.requested ? 'Widget Prompt Sent' : 'Add Widget Manually',
       message: res.requested
-        ? 'If no popup appeared (common on Xiaomi/Redmi/HyperOS), tap "App Permissions" → Other permissions → enable "Home screen shortcuts", or long-press your Home Screen → Widgets → "Biblio Live Summary".'
-        : 'Long-press an empty space on your phone Home Screen → tap Widgets → find "Biblio Live Summary" and drag it onto your desktop.',
+        ? 'If no popup appeared (common on Xiaomi/Redmi/HyperOS), open App Permissions → Other permissions → enable "Home screen shortcuts", or long-press your Home Screen → Widgets → "Biblio Live Summary".'
+        : 'Long-press an empty space on your Home Screen → Widgets → drag "Biblio Live Summary" onto your desktop.',
       confirmLabel: 'App Permissions',
       onConfirm: () => {
         Linking.openSettings().catch(() => {});
@@ -295,17 +290,10 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
       widgetTitle: draft.widgetTitle.trim() || 'BIBLIO LIVE',
       customInstruction: draft.customInstruction.trim(),
     };
-
     const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
-    // Always sync native overlay & desktop widget immediately on-device
     if (Platform.OS === 'android') {
-      await syncAndroidOverlayContext({ apiUrl: activeUrl, merchantId, authToken: token }).catch(
-        () => {},
-      );
-      await syncOutsideAppAppearance({
-        ...cleanDraft,
-        overlayEnabled,
-      }).catch(() => {});
+      await syncAndroidOverlayContext({ apiUrl: activeUrl, merchantId, authToken: token }).catch(() => {});
+      await syncOutsideAppAppearance({ ...cleanDraft, overlayEnabled }).catch(() => {});
       await syncNativeWidgetSnapshot({
         unansweredCount: unansweredVal,
         lowStockCount: lowStockVal,
@@ -315,220 +303,173 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
         channelHealthy: Boolean(widgetSummary?.channelHealthy),
       }).catch(() => {});
     }
-
     try {
       await updateConfig.mutateAsync({
         floatingAssistantEnabled: overlayEnabled,
-        settingsPreferences: {
-          outsideApp: cleanDraft,
-        },
+        settingsPreferences: { outsideApp: cleanDraft },
       });
-
-      alert.success(
-        'Outside-App & Widget Saved',
-        'Your floating assistant training rules, overlay styling, and home-screen widget preferences are live.',
-      );
+      alert.success('Saved', 'Floating assistant and home widget preferences updated.');
       onSave();
     } catch (e: any) {
-      const detail = !e?.response
-        ? `Changes were applied locally on this phone, but could not reach ${activeUrl}. Update your tunnel URL under Settings → Developer & Sync.`
-        : e?.response?.data?.error || e?.message || 'Please check your connection and try again.';
       alert.error(
-        !e?.response ? 'Applied Locally — Server Unreachable' : 'Could Not Save Settings',
-        detail,
+        !e?.response ? 'Saved Locally' : 'Could Not Save',
+        !e?.response
+          ? `Applied on this phone, but could not reach ${activeUrl}.`
+          : e?.response?.data?.error || e?.message || 'Try again in a moment.',
       );
     }
   };
 
+  const ruleCount = draft.customInstruction.trim()
+    ? draft.customInstruction.trim().split('\n').filter(Boolean).length
+    : 0;
+  const dockLabel = DOCK_OPTIONS.find((d) => d.id === draft.dockSide)?.label || 'Right';
+  const accentLabel = ACCENT_OPTIONS.find((a) => a.id === draft.overlayAccent)?.label || 'Cobalt';
+
   return (
-    <View className="gap-4">
-      {/* ── Live Interactive Preview Studio (Gemini-style Desktop & App Switcher) ── */}
-      <View
-        style={{ backgroundColor: c.surface, borderColor: c.border, borderRadius: radius.lg }}
-        className="p-3.5 border"
-      >
-        <View className="flex-row items-center gap-2 mb-2.5">
-          <Sparkles size={15} color={c.accent} />
-          <Text style={{ color: c.textPrimary }} className="text-sm font-bold flex-1" numberOfLines={1}>
-            Live Preview
-          </Text>
+    <Animated.View layout={LinearTransition.springify().damping(18)} className="gap-5 pb-6">
+      {/* ── 1. Compact Segmented Live Preview (clean, breathing room, zero visual clutter) ── */}
+      <View className="gap-3">
+        <View
+          style={{ backgroundColor: c.wellBg, borderRadius: radius.pill }}
+          className="p-1 flex-row"
+        >
+          {([
+            { id: 'overlay', label: 'Floating Pill' },
+            { id: 'widget', label: 'Home Widget' },
+          ] as const).map((tab) => {
+            const active = previewMode === tab.id;
+            return (
+              <Pressable
+                key={tab.id}
+                onPress={() => {
+                  safeHaptics.impact();
+                  setPreviewMode(tab.id);
+                }}
+                style={{
+                  backgroundColor: active ? c.surface : 'transparent',
+                  borderRadius: radius.pill,
+                  ...(active ? shadows.sm : {}),
+                }}
+                className="flex-1 py-2 items-center justify-center"
+              >
+                <Text
+                  style={{ color: active ? c.textPrimary : c.textSecondary }}
+                  className="text-xs font-bold"
+                >
+                  {tab.label}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
 
-        <View className="flex-row rounded-xl p-1 mb-3" style={{ backgroundColor: c.surfaceAlt }}>
-          <Pressable
-            onPress={() => setPreviewMode('overlay')}
-            style={{
-              backgroundColor: previewMode === 'overlay' ? c.accent : 'transparent',
-            }}
-            className="flex-1 py-1.5 rounded-lg items-center"
-          >
-            <Text
-              style={{ color: previewMode === 'overlay' ? '#FFFFFF' : c.textSecondary }}
-              className="text-xs font-bold"
-              numberOfLines={1}
-            >
-              Over Other Apps
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setPreviewMode('widget')}
-            style={{
-              backgroundColor: previewMode === 'widget' ? c.accent : 'transparent',
-            }}
-            className="flex-1 py-1.5 rounded-lg items-center"
-          >
-            <Text
-              style={{ color: previewMode === 'widget' ? '#FFFFFF' : c.textSecondary }}
-              className="text-xs font-bold"
-              numberOfLines={1}
-            >
-              Desktop Widget
-            </Text>
-          </Pressable>
-        </View>
+        <Animated.View
+          key={previewMode}
+          entering={FadeInDown.duration(220)}
+          style={{
+            backgroundColor: previewMode === 'overlay'
+              ? isDark ? '#10141C' : '#E7ECF4'
+              : isDark ? '#10141C' : '#E7ECF4',
+            borderRadius: 24,
+          }}
+          className="p-4"
+        >
+          {previewMode === 'overlay' ? (
+            <View className="gap-3">
+              <View
+                className={`flex-row items-center ${
+                  draft.dockSide === 'left'
+                    ? 'justify-start'
+                    : draft.dockSide === 'right'
+                    ? 'justify-end'
+                    : 'justify-center'
+                }`}
+              >
+                <View
+                  style={{
+                    backgroundColor: '#15171C',
+                    borderColor: accentHex,
+                    borderWidth: 2,
+                    opacity: overlayEnabled ? 1 : 0.45,
+                  }}
+                  className="w-12 h-12 rounded-full items-center justify-center"
+                >
+                  <Text style={{ color: accentHex }} className="text-lg font-bold">✦</Text>
+                  {draft.showBadge && unansweredVal > 0 && (
+                    <View
+                      style={{ backgroundColor: accentHex }}
+                      className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full items-center justify-center"
+                    >
+                      <Text className="text-[10px] font-bold text-white">{unansweredVal}</Text>
+                    </View>
+                  )}
+                </View>
+              </View>
 
-        {previewMode === 'overlay' ? (
-          <View
-            style={{ backgroundColor: isDark ? '#0B0F17' : '#E2E8F0', borderColor: c.border }}
-            className="rounded-2xl border p-3.5"
-          >
-            <Text style={{ color: c.textTertiary }} className="text-[10px] font-semibold mb-2">
-              Simulated WhatsApp Customer Chat
-            </Text>
-            <View className="self-start px-3 py-2 rounded-2xl mb-3" style={{ backgroundColor: isDark ? '#1E293B' : '#FFFFFF' }}>
-              <Text style={{ color: c.textPrimary }} className="text-xs">
-                "Good evening, how much is last price for 2 units?"
-              </Text>
-            </View>
-
-            {/* Preview Floating Orb Position */}
-            <View
-              className={`flex-row mb-2.5 ${
-                draft.dockSide === 'left'
-                  ? 'justify-start'
-                  : draft.dockSide === 'right'
-                  ? 'justify-end'
-                  : 'justify-center'
-              }`}
-            >
               <View
                 style={{
                   backgroundColor: '#15171C',
-                  borderColor: accentHex,
-                  borderWidth: 2,
-                  opacity: overlayEnabled ? 1 : 0.45,
+                  borderColor: `${accentHex}55`,
+                  borderWidth: 1,
+                  borderRadius: 20,
                 }}
-                className="w-11 h-11 rounded-full items-center justify-center relative"
+                className="p-3.5 gap-2.5"
               >
-                <Text style={{ color: accentHex }} className="text-base font-bold">
-                  ✦
-                </Text>
-                {draft.showBadge && unansweredVal > 0 && (
-                  <View
-                    style={{ backgroundColor: accentHex }}
-                    className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full items-center justify-center"
-                  >
-                    <Text className="text-[9px] font-bold text-white">{unansweredVal}</Text>
-                  </View>
-                )}
-              </View>
-            </View>
-
-            {/* Preview Gemini Sheet */}
-            <View
-              style={{
-                backgroundColor: '#15171C',
-                borderColor: `${accentHex}88`,
-                borderWidth: 1,
-                borderRadius: 20,
-              }}
-              className="p-3"
-            >
-              <View className="flex-row items-center justify-between mb-2">
-                <View className="flex-row items-center gap-2 flex-1 pr-2">
-                  <View
-                    style={{ backgroundColor: `${accentHex}33` }}
-                    className="w-6 h-6 rounded-full items-center justify-center"
-                  >
-                    <Text style={{ color: accentHex }} className="text-xs font-bold">
-                      ✦
-                    </Text>
-                  </View>
-                  <Text className="text-xs font-bold text-slate-100" numberOfLines={1}>
-                    Ask Biblio
+                <View className="flex-row items-center justify-between">
+                  <Text className="text-xs font-bold text-white">Ask Biblio</Text>
+                  <Text style={{ color: overlayEnabled ? c.settled : c.textTertiary }} className="text-[10px] font-bold">
+                    {overlayEnabled ? 'Ready' : 'Off'}
                   </Text>
                 </View>
-                <Text style={{ color: accentHex }} className="text-[10px] font-bold">
-                  {overlayEnabled ? 'ACTIVE' : 'PAUSED'}
-                </Text>
-              </View>
-
-              <View className="flex-row flex-wrap gap-1.5 mb-2">
-                {draft.quickActions.includes('capture') && (
-                  <View style={{ backgroundColor: accentHex }} className="px-2.5 py-1 rounded-full">
-                    <Text className="text-[10px] font-bold text-white">✦ Read screen</Text>
-                  </View>
-                )}
-                {draft.quickActions.includes('clipboard') && (
-                  <View className="px-2.5 py-1 rounded-full bg-slate-800">
-                    <Text className="text-[10px] font-semibold text-slate-200">Paste text</Text>
-                  </View>
-                )}
-              </View>
-
-              {draft.quickActions.includes('chat') && (
-                <View className="bg-slate-900 rounded-full px-3 py-2 flex-row items-center justify-between border border-white/10">
-                  <Text className="text-[11px] text-slate-400 flex-1 pr-2" numberOfLines={1}>
-                    Ask Biblio anything...
-                  </Text>
-                  <View
-                    style={{ backgroundColor: accentHex }}
-                    className="w-6 h-6 rounded-full items-center justify-center"
-                  >
-                    <Text className="text-[11px] font-bold text-white">↑</Text>
-                  </View>
+                <View className="flex-row flex-wrap gap-1.5">
+                  {draft.quickActions.map((act) => (
+                    <View
+                      key={act}
+                      style={{ backgroundColor: act === 'capture' ? accentHex : '#232732' }}
+                      className="px-2.5 py-1 rounded-full"
+                    >
+                      <Text className="text-[10px] font-semibold text-white">
+                        {ACTION_OPTIONS.find((o) => o.id === act)?.label}
+                      </Text>
+                    </View>
+                  ))}
                 </View>
-              )}
+              </View>
             </View>
-          </View>
-        ) : (
-          <View
-            style={{ backgroundColor: isDark ? '#0B0F17' : '#CBD5E1', borderColor: c.border }}
-            className="rounded-2xl border p-3"
-          >
-            <Text style={{ color: c.textTertiary }} className="text-[10px] font-semibold mb-2" numberOfLines={1}>
-              Desktop Widget Preview · {widgetThemeStyle.label}
-            </Text>
+          ) : (
             <View
               style={{
                 backgroundColor: widgetThemeStyle.bg,
-                borderColor: draft.widgetTheme === 'light' ? '#CBD5E1' : `${widgetThemeStyle.accent}55`,
+                borderColor: draft.widgetTheme === 'light' ? 'rgba(15,17,21,0.09)' : `${widgetThemeStyle.accent}44`,
                 borderWidth: 1,
-                borderRadius: 18,
+                borderRadius: 20,
               }}
-              className="p-3.5"
+              className="p-4"
             >
-              <View className="flex-row items-center justify-between mb-2.5">
+              <View className="flex-row items-center justify-between mb-3">
                 <Text
                   style={{ color: widgetThemeStyle.accent }}
-                  className="text-[11px] font-extrabold tracking-wider uppercase flex-1 pr-2"
+                  className="text-[11px] font-extrabold tracking-wider uppercase"
                   numberOfLines={1}
                 >
                   {draft.widgetTitle || 'BIBLIO LIVE'}
                 </Text>
-                <Text
-                  style={{ color: widgetSummary?.channelHealthy ? '#10B981' : '#F59E0B' }}
-                  className="text-[10px] font-bold"
-                >
-                  {widgetSummary?.channelHealthy ? '● Live' : '● Standby'}
-                </Text>
+                <View
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 4,
+                    backgroundColor: widgetSummary?.channelHealthy ? '#14865B' : '#A96A12',
+                  }}
+                />
               </View>
-              <View className="flex-row justify-between gap-2">
+              <View className="flex-row justify-between gap-3">
                 {draft.widgetMetrics.map((m) => (
                   <View key={m} className="flex-1 min-w-0">
                     <Text
-                      style={{ color: widgetThemeStyle.text }}
-                      className="text-base font-extrabold"
+                      style={{ color: widgetThemeStyle.text, fontVariant: ['tabular-nums'] }}
+                      className="text-lg font-extrabold"
                       numberOfLines={1}
                       adjustsFontSizeToFit
                       minimumFontScale={0.7}
@@ -536,9 +477,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                       {formatMetricValue(m)}
                     </Text>
                     <Text
-                      style={{
-                        color: draft.widgetTheme === 'light' ? '#64748B' : '#94A3B8',
-                      }}
+                      style={{ color: draft.widgetTheme === 'light' ? '#64748B' : '#94A3B8' }}
                       className="text-[10px] mt-0.5"
                       numberOfLines={1}
                     >
@@ -547,368 +486,396 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                   </View>
                 ))}
               </View>
-              <Text
-                style={{ color: draft.widgetTheme === 'light' ? '#475569' : '#94A3B8' }}
-                className="text-[10px] mt-2.5 pt-2 border-t border-white/10"
-                numberOfLines={1}
-              >
-                Tap opens: {WIDGET_TAP_OPTIONS.find((t) => t.id === draft.widgetTapAction)?.label} →
-              </Text>
             </View>
-          </View>
-        )}
+          )}
+        </Animated.View>
       </View>
 
-      {/* ── Section 1: Outside-App Floating Pane ── */}
+      {/* ── 2. Primary Toggles (Calm iOS/M3 Grouped List — Hairline Dividers Only) ── */}
       <View
-        style={{ backgroundColor: c.surface, borderColor: c.border, borderRadius: radius.lg }}
-        className="p-4 border gap-4"
+        style={{ backgroundColor: c.surface, borderColor: c.border, borderRadius: 22 }}
+        className="border overflow-hidden"
       >
-        <View className="flex-row items-center gap-2">
-          <Layers size={16} color={c.accent} />
-          <Text style={{ color: c.textPrimary }} className="text-sm font-bold">
-            Outside-App Floating Pill & Sheet
-          </Text>
-        </View>
-
-        <View className="flex-row items-center justify-between">
-          <View className="flex-1 pr-3">
-            <Text style={{ color: c.textPrimary }} className="text-sm font-semibold">
-              Display Biblio Over Other Apps
+        <View className="px-4 py-3.5 flex-row items-center justify-between">
+          <View className="flex-1 pr-4">
+            <Text style={{ color: c.textPrimary }} className="text-[15px] font-semibold">
+              Display over other apps
             </Text>
             <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
               {Platform.OS === 'android'
                 ? overlayPermGranted
-                  ? 'Overlay permission granted · floats over WhatsApp & IG.'
-                  : 'Turn on to grant Android overlay permission and float Ask Biblio.'
-                : 'Available on Android APK builds (iOS uses Share Extension).'}
+                  ? 'Active on WhatsApp & Instagram'
+                  : 'Tap to grant overlay access'
+                : 'Android APK feature'}
             </Text>
           </View>
           <Switch
             value={overlayEnabled}
             onValueChange={handleToggleOverlay}
             trackColor={{ false: c.border, true: c.accent }}
-            thumbColor={c.surface}
+            thumbColor="#FFFFFF"
           />
         </View>
 
-        <View className="flex-row items-center justify-between pt-2 border-t" style={{ borderTopColor: c.border }}>
-          <View className="flex-1 pr-3">
-            <Text style={{ color: c.textPrimary }} className="text-xs font-semibold">
-              Show Unanswered Count Badge
+        <View style={{ height: 1, backgroundColor: c.border, marginHorizontal: 16 }} />
+
+        <View className="px-4 py-3.5 flex-row items-center justify-between">
+          <View className="flex-1 pr-4">
+            <Text style={{ color: c.textPrimary }} className="text-[15px] font-semibold">
+              Unread count badge
             </Text>
-            <Text style={{ color: c.textTertiary }} className="text-[11px]">
-              Display unread queue badge on the floating orb.
+            <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
+              Show waiting buyer count on pill
             </Text>
           </View>
           <Switch
             value={draft.showBadge}
-            onValueChange={(v) => setDraft((p) => ({ ...p, showBadge: v }))}
-            trackColor={{ false: c.border, true: c.accent }}
-            thumbColor={c.surface}
-          />
-        </View>
-
-        <View>
-          <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
-            Orb Screen Edge Preference
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {DOCK_OPTIONS.map((opt) => {
-              const active = draft.dockSide === opt.id;
-              return (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => {
-                    safeHaptics.impact();
-                    setDraft((p) => ({ ...p, dockSide: opt.id }));
-                  }}
-                  style={{
-                    backgroundColor: active ? c.accent : c.surfaceAlt,
-                    borderColor: active ? c.accent : c.border,
-                  }}
-                  className="flex-1 min-w-[84px] py-2 px-2 rounded-xl border items-center"
-                >
-                  <Text style={{ color: active ? '#FFFFFF' : c.textPrimary }} className="text-xs font-bold" numberOfLines={1}>
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        <View>
-          <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
-            Floating Pane Accent
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {ACCENT_OPTIONS.map((opt) => {
-              const active = draft.overlayAccent === opt.id;
-              return (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => {
-                    safeHaptics.impact();
-                    setDraft((p) => ({ ...p, overlayAccent: opt.id }));
-                  }}
-                  style={{
-                    backgroundColor: active ? `${opt.color}22` : c.surfaceAlt,
-                    borderColor: active ? opt.color : c.border,
-                  }}
-                  className="flex-1 min-w-[84px] py-2 px-2 rounded-xl border flex-row items-center justify-center gap-1.5"
-                >
-                  <View style={{ backgroundColor: opt.color }} className="w-2.5 h-2.5 rounded-full" />
-                  <Text style={{ color: c.textPrimary }} className="text-xs font-bold" numberOfLines={1}>
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        <View>
-          <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
-            Tools Shown in Outside-App Sheet
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {ACTION_OPTIONS.map((opt) => {
-              const active = draft.quickActions.includes(opt.id);
-              const Icon = opt.icon;
-              return (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => toggleQuickAction(opt.id)}
-                  style={{
-                    backgroundColor: active ? c.accentSoft : c.surfaceAlt,
-                    borderColor: active ? c.accent : c.border,
-                  }}
-                  className="px-3 py-2 rounded-xl border flex-row items-center gap-1.5"
-                >
-                  <Icon size={13} color={active ? c.accent : c.textTertiary} />
-                  <Text
-                    style={{ color: active ? c.accent : c.textPrimary }}
-                    className="text-xs font-bold"
-                  >
-                    {opt.label}
-                  </Text>
-                  {active && <Check size={12} color={c.accent} />}
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-      </View>
-
-      {/* ── Section 2: Gemini-Style Outside-App Training Rules ── */}
-      <View
-        style={{ backgroundColor: c.surface, borderColor: c.border, borderRadius: radius.lg }}
-        className="p-4 border gap-3"
-      >
-        <View className="flex-row items-center gap-2">
-          <Sliders size={16} color={c.accent} />
-          <Text style={{ color: c.textPrimary }} className="text-sm font-bold">
-            Outside-App Reply Training
-          </Text>
-        </View>
-        <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed">
-          Train how Biblio drafts replies when invoked over WhatsApp, Instagram, or Gmail. Saved rules take effect immediately on live screen reads.
-        </Text>
-
-        <TextInput
-          multiline
-          value={draft.customInstruction}
-          onChangeText={(v) => setDraft((p) => ({ ...p, customInstruction: v }))}
-          placeholder="e.g. Always keep replies warm, include our bank transfer option, never drop below Absolute Floor."
-          placeholderTextColor={c.textTertiary}
-          style={{
-            backgroundColor: c.wellBg,
-            borderColor: c.border,
-            color: c.textPrimary,
-            borderRadius: radius.sm,
-            minHeight: 88,
-            textAlignVertical: 'top',
-          }}
-          className="border px-3.5 py-2.5 text-xs leading-relaxed"
-        />
-
-        <View className="flex-row flex-wrap gap-1.5">
-          {TRAINING_CHIPS.map((chip) => (
-            <Pressable
-              key={chip.label}
-              onPress={() => appendTrainingSnippet(chip.snippet)}
-              style={{ backgroundColor: c.surfaceAlt, borderColor: c.border }}
-              className="px-2.5 py-1.5 rounded-lg border active:opacity-75"
-            >
-              <Text style={{ color: c.accent }} className="text-[11px] font-semibold">
-                + {chip.label}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-      </View>
-
-      {/* ── Section 3: Desktop / Home Screen Widget Appearance & Content ── */}
-      <View
-        style={{ backgroundColor: c.surface, borderColor: c.border, borderRadius: radius.lg }}
-        className="p-4 border gap-4"
-      >
-        <View className="flex-row items-center gap-2">
-          <LayoutGrid size={16} color={c.accent} />
-          <Text style={{ color: c.textPrimary }} className="text-sm font-bold">
-            Desktop / Home Screen Widget
-          </Text>
-        </View>
-
-        <View>
-          <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-1.5">
-            Widget Header Label
-          </Text>
-          <TextInput
-            value={draft.widgetTitle}
-            onChangeText={(v) => setDraft((p) => ({ ...p, widgetTitle: v }))}
-            maxLength={28}
-            placeholder="BIBLIO LIVE"
-            placeholderTextColor={c.textTertiary}
-            style={{
-              backgroundColor: c.wellBg,
-              borderColor: c.border,
-              color: c.textPrimary,
-              borderRadius: radius.sm,
+            onValueChange={(v) => {
+              safeHaptics.impact();
+              setDraft((p) => ({ ...p, showBadge: v }));
             }}
-            className="border px-3.5 py-2.5 text-sm font-semibold"
+            trackColor={{ false: c.border, true: c.accent }}
+            thumbColor="#FFFFFF"
           />
         </View>
+      </View>
 
-        <View>
-          <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
-            Desktop Appearance Theme
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {WIDGET_THEME_OPTIONS.map((t) => {
-              const active = draft.widgetTheme === t.id;
-              return (
-                <Pressable
-                  key={t.id}
-                  onPress={() => {
-                    safeHaptics.impact();
-                    setDraft((p) => ({ ...p, widgetTheme: t.id }));
-                  }}
-                  style={{
-                    backgroundColor: active ? c.accentSoft : c.surfaceAlt,
-                    borderColor: active ? c.accent : c.border,
-                  }}
-                  className="flex-1 min-w-[84px] py-2 px-2 rounded-xl border items-center"
-                >
-                  <Text
-                    style={{ color: active ? c.accent : c.textPrimary }}
-                    className="text-xs font-bold"
-                    numberOfLines={1}
-                  >
-                    {t.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        <View>
-          <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
-            Metrics Shown on Widget (Select 1–3)
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {WIDGET_METRIC_OPTIONS.map((m) => {
-              const active = draft.widgetMetrics.includes(m.id);
-              return (
-                <Pressable
-                  key={m.id}
-                  onPress={() => toggleWidgetMetric(m.id)}
-                  style={{
-                    backgroundColor: active ? c.accentSoft : c.surfaceAlt,
-                    borderColor: active ? c.accent : c.border,
-                  }}
-                  className="px-3 py-2 rounded-xl border flex-row items-center gap-1.5"
-                >
-                  <Text
-                    style={{ color: active ? c.accent : c.textPrimary }}
-                    className="text-xs font-bold"
-                  >
-                    {m.label}
-                  </Text>
-                  {active && <Check size={12} color={c.accent} />}
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        <View>
-          <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-2">
-            Tap Widget Opens
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {WIDGET_TAP_OPTIONS.map((opt) => {
-              const active = draft.widgetTapAction === opt.id;
-              return (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => {
-                    safeHaptics.impact();
-                    setDraft((p) => ({ ...p, widgetTapAction: opt.id }));
-                  }}
-                  style={{
-                    backgroundColor: active ? c.accent : c.surfaceAlt,
-                    borderColor: active ? c.accent : c.border,
-                  }}
-                  className="flex-1 min-w-[88px] py-2 px-2 rounded-xl border items-center"
-                >
-                  <Text
-                    style={{ color: active ? '#FFFFFF' : c.textPrimary }}
-                    className="text-xs font-bold text-center"
-                    numberOfLines={1}
-                  >
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        {Platform.OS === 'android' && (
-          <Pressable
-            onPress={handlePinWidget}
-            style={{ backgroundColor: c.surfaceAlt, borderColor: c.border }}
-            className="py-3 px-4 rounded-xl border flex-row items-center justify-center gap-2 active:opacity-80"
-          >
-            <ExternalLink size={15} color={c.accent} />
-            <Text style={{ color: c.textPrimary }} className="text-xs font-bold">
-              Place Widget on Desktop / Home Screen
+      {/* ── 3. Progressive Disclosure Accordions (Clean & Uncluttered) ── */}
+      <View
+        style={{ backgroundColor: c.surface, borderColor: c.border, borderRadius: 22 }}
+        className="border overflow-hidden"
+      >
+        {/* Accordion A: Appearance & Position */}
+        <Pressable
+          onPress={() => toggleSection('appearance')}
+          className="px-4 py-4 flex-row items-center justify-between active:opacity-75"
+        >
+          <View className="flex-row items-center gap-3 flex-1 pr-2">
+            <Layers size={18} color={c.accent} />
+            <Text style={{ color: c.textPrimary }} className="text-[15px] font-semibold">
+              Appearance & Position
             </Text>
-          </Pressable>
+          </View>
+          <View className="flex-row items-center gap-2">
+            <Text style={{ color: c.textTertiary }} className="text-xs">
+              {dockLabel} · {accentLabel}
+            </Text>
+            {openSection === 'appearance' ? (
+              <ChevronUp size={16} color={c.textTertiary} />
+            ) : (
+              <ChevronDown size={16} color={c.textTertiary} />
+            )}
+          </View>
+        </Pressable>
+
+        {openSection === 'appearance' && (
+          <Animated.View entering={FadeInDown.duration(180)} className="px-4 pb-4 gap-4">
+            <View>
+              <Text style={{ color: c.textTertiary }} className="text-[11px] font-bold uppercase tracking-wider mb-2">
+                Dock Side
+              </Text>
+              <View className="flex-row gap-2">
+                {DOCK_OPTIONS.map((opt) => {
+                  const active = draft.dockSide === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => {
+                        safeHaptics.impact();
+                        setDraft((p) => ({ ...p, dockSide: opt.id }));
+                      }}
+                      style={{
+                        backgroundColor: active ? c.accent : c.surfaceAlt,
+                        borderRadius: radius.pill,
+                      }}
+                      className="flex-1 py-2 items-center"
+                    >
+                      <Text style={{ color: active ? '#FFFFFF' : c.textPrimary }} className="text-xs font-bold">
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View>
+              <Text style={{ color: c.textTertiary }} className="text-[11px] font-bold uppercase tracking-wider mb-2">
+                Accent Color
+              </Text>
+              <View className="flex-row gap-2">
+                {ACCENT_OPTIONS.map((opt) => {
+                  const active = draft.overlayAccent === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => {
+                        safeHaptics.impact();
+                        setDraft((p) => ({ ...p, overlayAccent: opt.id }));
+                      }}
+                      style={{
+                        backgroundColor: active ? `${opt.color}20` : c.surfaceAlt,
+                        borderColor: active ? opt.color : 'transparent',
+                        borderWidth: 1.5,
+                        borderRadius: radius.pill,
+                      }}
+                      className="flex-1 py-2 flex-row items-center justify-center gap-1.5"
+                    >
+                      <View style={{ backgroundColor: opt.color }} className="w-2.5 h-2.5 rounded-full" />
+                      <Text style={{ color: c.textPrimary }} className="text-xs font-semibold">
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View>
+              <Text style={{ color: c.textTertiary }} className="text-[11px] font-bold uppercase tracking-wider mb-2">
+                Quick Tools
+              </Text>
+              <View className="flex-row flex-wrap gap-2">
+                {ACTION_OPTIONS.map((opt) => {
+                  const active = draft.quickActions.includes(opt.id);
+                  const Icon = opt.icon;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => toggleQuickAction(opt.id)}
+                      style={{
+                        backgroundColor: active ? c.accentSoft : c.surfaceAlt,
+                        borderRadius: radius.pill,
+                      }}
+                      className="px-3 py-2 flex-row items-center gap-1.5"
+                    >
+                      <Icon size={13} color={active ? c.accent : c.textTertiary} />
+                      <Text style={{ color: active ? c.accent : c.textPrimary }} className="text-xs font-semibold">
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          </Animated.View>
+        )}
+
+        <View style={{ height: 1, backgroundColor: c.border, marginHorizontal: 16 }} />
+
+        {/* Accordion B: Reply Training */}
+        <Pressable
+          onPress={() => toggleSection('training')}
+          className="px-4 py-4 flex-row items-center justify-between active:opacity-75"
+        >
+          <View className="flex-row items-center gap-3 flex-1 pr-2">
+            <Sliders size={18} color={c.accent} />
+            <Text style={{ color: c.textPrimary }} className="text-[15px] font-semibold">
+              Reply Training
+            </Text>
+          </View>
+          <View className="flex-row items-center gap-2">
+            <Text style={{ color: c.textTertiary }} className="text-xs">
+              {ruleCount > 0 ? `${ruleCount} rule${ruleCount === 1 ? '' : 's'}` : 'Default'}
+            </Text>
+            {openSection === 'training' ? (
+              <ChevronUp size={16} color={c.textTertiary} />
+            ) : (
+              <ChevronDown size={16} color={c.textTertiary} />
+            )}
+          </View>
+        </Pressable>
+
+        {openSection === 'training' && (
+          <Animated.View entering={FadeInDown.duration(180)} className="px-4 pb-4 gap-3">
+            <TextInput
+              multiline
+              value={draft.customInstruction}
+              onChangeText={(v) => setDraft((p) => ({ ...p, customInstruction: v }))}
+              placeholder="Tell Biblio how to draft replies over WhatsApp or Instagram..."
+              placeholderTextColor={c.textTertiary}
+              style={{
+                backgroundColor: c.wellBg,
+                color: c.textPrimary,
+                borderRadius: 14,
+                minHeight: 88,
+                textAlignVertical: 'top',
+              }}
+              className="px-3.5 py-2.5 text-xs leading-relaxed"
+            />
+            <View className="flex-row flex-wrap gap-1.5">
+              {TRAINING_CHIPS.map((chip) => (
+                <Pressable
+                  key={chip.label}
+                  onPress={() => appendTrainingSnippet(chip.snippet)}
+                  style={{ backgroundColor: c.surfaceAlt, borderRadius: radius.pill }}
+                  className="px-3 py-1.5 active:opacity-75"
+                >
+                  <Text style={{ color: c.accent }} className="text-[11px] font-semibold">
+                    + {chip.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </Animated.View>
+        )}
+
+        <View style={{ height: 1, backgroundColor: c.border, marginHorizontal: 16 }} />
+
+        {/* Accordion C: Home Screen Widget */}
+        <Pressable
+          onPress={() => toggleSection('widget')}
+          className="px-4 py-4 flex-row items-center justify-between active:opacity-75"
+        >
+          <View className="flex-row items-center gap-3 flex-1 pr-2">
+            <LayoutGrid size={18} color={c.accent} />
+            <Text style={{ color: c.textPrimary }} className="text-[15px] font-semibold">
+              Home Screen Widget
+            </Text>
+          </View>
+          <View className="flex-row items-center gap-2">
+            <Text style={{ color: c.textTertiary }} className="text-xs">
+              {widgetThemeStyle.label} · {draft.widgetMetrics.length} stats
+            </Text>
+            {openSection === 'widget' ? (
+              <ChevronUp size={16} color={c.textTertiary} />
+            ) : (
+              <ChevronDown size={16} color={c.textTertiary} />
+            )}
+          </View>
+        </Pressable>
+
+        {openSection === 'widget' && (
+          <Animated.View entering={FadeInDown.duration(180)} className="px-4 pb-4 gap-4">
+            <View>
+              <Text style={{ color: c.textTertiary }} className="text-[11px] font-bold uppercase tracking-wider mb-1.5">
+                Header Label
+              </Text>
+              <TextInput
+                value={draft.widgetTitle}
+                onChangeText={(v) => setDraft((p) => ({ ...p, widgetTitle: v }))}
+                maxLength={28}
+                placeholder="BIBLIO LIVE"
+                placeholderTextColor={c.textTertiary}
+                style={{ backgroundColor: c.wellBg, color: c.textPrimary, borderRadius: 12 }}
+                className="px-3.5 py-2.5 text-sm font-semibold"
+              />
+            </View>
+
+            <View>
+              <Text style={{ color: c.textTertiary }} className="text-[11px] font-bold uppercase tracking-wider mb-2">
+                Theme
+              </Text>
+              <View className="flex-row gap-2">
+                {WIDGET_THEME_OPTIONS.map((t) => {
+                  const active = draft.widgetTheme === t.id;
+                  return (
+                    <Pressable
+                      key={t.id}
+                      onPress={() => {
+                        safeHaptics.impact();
+                        setDraft((p) => ({ ...p, widgetTheme: t.id }));
+                      }}
+                      style={{
+                        backgroundColor: active ? c.accentSoft : c.surfaceAlt,
+                        borderRadius: radius.pill,
+                      }}
+                      className="flex-1 py-2 items-center"
+                    >
+                      <Text style={{ color: active ? c.accent : c.textPrimary }} className="text-xs font-bold">
+                        {t.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View>
+              <Text style={{ color: c.textTertiary }} className="text-[11px] font-bold uppercase tracking-wider mb-2">
+                Metrics (1–3)
+              </Text>
+              <View className="flex-row flex-wrap gap-2">
+                {WIDGET_METRIC_OPTIONS.map((m) => {
+                  const active = draft.widgetMetrics.includes(m.id);
+                  return (
+                    <Pressable
+                      key={m.id}
+                      onPress={() => toggleWidgetMetric(m.id)}
+                      style={{
+                        backgroundColor: active ? c.accentSoft : c.surfaceAlt,
+                        borderRadius: radius.pill,
+                      }}
+                      className="px-3 py-1.5 flex-row items-center gap-1"
+                    >
+                      <Text style={{ color: active ? c.accent : c.textPrimary }} className="text-xs font-semibold">
+                        {m.label}
+                      </Text>
+                      {active && <Check size={12} color={c.accent} />}
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View>
+              <Text style={{ color: c.textTertiary }} className="text-[11px] font-bold uppercase tracking-wider mb-2">
+                Tap Opens
+              </Text>
+              <View className="flex-row gap-2">
+                {WIDGET_TAP_OPTIONS.map((opt) => {
+                  const active = draft.widgetTapAction === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => {
+                        safeHaptics.impact();
+                        setDraft((p) => ({ ...p, widgetTapAction: opt.id }));
+                      }}
+                      style={{
+                        backgroundColor: active ? c.accent : c.surfaceAlt,
+                        borderRadius: radius.pill,
+                      }}
+                      className="flex-1 py-2 items-center"
+                    >
+                      <Text style={{ color: active ? '#FFFFFF' : c.textPrimary }} className="text-xs font-bold">
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            {Platform.OS === 'android' && (
+              <SpringPressable
+                onPress={handlePinWidget}
+                style={{ backgroundColor: c.surfaceAlt, borderRadius: 14 }}
+                className="py-3 flex-row items-center justify-center gap-2"
+              >
+                <ExternalLink size={14} color={c.accent} />
+                <Text style={{ color: c.textPrimary }} className="text-xs font-bold">
+                  Place Widget on Home Screen
+                </Text>
+              </SpringPressable>
+            )}
+          </Animated.View>
         )}
       </View>
 
-      {/* ── Primary Save CTA ── */}
-      <Pressable
+      {/* ── 4. Single Calm Primary Save Action ── */}
+      <SpringPressable
         onPress={handleSaveAll}
         disabled={updateConfig.isPending}
-        style={{ backgroundColor: c.accent }}
-        className="py-3.5 rounded-xl items-center justify-center flex-row gap-2 active:opacity-85 mb-6"
+        style={{ backgroundColor: c.accent, borderRadius: radius.pill, ...shadows.sm }}
+        className="py-3.5 items-center justify-center flex-row gap-2"
       >
         {updateConfig.isPending ? (
           <InlineLoadingDots color="#FFFFFF" />
         ) : (
-          <>
-            <ShieldCheck size={16} color="#FFFFFF" />
-            <Text className="text-white font-bold text-sm">
-              Save Outside-App & Widget Config
-            </Text>
-          </>
+          <Text className="text-white font-bold text-sm">Save Preferences</Text>
         )}
-      </Pressable>
-    </View>
+      </SpringPressable>
+    </Animated.View>
   );
 }

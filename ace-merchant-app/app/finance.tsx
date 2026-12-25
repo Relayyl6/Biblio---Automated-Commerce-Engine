@@ -3,7 +3,7 @@ import { View, Text, ScrollView, Pressable, RefreshControl } from 'react-native'
 import { useRouter } from 'expo-router';
 import { CreditCard, Receipt, Share2, AlertTriangle, RefreshCw, MessageCircle } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
-import { useFinanceData, useSendChatMessage } from '../src/api/client';
+import { useFinanceData, useSendChatMessage, useDisputes, useResolveDispute } from '../src/api/client';
 import { useAlert } from '../src/store/alertStore';
 import { colors, radius, shadows, typography } from '../theme';
 import { ScreenHeader } from '../src/components/ScreenHeader';
@@ -11,18 +11,21 @@ import { FinanceSkeleton, InlineLoadingDots } from '../src/components/PulsingSke
 import { EmptyState } from '../src/components/EmptyState';
 import { StatusPill } from '../src/components/StatusPill';
 import { MarketReceipt } from '../src/components/MarketReceipt';
+import { StatTile } from '../src/components/StatTile';
 import { safeHaptics } from '../src/utils/sanitizers';
 
 export default function FinanceScreen() {
   const router = useRouter();
   const { data, isLoading, isError, error, refetch, isRefetching } = useFinanceData();
+  const { data: disputes = [], refetch: refetchDisputes } = useDisputes();
+  const resolveDispute = useResolveDispute();
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
   const alert = useAlert();
   const sendChatMessage = useSendChatMessage();
   const [sendingId, setSendingId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'ledger' | 'margins'>('ledger');
+  const [activeTab, setActiveTab] = useState<'ledger' | 'margins' | 'disputes'>('ledger');
 
   const handleExportSummary = () => {
     const totalRev = (data?.reconciliation || []).reduce((acc: number, r: any) => acc + Number(r?.total || 0), 0);
@@ -83,7 +86,7 @@ export default function FinanceScreen() {
         }
       />
 
-      {/* Figma SegmentedTabs: Ledger | Margins */}
+      {/* SegmentedTabs: Transfers | Margins | Disputes */}
       <View
         style={{ backgroundColor: c.wellBg, borderRadius: radius.pill }}
         className="mx-4 mb-3 p-1 flex-row items-center"
@@ -97,8 +100,8 @@ export default function FinanceScreen() {
           }}
           className="flex-1 py-2 items-center justify-center"
         >
-          <Text style={{ color: activeTab === 'ledger' ? c.textPrimary : c.textSecondary }} className="text-xs font-bold">
-            Wallet & Transfers
+          <Text style={{ color: activeTab === 'ledger' ? c.textPrimary : c.textSecondary }} className="text-[11px] font-bold">
+            Transfers
           </Text>
         </Pressable>
         <Pressable
@@ -110,8 +113,21 @@ export default function FinanceScreen() {
           }}
           className="flex-1 py-2 items-center justify-center"
         >
-          <Text style={{ color: activeTab === 'margins' ? c.textPrimary : c.textSecondary }} className="text-xs font-bold">
-            Activity & Margins
+          <Text style={{ color: activeTab === 'margins' ? c.textPrimary : c.textSecondary }} className="text-[11px] font-bold">
+            Margins
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={() => { safeHaptics.impact(); setActiveTab('disputes'); }}
+          style={{
+            backgroundColor: activeTab === 'disputes' ? c.surface : 'transparent',
+            borderRadius: radius.pill,
+            ...(activeTab === 'disputes' ? shadows.sm : {}),
+          }}
+          className="flex-1 py-2 items-center justify-center"
+        >
+          <Text style={{ color: activeTab === 'disputes' ? c.textPrimary : c.textSecondary }} className="text-[11px] font-bold">
+            Disputes{disputes.length > 0 ? ` (${disputes.length})` : ''}
           </Text>
         </Pressable>
       </View>
@@ -120,7 +136,17 @@ export default function FinanceScreen() {
         className="flex-1 px-4"
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{ paddingBottom: 120 }}
-        refreshControl={<RefreshControl refreshing={isRefetching} onRefresh={() => { void refetch(); }} tintColor={c.accent} colors={[c.accent]} />}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefetching}
+            onRefresh={() => {
+              void refetch();
+              void refetchDisputes();
+            }}
+            tintColor={c.accent}
+            colors={[c.accent]}
+          />
+        }
       >
         {/* Error Banner with Retry */}
         {isError && (
@@ -150,6 +176,24 @@ export default function FinanceScreen() {
             totalLabel="Settled Balance"
             totalAmount={totalSettled}
             stamp={totalOutstanding > 0 ? 'HELD' : 'PAID'}
+          />
+        </View>
+
+        {/* StatTile KPI Pair */}
+        <View className="flex-row gap-3 mb-4">
+          <StatTile
+            icon={CreditCard}
+            iconColor={c.settled}
+            label="Settled"
+            value={`₦${totalSettled.toLocaleString()}`}
+            caption={`${(data?.reconciliation || []).length} channel(s)`}
+          />
+          <StatTile
+            icon={Receipt}
+            iconColor={totalOutstanding > 0 ? c.review : c.accent}
+            label="Pending"
+            value={`₦${totalOutstanding.toLocaleString()}`}
+            caption={`${(data?.outstanding || []).length} awaiting alert`}
           />
         </View>
 
@@ -270,7 +314,7 @@ export default function FinanceScreen() {
               )}
             </View>
           </>
-        ) : (
+        ) : activeTab === 'margins' ? (
           /* Margin Analysis */
           <View
             style={{
@@ -311,9 +355,87 @@ export default function FinanceScreen() {
               ))
             )}
           </View>
+        ) : (
+          /* Customer Order Disputes & Refund Queue */
+          <View
+            style={{
+              backgroundColor: c.surface,
+              borderColor: c.border,
+              borderRadius: radius.md,
+              ...shadows.sm,
+            }}
+            className="p-5 border mb-6"
+          >
+            <Text style={{ color: c.textPrimary }} className="text-lg font-bold tracking-tight mb-3">
+              Order Disputes ({disputes.length})
+            </Text>
+            {disputes.length === 0 ? (
+              <Text style={{ color: c.textSecondary }} className="text-sm leading-relaxed">
+                No open refund disputes. Any flagged transfer or customer claim appears here for your approval.
+              </Text>
+            ) : (
+              disputes.map((d) => (
+                <View
+                  key={d.id}
+                  style={{ borderTopColor: c.border, borderTopWidth: 1 }}
+                  className="py-3.5 gap-2"
+                >
+                  <View className="flex-row items-center justify-between">
+                    <Text style={{ color: c.textPrimary }} className="text-sm font-bold flex-1 pr-2" numberOfLines={1}>
+                      Order #{String(d.order_id || d.id).slice(0, 8)}
+                    </Text>
+                    <StatusPill
+                      label={String(d.status || 'pending_review').replace(/_/g, ' ').toUpperCase()}
+                      tone={d.status === 'approved' ? 'settled' : d.status === 'rejected' ? 'alert' : 'review'}
+                    />
+                  </View>
+                  <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed">
+                    {d.reason || 'Customer requested order review.'}
+                  </Text>
+                  <Text style={{ color: c.textPrimary, ...typography.mono }} className="text-sm font-bold">
+                    Refund Claim: ₦{Number(d.refund_amount_ngn || 0).toLocaleString()}
+                  </Text>
+                  {d.status === 'pending_review' ? (
+                    <View className="flex-row gap-2 pt-1">
+                      <Pressable
+                        onPress={async () => {
+                          safeHaptics.impact();
+                          try {
+                            await resolveDispute.mutateAsync({ disputeId: d.id, decision: 'approve' });
+                            alert.success('Dispute Approved', 'Refund decision recorded.');
+                          } catch (e: any) {
+                            alert.error('Error', e?.message || 'Could not approve dispute.');
+                          }
+                        }}
+                        style={{ backgroundColor: c.accent, borderRadius: radius.pill }}
+                        className="flex-1 py-2.5 items-center"
+                      >
+                        <Text className="text-white text-xs font-bold">Approve Refund</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={async () => {
+                          safeHaptics.impact();
+                          try {
+                            await resolveDispute.mutateAsync({ disputeId: d.id, decision: 'reject' });
+                            alert.info('Dispute Rejected', 'Order dispute marked rejected.');
+                          } catch (e: any) {
+                            alert.error('Error', e?.message || 'Could not reject dispute.');
+                          }
+                        }}
+                        style={{ backgroundColor: c.surfaceAlt, borderColor: c.border, borderRadius: radius.pill }}
+                        className="flex-1 py-2.5 border items-center"
+                      >
+                        <Text style={{ color: c.danger }} className="text-xs font-bold">Reject</Text>
+                      </Pressable>
+                    </View>
+                  ) : null}
+                </View>
+              ))
+            )}
+          </View>
         )}
 
-        {!hasReconciliation && !hasOutstanding && !hasMargins && !isError && (
+        {activeTab !== 'disputes' && !hasReconciliation && !hasOutstanding && !hasMargins && !isError && (
           <EmptyState
             beanState="blankOrder"
             title="No orders or transfers yet"

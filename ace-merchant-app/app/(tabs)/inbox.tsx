@@ -582,6 +582,25 @@ export default function InboxScreen() {
                     Manage CRM & Inventory
                   </Text>
                 </Pressable>
+
+                <Pressable
+                  onPress={async () => {
+                    safeHaptics.impact();
+                    try {
+                      await seedMutation.mutateAsync();
+                      alert.success('Drafts Loaded', 'Sample action cards added to your Inbox deck.');
+                    } catch (e: any) {
+                      alert.error('Could Not Load', e?.message || 'Try again in a moment.');
+                    }
+                  }}
+                  disabled={seedMutation.isPending}
+                  className="py-2.5 px-4 rounded-xl items-center justify-center flex-row active:opacity-75"
+                >
+                  <Sparkles size={13} color={c.accent} />
+                  <Text style={{ color: c.accent }} className="font-bold text-xs ml-1.5">
+                    {seedMutation.isPending ? 'Loading...' : 'Load Sample Drafts'}
+                  </Text>
+                </Pressable>
               </View>
             </View>
           </ScrollView>

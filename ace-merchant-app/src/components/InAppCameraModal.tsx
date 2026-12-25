@@ -233,11 +233,11 @@ export default function InAppCameraModal({
             restock invoices, transfer receipts, and CAC documents.
           </Text>
           <View className="w-full gap-3">
-            <Pressable
+              <Pressable
               onPress={handleRequestPermission}
-              className="w-full py-4 rounded-2xl bg-emerald-500 items-center justify-center active:opacity-80"
+              className="w-full py-4 rounded-2xl bg-[#1B55E2] items-center justify-center active:opacity-80"
             >
-              <Text className="text-black font-bold text-base">
+              <Text className="text-white font-bold text-base">
                 {permission && !permission.granted && !permission.canAskAgain
                   ? 'Open System Settings'
                   : 'Allow Camera Access'}
@@ -271,7 +271,7 @@ export default function InAppCameraModal({
             />
 
             {/* Top Bar on Review Screen */}
-            <View className="pt-12 px-4 pb-4 flex-row items-center justify-between bg-gradient-to-b from-black/80 to-transparent">
+            <View className="pt-12 px-4 pb-4 flex-row items-center justify-between bg-black/40">
               <Pressable
                 onPress={handleRetake}
                 className="w-10 h-10 rounded-full bg-black/60 items-center justify-center border border-white/20 active:opacity-70"
@@ -357,11 +357,11 @@ export default function InAppCameraModal({
 
                 <Pressable
                   onPress={handleConfirm}
-                  style={{ backgroundColor: activeCategoryConfig.color }}
-                  className="flex-2 py-3.5 rounded-2xl items-center justify-center flex-row gap-2 active:opacity-80 px-6"
+                  style={{ backgroundColor: activeCategoryConfig.color, flex: 2 }}
+                  className="py-3.5 rounded-2xl items-center justify-center flex-row gap-2 active:opacity-80 px-6"
                 >
-                  <Check size={18} color="#000000" />
-                  <Text className="text-black font-extrabold text-sm">Send to Copilot</Text>
+                  <Check size={18} color="#FFFFFF" />
+                  <Text className="text-white font-extrabold text-sm">Send to Biblio</Text>
                 </Pressable>
               </View>
             </View>
@@ -377,7 +377,7 @@ export default function InAppCameraModal({
             />
 
             {/* Top Bar Controls */}
-            <View className="pt-12 px-4 pb-3 bg-gradient-to-b from-black/80 via-black/40 to-transparent">
+            <View className="pt-12 px-4 pb-3 bg-black/45">
               <View className="flex-row items-center justify-between mb-3">
                 {/* Close Button */}
                 <Pressable

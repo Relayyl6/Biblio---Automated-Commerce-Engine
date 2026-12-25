@@ -119,12 +119,39 @@ const MemoryExtractionSchema = z.object({
   ).max(3),
 });
 
-const TRIVIAL_MESSAGE_RE = /^(hi|hello|hey|ok|okay|thanks|thank you|cool|yes|no|yo|good morning|good afternoon|good evening|how far|wetin dey)[\s!.?]*$/i;
+const TRIVIAL_MESSAGE_RE = /^(hi|hello|hey|ok|okay|thanks|thank you|cool|yes|no|yo|good morning|good afternoon|good evening|how far|wetin dey|test|testing)[\s!.?]*$/i;
+const TRANSIENT_QUERY_RE = /^(show|list|check|what is|what's|how much|send|draft|book|fetch|get|tell me my|did i)\b/i;
+const DURABLE_SIGNAL_RE = /\b(always|never|every\s+(day|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d+(st|nd|rd|th))|usually|normally|prefer|prefers|favorite|favourite|i\s+like|don'?t\s+like|hate|love|remember|rule|policy|habit|routine|restock\s+.*\b(on|around|every|by)\b|no\s+deliver|only\s+deliver|minimum|floor|max\s+discount|margin)\b/i;
+const MAX_MEMORIES_PER_MERCHANT = 30;
+
+function tokenSet(str: string): Set<string> {
+  return new Set(
+    str
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3)
+  );
+}
+
+function isNearDuplicate(a: string, b: string): boolean {
+  if (a.trim().toLowerCase() === b.trim().toLowerCase()) return true;
+  const setA = tokenSet(a);
+  const setB = tokenSet(b);
+  if (setA.size === 0 || setB.size === 0) return false;
+  let overlap = 0;
+  for (const w of setA) {
+    if (setB.has(w)) overlap += 1;
+  }
+  const union = setA.size + setB.size - overlap;
+  return union > 0 && overlap / union >= 0.65;
+}
 
 /**
- * Asynchronously inspects a chat turn and extracts ONLY durable facts, habits,
- * restock patterns, pricing preferences, or personal tastes into the central
- * merchant_memories table shared across every session.
+ * Asynchronously inspects a chat turn and promotes ONLY high-value, durable
+ * facts, behavioral patterns, restock rhythms, pricing rules, or personal
+ * preferences into the central merchant_memories table shared across sessions.
+ * Mundane chatter, one-off queries, and low-confidence notes are strictly rejected.
  */
 export async function extractAndPersistMemories(params: {
   merchantId: string;
@@ -134,61 +161,74 @@ export async function extractAndPersistMemories(params: {
 }): Promise<number> {
   const { merchantId, sessionId, userText, assistantReply } = params;
   const cleanUser = (userText || "").trim();
-  if (cleanUser.length < 10 || TRIVIAL_MESSAGE_RE.test(cleanUser)) {
+  if (cleanUser.length < 16 || TRIVIAL_MESSAGE_RE.test(cleanUser)) {
+    return 0;
+  }
+  // Reject mundane one-off lookup queries unless they explicitly state a lasting rule/pattern
+  if (TRANSIENT_QUERY_RE.test(cleanUser) && !DURABLE_SIGNAL_RE.test(cleanUser)) {
     return 0;
   }
 
   await ensureSessionsAndMemorySchema();
-  const existing = await getMerchantMemories(merchantId, 30);
+  const existing = await getMerchantMemories(merchantId, MAX_MEMORIES_PER_MERCHANT + 10);
   const existingList = existing.map((e) => `- [${e.category}] ${e.fact}`).join("\n");
 
   try {
     const res = await generateStructuredObject({
       role: "fast",
       schemaName: "MerchantMemoryExtraction",
-      schemaDescription: "Extract durable merchant preferences, recurring patterns, and business facts across sessions",
+      schemaDescription: "Curate ONLY high-value durable facts worthy of cross-session shared memory",
       schema: MemoryExtractionSchema,
       metering: { merchantId, feature: "merchant_memory_extraction" },
       system: [
-        "You are Biblio's long-term memory curator for a merchant.",
-        "Decide whether the merchant's latest message contains ANY durable, reusable knowledge worth remembering across future chat sessions.",
-        "STORE ONLY lasting items such as:",
-        "- Personal/merchant preferences (e.g., 'Merchant likes mango', 'Prefers concise English replies')",
-        "- Recurring restock/order rhythms (e.g., 'Usually restocks iPhone 13 around the 12th of every month')",
-        "- Pricing/negotiation habits (e.g., 'Never discounts flagship phones below ₦500k')",
-        "- Schedule, delivery, or customer patterns (e.g., 'Avoids deliveries on Sundays')",
-        "- Core store facts not yet captured in existing memory",
-        "DO NOT store one-off greetings, status checks ('show my stock'), ephemeral questions, or facts already listed in Existing Memories.",
-        "Write each fact as one crisp third-person sentence (max 180 chars). Return shouldStore=false and items=[] if nothing durable was revealed.",
+        "You are Biblio's strict long-term memory gatekeeper.",
+        "Almost ALL messages are ephemeral and must NOT be stored.",
+        "Only set shouldStore=true if the merchant clearly reveals a LASTING, CROSS-SESSION fact worthy of permanent shared memory, such as:",
+        "- Personal/brand preference ('Merchant likes mango', 'Always reply in concise English')",
+        "- Recurring restock/order cadence ('Restocks iPhone 13 around the 12th of every month')",
+        "- Standing pricing or negotiation rule ('Never discounts flagship phones below ₦500k')",
+        "- Standing schedule/delivery constraint ('No deliveries on Sundays')",
+        "- Core customer or supplier habit that applies repeatedly over time",
+        "STRICTLY REJECT: greetings, one-off questions, single orders, temporary stock checks, jokes, or anything already covered by Existing Memories.",
+        "Every stored item MUST have confidence >= 0.82. Return shouldStore=false and items=[] when in doubt.",
       ].join("\n"),
       prompt: [
-        `Existing Memories:\n${existingList || "(none)"}`,
+        `Existing Shared Memories:\n${existingList || "(none)"}`,
         `Merchant Message:\n${cleanUser}`,
-        `Assistant Reply (context only):\n${(assistantReply || "").slice(0, 600)}`,
+        `Assistant Reply (context only):\n${(assistantReply || "").slice(0, 500)}`,
       ].join("\n\n"),
     });
 
     if (!res.object.shouldStore || !res.object.items.length) return 0;
 
     let saved = 0;
+    const seenFacts = existing.map((e) => e.fact);
     for (const item of res.object.items) {
+      if (item.confidence < 0.82) continue;
       const fact = item.fact.trim();
-      if (fact.length < 6) continue;
-      // Basic case-insensitive deduplication against existing facts
-      const dup = existing.some(
-        (e) => e.fact.toLowerCase() === fact.toLowerCase()
-      );
-      if (dup) continue;
+      if (fact.length < 10) continue;
+      if (seenFacts.some((prev) => isNearDuplicate(prev, fact))) continue;
 
       await sql`
         INSERT INTO merchant_memories (merchant_id, category, fact, confidence, source_session_id)
         VALUES (${merchantId}::uuid, ${item.category}, ${fact}, ${item.confidence}, ${sessionId || null})
       `;
+      seenFacts.push(fact);
       saved += 1;
     }
 
     if (saved > 0) {
-      logger.info("[MerchantMemory] Learned new durable facts", { merchantId, saved });
+      // Keep shared memory sharp: prune oldest lowest-confidence items beyond MAX_MEMORIES_PER_MERCHANT
+      await sql`
+        DELETE FROM merchant_memories
+        WHERE id IN (
+          SELECT id FROM merchant_memories
+          WHERE merchant_id = ${merchantId}::uuid
+          ORDER BY confidence DESC, updated_at DESC
+          OFFSET ${MAX_MEMORIES_PER_MERCHANT}
+        )
+      `.catch(() => {});
+      logger.info("[MerchantMemory] Promoted worthy durable facts", { merchantId, saved });
     }
     return saved;
   } catch (err: any) {

@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import Animated, { FadeInDown, FadeOutUp } from 'react-native-reanimated';
+import Animated, { FadeInDown, FadeOutUp, LinearTransition } from 'react-native-reanimated';
 import {
   View,
   Text,
@@ -106,6 +106,7 @@ import { BeanMascot } from '../src/components/BeanMascot';
 import { useKeyboardBottomInset } from '../src/hooks/useKeyboardBottomInset';
 import InAppCameraModal, { CapturedMediaResult } from '../src/components/InAppCameraModal';
 import { BibloWorkingStrip } from '../src/components/MarketReceipt';
+import { SpringPressable } from '../src/components/SpringPressable';
 import { safeHaptics } from '../src/utils/sanitizers';
 
 type ChannelFilter = 'all' | 'whatsapp' | 'in_app';
@@ -1565,9 +1566,10 @@ export default function BiblioAssistantScreen() {
               <View className="flex-row items-center gap-2">
                 <Pressable
                   onPress={() => handleResolveQuarantine(item.id, 'reply_as_biblio')}
-                  className="px-3 py-1.5 rounded-xl bg-blue-500 active:opacity-80 shadow-xs"
+                  style={{ backgroundColor: c.accent }}
+                  className="px-3 py-1.5 rounded-xl active:opacity-80"
                 >
-                  <Text className="text-black text-xs font-bold">Reply as Biblio</Text>
+                  <Text className="text-white text-xs font-bold">Reply as Biblio</Text>
                 </Pressable>
 
                 <Pressable
@@ -1632,10 +1634,10 @@ export default function BiblioAssistantScreen() {
                   <BibloWorkingStrip steps={liveAgentSteps} />
                 )}
                 {typedDraftText ? (
-                  <View className="flex-row justify-start items-start">
-                    <View className="w-9 h-9 rounded-full items-center justify-center mr-2 mt-1 overflow-visible">
-                      <BeanMascot state="gotIt" size="xs" />
-                    </View>
+                  <Animated.View
+                    entering={FadeInDown.duration(220).springify().damping(18)}
+                    className="flex-row justify-start items-start"
+                  >
                     <View
                       style={{
                         backgroundColor: isDark ? '#1A2438' : '#FFFFFF',
@@ -1644,7 +1646,7 @@ export default function BiblioAssistantScreen() {
                         borderRadius: 18,
                         borderBottomLeftRadius: 4,
                         opacity: 1,
-                        maxWidth: '84%',
+                        maxWidth: '88%',
                       }}
                       className="p-3.5 shadow-sm"
                     >
@@ -1661,7 +1663,7 @@ export default function BiblioAssistantScreen() {
                         )}
                       </Text>
                     </View>
-                  </View>
+                  </Animated.View>
                 ) : null}
               </View>
             ) : undefined
@@ -1690,23 +1692,18 @@ export default function BiblioAssistantScreen() {
                 : null);
 
             return (
-              <View
-                className={`mb-4 flex-row ${isAgent ? 'justify-start' : 'justify-end'}`}
+              <Animated.View
+                entering={FadeInDown.duration(220).springify().damping(18)}
+                layout={LinearTransition.springify().damping(20)}
+                className={`mb-3.5 flex-row ${isAgent ? 'justify-start' : 'justify-end'}`}
               >
-                {/* Agent Avatar */}
-                {isAgent && (
-                  <View className="w-9 h-9 rounded-full items-center justify-center mr-2 self-start mt-1 overflow-visible">
-                    <BeanMascot state="gotIt" size="xs" />
-                  </View>
-                )}
-
-                {/* Message Bubble Container */}
-                <View style={{ maxWidth: '84%' }}>
+                {/* Message Bubble Container (clean background differentiation — no repetitive avatar logo) */}
+                <View style={{ maxWidth: '88%' }}>
                   <View
                     style={{
                       backgroundColor: isAgent
                         ? isDark
-                          ? '#1E293B'
+                          ? '#1A202B'
                           : '#FFFFFF'
                         : c.accent,
                       borderColor: isAgent ? c.border : 'transparent',
@@ -1750,7 +1747,7 @@ export default function BiblioAssistantScreen() {
                       <View className="flex-row items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 self-start mb-2">
                         <Mic size={12} color="#F43F5E" />
                         <Text className="text-[10px] font-bold text-rose-600 dark:text-rose-400 uppercase tracking-wider">
-                          Gemini Spoken Voice Note
+                          Voice Note (Whisper)
                         </Text>
                       </View>
                     ) : null}
@@ -1964,7 +1961,7 @@ export default function BiblioAssistantScreen() {
                     </View>
                   </View>
                 </View>
-              </View>
+              </Animated.View>
             );
           }}
         />
@@ -2279,8 +2276,9 @@ export default function BiblioAssistantScreen() {
                 </Pressable>
               </View>
 
-              {/* WhatsApp-style Primary Action Button: Mic when empty, Send when ready */}
-              <Pressable
+              {/* WhatsApp-style Primary Action Button: Mic when empty, Send when ready (tactile spring) */}
+              <SpringPressable
+                scaleTo={0.9}
                 onPress={() => {
                   if (inputText.trim() || attachedMedia) {
                     handleSend();
@@ -2300,7 +2298,7 @@ export default function BiblioAssistantScreen() {
                   shadowOffset: { width: 0, height: 2 },
                   elevation: 4,
                 }}
-                className="items-center justify-center active:opacity-80"
+                className="items-center justify-center"
               >
                 {sendMessageMutation.isPending ? (
                   <InlineLoadingDots color="#FFFFFF" />
@@ -2309,7 +2307,7 @@ export default function BiblioAssistantScreen() {
                 ) : (
                   <Mic size={20} color="#FFFFFF" />
                 )}
-              </Pressable>
+              </SpringPressable>
             </View>
           </View>
         )}
