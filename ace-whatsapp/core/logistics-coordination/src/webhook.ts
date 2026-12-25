@@ -1,22 +1,20 @@
 import crypto from 'node:crypto';
 import fastify, { FastifyInstance } from 'fastify';
 import rawBody from 'fastify-raw-body';
-import { Queue } from 'bullmq';
+import { createQueue, type QueueLike } from '@ace/shared/pgQueue.js';
 import { DispatchRouter } from './router.js';
 import { notifyCustomerOfDelivery } from './notifier.js';
-import { redis, sql, jsonb } from '@ace/shared/clients';
+import { sql, jsonb } from '@ace/shared/clients';
 import { logger } from '@ace/shared/logger.js';
 import { applyOrderTransition } from '../../state-machine/src/applyOrderTransition.js';
 import { markEscrowDelivered } from '../../payment-verification/src/escrowService.js';
 import { storeRawWebhookInbox, markWebhookInboxStatus } from '../../payment-verification/src/webhookInbox.js';
 
 const router = new DispatchRouter();
-let logisticsWebhookQueue: Queue | null = null;
-function getLogisticsQueue(): Queue {
+let logisticsWebhookQueue: QueueLike | null = null;
+function getLogisticsQueue(): QueueLike {
   if (!logisticsWebhookQueue) {
-    logisticsWebhookQueue = new Queue('logistics-webhooks', {
-      connection: { ...redis.options, maxRetriesPerRequest: null },
-    });
+    logisticsWebhookQueue = createQueue('logistics-webhooks');
   }
   return logisticsWebhookQueue;
 }

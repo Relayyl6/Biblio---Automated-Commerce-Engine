@@ -1,6 +1,6 @@
 import { logger } from "@ace/shared/logger.js";
-import { redis, sql } from "@ace/shared/clients.js";
-import { Queue } from "bullmq";
+import { sql } from "@ace/shared/clients.js";
+import { createQueue } from "@ace/shared/pgQueue.js";
 import { interactionFeedback } from "@ace/shared/feedback/interactionFeedback.js";
 
 export async function handlePaymentConfirmed(orderId: string, merchantId: string, customerId: string) {
@@ -20,9 +20,7 @@ export async function handlePaymentConfirmed(orderId: string, merchantId: string
   
   // 2. Queue WhatsApp Receipt via outbound queue
   const receiptText = `🎉 *Payment Received!*\n\nThank you for your payment of ₦${total.toLocaleString()}.\nYour order (${orderId.split('-')[0]}) is now confirmed and is being processed.\n\nWe will notify you once it ships!`;
-  const outboundQueue = new Queue("outbound_messages", {
-    connection: { ...redis.options, maxRetriesPerRequest: null }
-  });
+  const outboundQueue = createQueue("outbound_messages");
 
   await outboundQueue.add("send_whatsapp_receipt", {
     merchantId,
@@ -53,9 +51,7 @@ export async function handlePaymentConfirmed(orderId: string, merchantId: string
   if (autoDispatch) {
     logger.log(`[PostPaymentFlow] Auto-dispatch enabled. Triggering logistics for ${orderId}`);
     
-    const domainQueue = new Queue("domain-events", {
-      connection: { ...redis.options, maxRetriesPerRequest: null }
-    });
+    const domainQueue = createQueue("domain-events");
 
     const pickupAddress = order.pickup_address || merchant?.physical_address?.address || 'Merchant Location';
     const dropoffAddress = order.state?.shipping?.destination || order.pickup_address || 'Customer Delivery Address';

@@ -19,7 +19,7 @@
 import Fastify from "fastify";
 import rawBody from "fastify-raw-body";
 import crypto from "node:crypto";
-import { Queue, Worker } from "bullmq";
+import { createQueue, createWorker } from "@ace/shared/pgQueue.js";
 import { redis, sql } from "@ace/shared/clients";
 import { loadIngestionEnv } from "@ace/shared/env";
 import type { InboundMessage } from "@ace/shared/types";
@@ -39,23 +39,20 @@ await app.register(rawBody, { global: false, runFirst: true });
 
 // ── Inbound Webhook Durable Queue ─────────────────────────────────────
 // Instead of processing in-memory (which risks data loss if the DB is
-// cold/sleeping or the pod crashes), we push raw webhooks into BullMQ.
-const webhookQueue = new Queue("inbound-webhooks", {
-  connection: { ...redis.options, maxRetriesPerRequest: null },
-});
+// cold/sleeping or the pod crashes), we push raw webhooks into the durable queue.
+const webhookQueue = createQueue("inbound-webhooks");
 
-const webhookWorker = new Worker(
+const webhookWorker = createWorker(
   "inbound-webhooks",
   async (job) => {
     await processMessage(job.data as InboundMessage);
   },
   {
-    connection: { ...redis.options, maxRetriesPerRequest: null },
     concurrency: 5,
   }
 );
 
-webhookWorker.on("error", (err) => app.log.error(err, "Webhook worker Redis error"));
+webhookWorker.on("error", (err) => app.log.error(err, "Webhook worker error"));
 webhookWorker.on("failed", (job, err) =>
   app.log.error({ jobId: job?.id, err }, "Webhook processing failed, will retry")
 );

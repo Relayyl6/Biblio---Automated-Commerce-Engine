@@ -135,8 +135,8 @@ export const adminHandlers = {
       const orderRows = await sql`SELECT order_id FROM dispatch_drafts WHERE id = ${cleanId}::uuid`;
       const orderId = orderRows[0]?.order_id;
       if (orderId) {
-        const { Queue } = await import('bullmq');
-        const queue = new Queue('logistics-dispatch', { connection: { ...redis.options, maxRetriesPerRequest: null } });
+        const { createQueue } = await import('@ace/shared/pgQueue.js');
+        const queue = createQueue('logistics-dispatch');
         await queue.add('dispatch_rider_requested', { orderId, merchantId, action: 'dispatch_rider_requested' });
       }
       return `Dispatch draft ${draftId} approved. Delivery rider request queued.`;

@@ -2,11 +2,10 @@ import { logger } from "@ace/shared/logger.js";
 // shared/src/background-jobs/index.ts
 //
 // Role: Multi-App Background Worker Pool
-// Centralizes the BullMQ configuration and worker registry for cross-cutting asynchronous concerns
+// Centralizes the queue configuration and worker registry for cross-cutting asynchronous concerns
 // (e.g., scheduled re-engagement campaigns, delayed communications, analytics flushing).
 
-import { Queue, Worker, QueueEvents, type Job } from 'bullmq';
-import { redis } from '../clients.js';
+import { createQueue, createWorker, type PgJob, type QueueLike, type WorkerLike } from '../pgQueue.js';
 import { dataIntelligence } from '../data-intelligence/engine.js';
 
 export interface BaseJobPayload {
@@ -14,11 +13,11 @@ export interface BaseJobPayload {
   metadata?: Record<string, unknown>;
 }
 
-export type JobHandler<T extends BaseJobPayload> = (job: Job<T>) => Promise<void>;
+export type JobHandler<T extends BaseJobPayload> = (job: PgJob<T>) => Promise<void>;
 
 export class BackgroundEngine {
-  private queues: Map<string, Queue> = new Map();
-  private workers: Map<string, Worker> = new Map();
+  private queues: Map<string, QueueLike<any>> = new Map();
+  private workers: Map<string, WorkerLike<any>> = new Map();
 
   /**
    * Registers a new queue and its corresponding processor.
@@ -27,20 +26,19 @@ export class BackgroundEngine {
     queueName: string, 
     handler: JobHandler<T>, 
     concurrency: number = 5
-  ): Queue<T> {
+  ): QueueLike<T> {
     if (this.queues.has(queueName)) {
-      return this.queues.get(queueName) as Queue<T>;
+      return this.queues.get(queueName) as QueueLike<T>;
     }
 
-    const queue = new Queue<T>(queueName, { connection: redis as any });
+    const queue = createQueue<T>(queueName);
     this.queues.set(queueName, queue);
 
-    const worker = new Worker<T>(queueName, handler, {
-      connection: redis as any,
+    const worker = createWorker<T>(queueName, handler, {
       concurrency
     });
 
-    worker.on('failed', async (job: Job<T> | undefined, err: Error) => {
+    worker.on('failed', async (job: PgJob<T> | undefined, err: Error) => {
       logger.error(`[WorkerEngine] ❌ Job ${job?.id} in ${queueName} failed:`, err);
       if (job) {
         await dataIntelligence.auditLog({
@@ -52,7 +50,7 @@ export class BackgroundEngine {
       }
     });
 
-    worker.on('completed', (job: Job<T>) => {
+    worker.on('completed', (job: PgJob<T>) => {
       logger.log(`[WorkerEngine] ✅ Job ${job.id} in ${queueName} completed successfully.`);
     });
 

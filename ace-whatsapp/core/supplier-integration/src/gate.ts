@@ -1,14 +1,11 @@
 import { sql } from '@ace/shared/clients.js';
-import { Queue } from 'bullmq';
-import { redis } from '@ace/shared/clients.js';
+import { createQueue } from '@ace/shared/pgQueue.js';
 import { dataIntelligence } from '@ace/shared/data-intelligence/engine.js';
 import P from 'pino';
 
 const logger = P({ level: process.env.LOG_LEVEL || 'info' });
 
-export const outboundQueue = new Queue('outbound_messages', {
-  connection: { ...redis.options, maxRetriesPerRequest: null }
-});
+export const outboundQueue = createQueue('outbound_messages');
 
 export class ApprovalGate {
   

@@ -36,7 +36,7 @@ function mapStateToOrderStatus(status: string): string {
 
 import type { OrderState, OrderEvent } from "@ace/shared/types";
 import { redis, sql } from "@ace/shared/clients.js";
-import { Queue } from "bullmq";
+import { createQueue } from "@ace/shared/pgQueue.js";
 
 export class TransitionError extends Error {
   constructor(
@@ -391,9 +391,7 @@ export function transition(
   }
 }
 
-const domainEventsQueue = new Queue("domain-events", {
-  connection: { ...redis.options, maxRetriesPerRequest: null }
-});
+const domainEventsQueue = createQueue("domain-events");
 
 /**
  * Wraps the pure transition function to automatically save to DB and emit to Redis Pub/Sub.

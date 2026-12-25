@@ -23,32 +23,47 @@ export async function setupWatchTaskSchedulerFlow() {
   }, SWEEP_INTERVAL_MS);
 
   // 3. Real-time Inventory Event Listener via Redis Pub/Sub
-  const subRedis = redis.duplicate();
-  await subRedis.subscribe('events:inventory:updated', 'inventory:restocked', 'product:created').catch((err) => {
-    logger.warn('[WatchTaskSchedulerFlow] Redis subscription warning:', err.message);
-  });
-
-  subRedis.on('message', async (channel, message) => {
-    try {
-      const data = JSON.parse(message);
-      const merchantId = data.merchantId || data.merchant_id;
-      if (merchantId) {
-        logger.info(`[WatchTaskSchedulerFlow] Event received on ${channel} for merchant ${merchantId}`);
-        await WatchTaskService.onInventoryChanged(merchantId, data);
+  let subRedis: ReturnType<typeof redis.duplicate> | null = null;
+  let lastSubErrAt = 0;
+  if (process.env.QUEUE_BACKEND === 'redis' || process.env.ENABLE_REDIS_PUBSUB === 'true') {
+    subRedis = redis.duplicate();
+    subRedis.on('error', (err) => {
+      const now = Date.now();
+      if (now - lastSubErrAt > 60_000) {
+        lastSubErrAt = now;
+        logger.warn('[WatchTaskSchedulerFlow] Redis pub/sub notice:', err.message);
       }
-    } catch (err: any) {
-      logger.error('[WatchTaskSchedulerFlow] Error handling inventory event message:', err.message);
-    }
-  });
+    });
+    await subRedis.subscribe('events:inventory:updated', 'inventory:restocked', 'product:created').catch((err) => {
+      logger.warn('[WatchTaskSchedulerFlow] Redis subscription warning:', err.message);
+    });
+
+    subRedis.on('message', async (channel, message) => {
+      try {
+        const data = JSON.parse(message);
+        const merchantId = data.merchantId || data.merchant_id;
+        if (merchantId) {
+          logger.info(`[WatchTaskSchedulerFlow] Event received on ${channel} for merchant ${merchantId}`);
+          await WatchTaskService.onInventoryChanged(merchantId, data);
+        }
+      } catch (err: any) {
+        logger.error('[WatchTaskSchedulerFlow] Error handling inventory event message:', err.message);
+      }
+    });
+  } else {
+    logger.info('[WatchTaskSchedulerFlow] Redis Pub/Sub disabled (defaulting to periodic sweep to save Upstash quota). Set ENABLE_REDIS_PUBSUB=true to enable.');
+  }
 
   logger.info('[WatchTaskSchedulerFlow] Watch task scheduler and event hook active.');
 
   return {
     close: async () => {
       clearInterval(intervalId);
-      try {
-        await subRedis.quit();
-      } catch {}
+      if (subRedis) {
+        try {
+          await subRedis.quit();
+        } catch {}
+      }
     },
   };
 }

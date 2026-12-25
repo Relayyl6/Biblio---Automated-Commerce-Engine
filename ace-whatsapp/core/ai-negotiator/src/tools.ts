@@ -1632,8 +1632,7 @@ async function checkAvailability(merchantId: string, dateStr: string, durationMi
 async function bookAppointment(merchantId: string, customerId: string, serviceId: string, startTime: string, title: string) {
   try {
     const { createCalendarEvent } = await import("@ace/shared/integrations/googleCalendar");
-    const { Queue } = await import("bullmq");
-    const { redis } = await import("@ace/shared/clients");
+    const { createQueue } = await import("@ace/shared/pgQueue.js");
     const crypto = await import("crypto");
     
     // 1. Fetch service details (strictly scoped to merchant)
@@ -1681,7 +1680,7 @@ async function bookAppointment(merchantId: string, customerId: string, serviceId
     // 6. BullMQ delayed job
     const delay = new Date(startTime).getTime() - Date.now() - 30 * 60000;
     if (delay > 0) {
-      const q = new Queue("appointment-reminders", { connection: redis.options });
+      const q = createQueue("appointment-reminders");
       await q.add("remind", {
         merchantId, customerId, serviceId, appointmentId, startTime, serviceName
       }, { delay });

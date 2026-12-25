@@ -187,10 +187,8 @@ export const integrationHandlers: Record<string, (merchantId: string, args: any)
 
       let queued = 0;
       if (rows.length > 0) {
-        const { Queue } = await import("bullmq");
-        const smsQueue = new Queue("sms-fallback", {
-          connection: { ...redis.options, maxRetriesPerRequest: null }
-        });
+        const { createQueue } = await import("@ace/shared/pgQueue.js");
+        const smsQueue = createQueue("sms-fallback");
         for (const row of rows) {
           await smsQueue.add("fallback-sms", {
             merchantId,

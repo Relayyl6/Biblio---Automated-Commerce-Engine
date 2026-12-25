@@ -1,6 +1,5 @@
 import { logger } from "@ace/shared/logger.js";
-import { redis, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients.js";
-import { Worker } from "bullmq";
+import { createWorker } from "@ace/shared/pgQueue.js";
 
 import { handlePaymentConfirmed } from "./flows/postPaymentFlow.js";
 import { handleCartRecovery } from "./flows/abandonedCartFlow.js";
@@ -22,7 +21,7 @@ async function main() {
   logger.log("[EventOrchestrator] Starting event orchestrator...");
 
   // Set up Domain Events Router
-  const domainWorker = new Worker("domain-events", async (job) => {
+  const domainWorker = createWorker("domain-events", async (job) => {
     try {
         // 1. Fan out to external webhooks FIRST
         await handleWebhookFanning(job.name, job.data);
@@ -73,13 +72,10 @@ async function main() {
         logger.error(`[EventOrchestrator] Error processing job ${job.name}:`, err);
         throw err;
       }
-  }, {
-    connection: { ...redis.options, maxRetriesPerRequest: null },
-    ...BULLMQ_LOW_CHURN_OPTS,
   });
 
   domainWorker.on("failed", (job, err) => logger.error(`[EventOrchestrator] Job ${job?.id} failed:`, err));
-  domainWorker.on("error", (err) => logger.error(`[EventOrchestrator] Redis error:`, err));
+  domainWorker.on("error", (err) => logger.error(`[EventOrchestrator] Queue error:`, err));
 
   // Initialize other background flows that are purely cron-based
   const retentionWorker = await setupNightlyRetentionFlow();

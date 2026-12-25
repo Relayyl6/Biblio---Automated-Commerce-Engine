@@ -1,6 +1,6 @@
 import { logger } from "@ace/shared/logger.js";
-import { redis, sql } from "@ace/shared/clients.js";
-import { Queue } from "bullmq";
+import { sql } from "@ace/shared/clients.js";
+import { createQueue } from "@ace/shared/pgQueue.js";
 
 export async function handleReviewRequest(appointmentId: string, merchantId: string, customerId: string) {
   const merchantRows = await sql`SELECT name, social_links, website_url FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1`.catch(() => []);
@@ -10,9 +10,7 @@ export async function handleReviewRequest(appointmentId: string, merchantId: str
 
   const text = `Hi! We hope you loved your session with ${merchantName}.\n\nCould you leave us a quick review? ${reviewLink}\n\nThank you for supporting us!`;
 
-  const outboundQueue = new Queue("outbound_messages", {
-    connection: { ...redis.options, maxRetriesPerRequest: null }
-  });
+  const outboundQueue = createQueue("outbound_messages");
 
   await outboundQueue.add("send-whatsapp", {
     merchantId,

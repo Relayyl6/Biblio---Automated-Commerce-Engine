@@ -554,10 +554,8 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
         return `Customer ${customerId} does not have an email address on file. Please supply toEmail or ask the customer for their email.`;
       }
 
-      const { Queue } = await import("bullmq");
-      const emailQueue = new Queue("outbound-emails", {
-        connection: { ...redis.options, maxRetriesPerRequest: null }
-      });
+      const { createQueue } = await import("@ace/shared/pgQueue.js");
+      const emailQueue = createQueue("outbound-emails");
       await emailQueue.add("send_email", {
         merchantId,
         customerId,

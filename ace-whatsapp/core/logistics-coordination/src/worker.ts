@@ -1,5 +1,5 @@
-import { Worker } from "bullmq";
-import { redis, sql, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients.js";
+import { createWorker } from "@ace/shared/pgQueue.js";
+import { sql } from "@ace/shared/clients.js";
 import { DispatchRouter } from "./router.js";
 import { logger } from "@ace/shared/logger.js";
 import type { OrderPayload } from "./types.js";
@@ -97,14 +97,14 @@ export async function handleDispatchOrderJob(payload: any) {
 }
 
 export async function setupLogisticsWorker() {
-  const worker = new Worker("logistics-dispatch", async (job) => {
+  const worker = createWorker("logistics-dispatch", async (job) => {
     if (job.name === "dispatch_order" || job.name === "dispatch_rider_requested") {
       await handleDispatchOrderJob(job.data);
     }
-  }, { connection: { ...redis.options, maxRetriesPerRequest: null }, ...BULLMQ_LOW_CHURN_OPTS });
+  });
 
   worker.on("failed", (job, err) => logger.error(`[LogisticsWorker] Job ${job?.id} failed:`, err));
-  worker.on("error", (err) => logger.error(`[LogisticsWorker] Redis error:`, err));
+  worker.on("error", (err) => logger.error(`[LogisticsWorker] Queue error:`, err));
 
   logger.log("[LogisticsWorker] Listening for logistics-dispatch events...");
   return worker;

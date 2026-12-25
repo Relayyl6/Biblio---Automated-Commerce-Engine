@@ -57,28 +57,52 @@ export function jsonb(value: unknown): ReturnType<typeof sql.json> {
 }
 
 const redisUrl = process.env.REDIS_URL ?? "redis://127.0.0.1:6381";
+
+let redisQuotaExceededUntil = 0;
+const QUOTA_BACKOFF_MS = 5 * 60 * 1000; // 5 min cooldown when Upstash quota is exhausted
+const QUOTA_ERROR_RE = /max requests limit exceeded|ERR max requests|limit exceeded/i;
+
+export function isRedisQuotaExceeded(): boolean {
+  return Date.now() < redisQuotaExceededUntil;
+}
+
 export const redis = new Redis(redisUrl, {
-  maxRetriesPerRequest: null,
+  maxRetriesPerRequest: 2,
   enableReadyCheck: false,
   keepAlive: 10000,
   connectTimeout: 10000,
   lazyConnect: false,
   retryStrategy(times) {
-    // Capped exponential backoff: 500ms up to 5s
-    return Math.min(times * 500, 5000);
+    // When Upstash Free Tier quota is exhausted, back off hard so retries don't burn requests
+    if (Date.now() < redisQuotaExceededUntil) {
+      return QUOTA_BACKOFF_MS;
+    }
+    // Capped exponential backoff: 1s up to 30s
+    return Math.min(times * 1000, 30_000);
   },
 });
 
 let lastRedisErrorLog = 0;
 let lastRedisErrorMessage = "";
 
-// Throttle errors to at most once every 60s per unique error to avoid terminal spam
+// Throttle errors to at most once every 60s (5 min for quota errors) to avoid terminal spam
 redis.on("error", (err) => {
   const now = Date.now();
-  if (err.message !== lastRedisErrorMessage || now - lastRedisErrorLog > 60000) {
+  const isQuota = QUOTA_ERROR_RE.test(err.message);
+  if (isQuota) {
+    redisQuotaExceededUntil = now + QUOTA_BACKOFF_MS;
+  }
+  const throttleMs = isQuota ? QUOTA_BACKOFF_MS : 60_000;
+  if (err.message !== lastRedisErrorMessage || now - lastRedisErrorLog > throttleMs) {
     lastRedisErrorMessage = err.message;
     lastRedisErrorLog = now;
-    logger.warn(`[redis] connection notice: ${err.message}. Retrying in background...`);
+    if (isQuota) {
+      logger.warn(
+        `[redis] quota limit exceeded (${err.message}). Backing off retries for 5m; Postgres queues remain unaffected.`,
+      );
+    } else {
+      logger.warn(`[redis] connection notice: ${err.message}. Retrying in background...`);
+    }
   }
 });
 

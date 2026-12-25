@@ -28,7 +28,7 @@
 import Groq from "groq-sdk";
 import type { WAMessage, WASocket } from "@whiskeysockets/baileys";
 import P from "pino";
-import { Queue } from "bullmq";
+import { createQueue } from "@ace/shared/pgQueue.js";
 import { v2 as cloudinary } from "cloudinary";
 import { sql, redis } from "@ace/shared/clients";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
@@ -453,9 +453,7 @@ async function scheduleOrSendPost(
       // Production-grade: push a delayed BullMQ job instead of setTimeout.
       // This survives process restarts and guarantees the post fires even if
       // the pod crashes between now and the scheduled time.
-      const statusPostQueue = new Queue("status-posts", {
-        connection: { ...redis.options, maxRetriesPerRequest: null }
-      });
+      const statusPostQueue = createQueue("status-posts");
       await statusPostQueue.add(
         "delayed-status-post",
         { vendorId: vendor.id, sku: product.sku },

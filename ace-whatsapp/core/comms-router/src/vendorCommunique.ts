@@ -90,10 +90,8 @@ export class VendorCommuniqueEngine {
       await this.sendSms(merchantId, merchantPhone, text);
     } else {
       // Schedule an SMS fallback job in 5 minutes
-      const { Queue } = await import("bullmq");
-      const smsQueue = new Queue("sms-fallback", {
-        connection: { ...redis.options, maxRetriesPerRequest: null }
-      });
+      const { createQueue } = await import("@ace/shared/pgQueue.js");
+      const smsQueue = createQueue("sms-fallback");
       await smsQueue.add(
         "fallback-sms",
         { merchantId, merchantPhone, text },
@@ -249,10 +247,10 @@ export class VendorCommuniqueEngine {
 
 export const vendorCommunique = new VendorCommuniqueEngine();
 
-import { Worker, type Job } from "bullmq";
-export const smsFallbackWorker = new Worker<{ merchantId: string, merchantPhone: string, text: string }>(
+import { createWorker, type PgJob } from "@ace/shared/pgQueue.js";
+export const smsFallbackWorker = createWorker<{ merchantId: string, merchantPhone: string, text: string }>(
   "sms-fallback",
-  async (job: Job<{ merchantId: string, merchantPhone: string, text: string }>) => {
+  async (job: PgJob<{ merchantId: string, merchantPhone: string, text: string }>) => {
     const { merchantId, merchantPhone, text } = job.data;
     const sessionKey = `communique:${merchantId}:active`;
     const isActive = await redis.exists(sessionKey);
@@ -263,6 +261,5 @@ export const smsFallbackWorker = new Worker<{ merchantId: string, merchantPhone:
     } else {
       logger.log(`[VendorCommunique] Skipping SMS fallback for ${merchantId} — already resolved via WhatsApp.`);
     }
-  },
-  { connection: { ...redis.options, maxRetriesPerRequest: null } }
+  }
 );

@@ -1,12 +1,9 @@
 import { sql } from '@ace/shared/clients.js';
-import { Queue } from 'bullmq';
-import { redis } from '@ace/shared/clients.js';
+import { createQueue } from '@ace/shared/pgQueue.js';
 import { logger } from '@ace/shared/logger.js';
 import { dataIntelligence } from '@ace/shared/data-intelligence/engine.js';
 
-export const outboundQueue = new Queue('outbound_messages', {
-  connection: { ...redis.options, maxRetriesPerRequest: null }
-});
+export const outboundQueue = createQueue('outbound_messages');
 
 export class RetentionApprovalGate {
   async approveAndSend(draftId: string, merchantId: string): Promise<boolean> {

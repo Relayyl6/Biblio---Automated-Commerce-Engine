@@ -1,6 +1,6 @@
-import { Queue, Worker } from 'bullmq';
+import { createQueue, createWorker, type QueueLike, type WorkerLike } from '@ace/shared/pgQueue.js';
 import { logger } from '@ace/shared/logger.js';
-import { redis, sql, BULLMQ_LOW_CHURN_OPTS } from '@ace/shared/clients';
+import { redis, sql } from '@ace/shared/clients';
 import type { OrderState } from '@ace/shared/types';
 import {
   runOrderSupervisorV2,
@@ -21,34 +21,30 @@ const DEFAULT_RIDER_TIMEOUT_MS = Number(
   process.env.RIDER_ACCEPTANCE_TIMEOUT_MS || 5 * 60 * 1000,
 );
 
-let sharedDomainQueue: Queue | null = null;
-function getDomainQueue(): Queue {
+let sharedDomainQueue: QueueLike | null = null;
+function getDomainQueue(): QueueLike {
   if (!sharedDomainQueue) {
-    sharedDomainQueue = new Queue('domain-events', {
-      connection: { ...redis.options, maxRetriesPerRequest: null },
-    });
+    sharedDomainQueue = createQueue('domain-events');
   }
   return sharedDomainQueue;
 }
 
-let sharedActionExecuteQueue: Queue | null = null;
-function getActionExecuteQueue(): Queue {
+let sharedActionExecuteQueue: QueueLike | null = null;
+function getActionExecuteQueue(): QueueLike {
   if (!sharedActionExecuteQueue) {
-    sharedActionExecuteQueue = new Queue('order-action-execute', {
-      connection: { ...redis.options, maxRetriesPerRequest: null },
-    });
+    sharedActionExecuteQueue = createQueue('order-action-execute');
   }
   return sharedActionExecuteQueue;
 }
 
 /**
- * Durable BullMQ worker for the separate execution stage of propose -> validate -> execute.
+ * Durable worker for the separate execution stage of propose -> validate -> execute.
  * Receives strictly validated WriteActionIntent jobs from OrderSupervisorV2,
  * re-checks policy invariants against current Postgres state, and executes idempotently.
  */
-export function setupOrderActionExecutorWorker(): Worker {
+export function setupOrderActionExecutorWorker(): WorkerLike {
   const { executorPort } = createPostgresReadAndExecutePorts();
-  const worker = new Worker(
+  const worker = createWorker(
     'order-action-execute',
     async (job) => {
       const data = job.data as {
@@ -69,16 +65,14 @@ export function setupOrderActionExecutorWorker(): Worker {
       return result;
     },
     {
-      connection: { ...redis.options, maxRetriesPerRequest: null },
       concurrency: 5,
-      ...BULLMQ_LOW_CHURN_OPTS,
     },
   );
   worker.on('failed', (job, err) =>
     logger.error(`[OrderActionExecutor] Job ${job?.id} failed:`, err),
   );
   worker.on('error', (err) =>
-    logger.error(`[OrderActionExecutor] Redis error:`, err),
+    logger.error(`[OrderActionExecutor] Queue error:`, err),
   );
   return worker;
 }

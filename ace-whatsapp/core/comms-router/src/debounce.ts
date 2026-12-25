@@ -32,7 +32,7 @@ import { logger } from "@ace/shared/logger.js";
 // is what the BIBLO doc proposes; for an MVP I'd start at 8-12s. Tune
 // based on real usage — this is a UX knob, not an architecture one.
 
-import { Queue, Worker, type Job } from "bullmq";
+import { createQueue, createWorker, type PgJob } from "@ace/shared/pgQueue.js";
 import { redis, sql } from "@ace/shared/clients";
 import type { InboundMessage, ConversationTurn, OrderState } from "@ace/shared/types";
 import { runNegotiatorTurn } from "../../ai-negotiator/src/agentLoop";
@@ -42,21 +42,13 @@ import { identityEngine } from "@ace/shared/identity-resolution/index.js";
 
 const DEBOUNCE_MS = Number(process.env.DEBOUNCE_MS ?? 5_000); // 5s default — tune per merchant
 
-const defaultConnection = {
-  connection: { ...redis.options, maxRetriesPerRequest: null }
-};
-
-export const turnQueue = new Queue<{ customerId: string; merchantId: string }>(
-  "conversation-turns",
-  defaultConnection
+export const turnQueue = createQueue<{ customerId: string; merchantId: string }>(
+  "conversation-turns"
 );
 
-export const biblioAgentQueue = new Queue<{ customerId: string; merchantId: string }>(
-  "biblio-agent-turns",
-  defaultConnection
+export const biblioAgentQueue = createQueue<{ customerId: string; merchantId: string }>(
+  "biblio-agent-turns"
 );
-
-const workerConnection = defaultConnection;
 
 function scratchKey(merchantId: string, customerId: string) {
   return `scratch:${merchantId}:${customerId}`;
@@ -262,9 +254,9 @@ export async function shouldBiblioTakeTurn(
   }
 }
 
-export const biblioWorker = new Worker<{ customerId: string; merchantId: string }>(
+export const biblioWorker = createWorker<{ customerId: string; merchantId: string }>(
   "biblio-agent-turns",
-  async (job: Job<{ customerId: string; merchantId: string }>) => {
+  async (job: PgJob<{ customerId: string; merchantId: string }>) => {
     const { customerId, merchantId } = job.data;
 
     // Presence Gate: Yield if vendor is actively typing, replied, or present
@@ -307,8 +299,7 @@ export const biblioWorker = new Worker<{ customerId: string; merchantId: string 
         }
       );
     }
-  },
-  workerConnection
+  }
 );
 
 /**
@@ -385,9 +376,9 @@ export async function enqueueInboundMessage(msg: InboundMessage): Promise<void> 
 /**
  * Worker: fires once the debounce window closes for a specific (merchant, customer) pair.
  */
-export const turnWorker = new Worker<{ customerId: string; merchantId: string }>(
+export const turnWorker = createWorker<{ customerId: string; merchantId: string }>(
   "conversation-turns",
-  async (job: Job<{ customerId: string; merchantId: string }>) => {
+  async (job: PgJob<{ customerId: string; merchantId: string }>) => {
     const { customerId, merchantId } = job.data;
 
     // Presence Gate: Yield if vendor is actively typing, replied, or present
@@ -461,8 +452,7 @@ export const turnWorker = new Worker<{ customerId: string; merchantId: string }>
         }
       );
     }
-  },
-  workerConnection
+  }
 );
 
 async function loadOrderState(customerId: string, merchantId: string): Promise<OrderState> {
@@ -477,17 +467,17 @@ async function loadOrderState(customerId: string, merchantId: string): Promise<O
   `.catch(() => []);
   return rows[0]?.state ?? { status: "no_order" };
 }
-let lastWorkerRedisErr = 0;
-function logWorkerRedisError(label: string, err: Error) {
+let lastWorkerErr = 0;
+function logWorkerError(label: string, err: Error) {
   const now = Date.now();
-  if (now - lastWorkerRedisErr > 60_000) {
-    lastWorkerRedisErr = now;
-    logger.warn(`[${label}] Redis connection notice: ${err.message}`);
+  if (now - lastWorkerErr > 60_000) {
+    lastWorkerErr = now;
+    logger.warn(`[${label}] Worker notice: ${err.message}`);
   }
 }
-biblioWorker.on("error", (err) => logWorkerRedisError("BiblioWorker", err));
+biblioWorker.on("error", (err) => logWorkerError("BiblioWorker", err));
 biblioWorker.on("failed", (job, err) => logger.error(`[BiblioWorker] Job ${job?.id} failed:`, err));
 
-turnWorker.on("error", (err) => logWorkerRedisError("TurnWorker", err));
+turnWorker.on("error", (err) => logWorkerError("TurnWorker", err));
 turnWorker.on("failed", (job, err) => logger.error(`[TurnWorker] Job ${job?.id} failed:`, err));
 

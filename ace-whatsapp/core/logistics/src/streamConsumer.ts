@@ -1,4 +1,5 @@
 import { redis, sql, jsonb } from "@ace/shared/clients";
+import { createWorker, isRedisQueueBackend } from "@ace/shared/pgQueue.js";
 import { transition } from "../../state-machine/src/orderStateMachine";
 import { sendCustomerMessage } from "../../comms-router/src/outbound";
 import type { OrderState } from "@ace/shared/types";
@@ -8,10 +9,29 @@ import pino from "pino";
 const logger = pino({ level: process.env.LOG_LEVEL || "info", name: "logistics-stream" });
 
 const STREAM_NAME = "stream:payments.verified";
+const PG_STREAM_QUEUE = "payment-verified-stream";
 const CONSUMER_GROUP = "logistics_dispatch_group";
 const CONSUMER_NAME = `logistics_consumer_${Math.random().toString(36).substr(2, 5)}`;
 
 export async function startLogisticsStreamConsumer() {
+  if (!isRedisQueueBackend()) {
+    logger.info({ queue: PG_STREAM_QUEUE }, "Starting Postgres payment-verified-stream worker...");
+    const worker = createWorker<Record<string, string>>(
+      PG_STREAM_QUEUE,
+      async (job) => {
+        await handlePaymentVerifiedEvent(job.data || {});
+      },
+      { concurrency: 2 },
+    );
+    worker.on("failed", (job, err) =>
+      logger.error({ jobId: job?.id, err }, "Failed processing payment-verified-stream job"),
+    );
+    worker.on("error", (err) =>
+      logger.warn({ err: err.message }, "payment-verified-stream worker notice"),
+    );
+    return worker;
+  }
+
   if (redis.status !== "ready") {
     await new Promise<void>((resolve) => {
       if (redis.status === "ready") return resolve();
@@ -88,8 +108,21 @@ async function handlePaymentVerifiedEvent(payload: Record<string, string>) {
   logger.info({ orderId }, "Received verified payment, processing dispatch");
 
   const lockKey = `lock:logistics_dispatch:${orderId}`;
-  const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
-  if (!lock) return;
+  let acquiredRedisLock = false;
+  if (isRedisQueueBackend()) {
+    const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
+    if (!lock) return;
+    acquiredRedisLock = true;
+  } else {
+    // Best-effort Redis lock when available; Postgres pg_jobs SKIP LOCKED + order status check provide primary dedupe
+    try {
+      const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
+      if (!lock) return;
+      acquiredRedisLock = true;
+    } catch (err: any) {
+      logger.warn({ orderId, err: err?.message }, "Redis dispatch lock unavailable — continuing with Postgres order_status guard");
+    }
+  }
 
   try {
     const rows = await sql<{ state: OrderState }[]>`
@@ -153,6 +186,8 @@ async function handlePaymentVerifiedEvent(payload: Record<string, string>) {
   } catch (err) {
     logger.error({ err, orderId }, "Failed to dispatch order");
   } finally {
-    await redis.del(lockKey);
+    if (acquiredRedisLock) {
+      await redis.del(lockKey).catch(() => {});
+    }
   }
 }

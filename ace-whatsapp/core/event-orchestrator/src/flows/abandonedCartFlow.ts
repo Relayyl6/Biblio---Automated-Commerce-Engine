@@ -1,12 +1,9 @@
 import { logger } from "@ace/shared/logger.js";
 import { redis, sql } from "@ace/shared/clients.js";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
-import { Queue } from "bullmq";
+import { createQueue } from "@ace/shared/pgQueue.js";
 
-const defaultConnection = {
-  connection: { host: redis.options.host || "127.0.0.1", port: redis.options.port || 6381, maxRetriesPerRequest: null }
-};
-const outboundQueue = new Queue("outbound_messages", defaultConnection);
+const outboundQueue = createQueue("outbound_messages");
 
 export async function handleCartRecovery(orderId: string, merchantId: string, customerId: string) {
 

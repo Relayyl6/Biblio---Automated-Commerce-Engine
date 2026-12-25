@@ -28,8 +28,8 @@ import { logger } from "@ace/shared/logger.js";
 // closed, but we log the billable classification so the cost-monitoring work
 // has real data to build on.
 
-import { redis, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients";
-import { Worker } from "bullmq";
+import { redis } from "@ace/shared/clients";
+import { createQueue, createWorker } from "@ace/shared/pgQueue.js";
 import type { OutboundMessage } from "@ace/shared/types";
 import { sendWhatsAppMessage } from "./whatsapp";
 
@@ -120,7 +120,12 @@ export async function sendCustomerMessage(
   }
 
   // ── Meta Graph API path ──────────────────────────────────────────────────
-  const raw = await redis.get(windowKey(merchantId ?? "", targetPhone || ""));
+  let raw: string | null = null;
+  try {
+    raw = await redis.get(windowKey(merchantId ?? "", targetPhone || ""));
+  } catch (err: any) {
+    logger.warn(`[outbound] Could not read service window from Redis (${err?.message}); defaulting classification`);
+  }
   const expiresAt = raw ? Number(raw) : null;
   const sendClass = classifyWindow(expiresAt, Date.now());
 
@@ -137,8 +142,7 @@ export async function sendCustomerMessage(
     logger.error(`[outbound] Failed to send WhatsApp message to ${targetPhone}:`, err.message);
     // #14 FIX: Push to retry queue instead of silently dropping the message
     try {
-      const { Queue } = await import("bullmq");
-      const retryQ = new Queue("outbound-retry", { connection: { ...redis.options, maxRetriesPerRequest: null } });
+      const retryQ = createQueue("outbound-retry");
       await retryQ.add("retry-send", { msg, phoneNumberId, merchantId }, {
         attempts: 3,
         backoff: { type: "exponential", delay: 2000 },
@@ -177,13 +181,35 @@ export async function setTypingIndicator(
 /**
  * Universal Outbound Queue Workers:
  * Listens to both `outbound_messages` and `outbound-messages` so no system messages,
- * win-back offers, or order confirmations ever get stuck in Redis.
+ * win-back offers, emails, or order confirmations ever get stuck in the queue.
  */
 export function setupOutboundWorker() {
   const handler = async (job: any) => {
     const data = job.data || {};
     const merchantId = data.merchantId;
-    const targetPhone = data.customerId || data.toPhone || data.to;
+
+    if (job.name === "send_email" && (data.to || data.toEmail)) {
+      const { dispatchTransactionalOrCampaignEmail } = await import("@ace/shared/channels/massEmailService.js");
+      const to = String(data.to || data.toEmail);
+      const subject = String(data.subject || "Notification from Biblio");
+      const body = String(data.body || data.text || "");
+      const html = String(data.html || `<p>${body.replace(/\n/g, "<br/>")}</p>`);
+      const res = await dispatchTransactionalOrCampaignEmail({
+        to,
+        subject,
+        text: body,
+        html,
+        kind: data.kind === "marketing" ? "marketing" : "service",
+      });
+      if (!res.sent) {
+        logger.warn("[outboundWorker] Email dispatch returned unsent", { to, subject, error: res.error });
+      } else {
+        logger.info("[outboundWorker] Dispatched outbound email", { to, subject, provider: res.provider, merchantId });
+      }
+      return;
+    }
+
+    const targetPhone = data.customerId || data.toPhone || data.to || data.recipient;
     const body = data.text || data.message || data.body;
 
     if (targetPhone && body) {
@@ -194,14 +220,8 @@ export function setupOutboundWorker() {
     }
   };
 
-  const w1 = new Worker("outbound_messages", handler, {
-    connection: { ...redis.options, maxRetriesPerRequest: null },
-    ...BULLMQ_LOW_CHURN_OPTS,
-  });
-  const w2 = new Worker("outbound-messages", handler, {
-    connection: { ...redis.options, maxRetriesPerRequest: null },
-    ...BULLMQ_LOW_CHURN_OPTS,
-  });
+  const w1 = createWorker("outbound_messages", handler);
+  const w2 = createWorker("outbound-messages", handler);
 
   w1.on("error", (err) => logger.error("[outbound_messages] Worker error:", err));
   w2.on("error", (err) => logger.error("[outbound-messages] Worker error:", err));

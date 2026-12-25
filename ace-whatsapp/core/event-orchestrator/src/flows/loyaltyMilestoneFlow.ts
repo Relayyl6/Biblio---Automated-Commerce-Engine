@@ -1,7 +1,7 @@
 import { logger } from "@ace/shared/logger.js";
 import { redis, sql } from "@ace/shared/clients.js";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
-import { Queue } from "bullmq";
+import { createQueue } from "@ace/shared/pgQueue.js";
 
 export async function handleLoyaltyCheck(merchantId: string, customerId: string) {
   // #5 Idempotency: only fire once per customer per milestone tier per day
@@ -41,9 +41,7 @@ export async function handleLoyaltyCheck(merchantId: string, customerId: string)
   const merchantPhone = merchantRows[0]?.contact_phone;
 
   if (merchantPhone) {
-    const outboundQueue = new Queue("outbound_messages", {
-      connection: { ...redis.options, maxRetriesPerRequest: null }
-    });
+    const outboundQueue = createQueue("outbound_messages");
     await outboundQueue.add("send-whatsapp", {
       merchantId,
       customerId: merchantPhone,

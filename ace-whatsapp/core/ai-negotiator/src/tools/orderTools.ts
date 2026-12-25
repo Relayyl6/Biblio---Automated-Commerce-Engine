@@ -455,8 +455,8 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
       `.catch(() => {});
 
       if (customerId) {
-        const { Queue } = await import('bullmq');
-        const queue = new Queue('outbound_messages', { connection: { ...redis.options, maxRetriesPerRequest: null } });
+        const { createQueue } = await import('@ace/shared/pgQueue.js');
+        const queue = createQueue('outbound_messages');
         await queue.add('visual_proof', {
           merchantId,
           customerId,
@@ -565,8 +565,8 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
       // 3. Notify Customer via BullMQ outbound_messages queue
       const customerPhone = order.customer_id || order.state?.customerPhone;
       if (customerPhone) {
-        const { Queue } = await import('bullmq');
-        const queue = new Queue('outbound_messages', { connection: { ...redis.options, maxRetriesPerRequest: null } });
+        const { createQueue } = await import('@ace/shared/pgQueue.js');
+        const queue = createQueue('outbound_messages');
         await queue.add('shipping_update', {
           merchantId,
           customerId: customerPhone,
@@ -665,8 +665,8 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
       const total = Number(order.total_amount || order.state?.total || 0) || items.reduce((s: number, it: any) => s + (Number(it.price || it.unitPrice || 0) * Number(it.quantity || 1)), 0);
       const customerPhone = order.state?.customerPhone || order.customer_id;
       if (customerPhone) {
-        const { Queue } = await import('bullmq');
-        const queue = new Queue('outbound_messages', { connection: { ...redis.options, maxRetriesPerRequest: null } });
+        const { createQueue } = await import('@ace/shared/pgQueue.js');
+        const queue = createQueue('outbound_messages');
         await queue.add('resend_receipt', {
           merchantId,
           customerId: customerPhone,

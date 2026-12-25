@@ -16,8 +16,8 @@
 import Fastify from "fastify";
 import rawBody from "fastify-raw-body";
 import crypto from "node:crypto";
-import { Queue, Worker } from "bullmq";
-import { sql, redis, jsonb, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients";
+import { createQueue, createWorker, isRedisQueueBackend, type QueueLike } from "@ace/shared/pgQueue.js";
+import { sql, redis, jsonb } from "@ace/shared/clients";
 import { ngnBoundaryToKoboInt } from "@ace/shared/money";
 import { SharedAuthEngine } from "@ace/shared/auth";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
@@ -140,21 +140,27 @@ app.post(
   },
 );
 
-let webhookQueue: Queue | null = null;
-function getWebhookQueue(): Queue {
+let webhookQueue: QueueLike | null = null;
+function getWebhookQueue(): QueueLike {
   if (!webhookQueue) {
-    webhookQueue = new Queue("payment-webhooks", {
-      connection: { ...redis.options, maxRetriesPerRequest: null },
-    });
+    webhookQueue = createQueue("payment-webhooks");
   }
   return webhookQueue;
+}
+
+let paymentVerifiedStreamQueue: QueueLike | null = null;
+function getPaymentVerifiedStreamQueue(): QueueLike {
+  if (!paymentVerifiedStreamQueue) {
+    paymentVerifiedStreamQueue = createQueue("payment-verified-stream");
+  }
+  return paymentVerifiedStreamQueue;
 }
 
 let webhookWorkerStarted = false;
 function ensureWebhookWorker() {
   if (webhookWorkerStarted || process.env.NODE_ENV === "test") return;
   webhookWorkerStarted = true;
-  const worker = new Worker(
+  const worker = createWorker(
     "payment-webhooks",
     async (job) => {
       if (job.name === "process-payment") {
@@ -179,7 +185,6 @@ function ensureWebhookWorker() {
         }
       }
     },
-    { connection: { ...redis.options, maxRetriesPerRequest: null }, ...BULLMQ_LOW_CHURN_OPTS },
   );
   worker.on("error", (err) => app.log.error({ err }, "payment-webhooks worker error"));
 }
@@ -650,17 +655,34 @@ async function handlePayment(payment: NormalizedPayment): Promise<void> {
       finalPrice: payment.amountNgn,
     }).catch(err => app.log.error({ err, orderId: order.orderId }, "interactionFeedback.recordOrderOutcome failed"));
 
-    // Publish to Redis Stream so logistics-coordination can auto-book a rider
-    await redis.xadd("stream:payments.verified", "*",
-      "orderId", order.orderId,
-      "merchantId", order.merchantId,
-      "customerId", order.customerId,
-      "phoneNumberId", order.phoneNumberId,
-      "amountNgn", String(payment.amountNgn),
-      "itemsJson", JSON.stringify((newState as any).items ?? []),
-    );
+    // Publish payment.verified event so logistics-coordination can auto-book a rider
+    const streamPayload = {
+      orderId: order.orderId,
+      merchantId: order.merchantId,
+      customerId: order.customerId,
+      phoneNumberId: order.phoneNumberId,
+      amountNgn: String(payment.amountNgn),
+      itemsJson: JSON.stringify((newState as any).items ?? []),
+    };
+    if (isRedisQueueBackend()) {
+      await redis.xadd("stream:payments.verified", "*",
+        "orderId", streamPayload.orderId,
+        "merchantId", streamPayload.merchantId,
+        "customerId", streamPayload.customerId,
+        "phoneNumberId", streamPayload.phoneNumberId,
+        "amountNgn", streamPayload.amountNgn,
+        "itemsJson", streamPayload.itemsJson,
+      );
+    } else {
+      await getPaymentVerifiedStreamQueue().add("payment.verified", streamPayload, {
+        jobId: `payment_verified:${order.orderId}`,
+        removeOnComplete: true,
+        attempts: 3,
+        backoff: { type: "exponential", delay: 2000 },
+      });
+    }
   } finally {
-    await redis.del(lockKey);
+    await redis.del(lockKey).catch(() => {});
   }
 }
 
@@ -906,7 +928,7 @@ async function processLogisticsWebhookBody(b: Record<string, any>) {
 
     return { ok: true, ignored: true };
   } finally {
-    await redis.del(lockKey);
+    await redis.del(lockKey).catch(() => {});
   }
 }
 
