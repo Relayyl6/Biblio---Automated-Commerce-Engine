@@ -56,11 +56,13 @@ import {
 import { useColorScheme } from 'nativewind';
 import {
   useAudioRecorder,
+  useAudioRecorderState,
   RecordingPresets,
   requestRecordingPermissionsAsync,
   setAudioModeAsync,
 } from 'expo-audio';
 import { colors } from '../theme';
+import { VoiceWaveformBar } from '../src/components/VoiceWaveformBar';
 function getSafeImagePicker(): any | null {
   try {
     return require('expo-image-picker');
@@ -77,8 +79,16 @@ function getSafeFileSystem(): any | null {
 }
 import {
   useAgentMessages,
+  useAgentSessions,
+  useCreateAgentSession,
+  useRenameAgentSession,
+  useDeleteAgentSession,
+  useMerchantMemories,
+  useAddMerchantMemory,
+  useDeleteMerchantMemory,
   useSendAgentMessage,
   useSendAgentAudio,
+  useTranscribeAgentAudio,
   useMerchantConfig,
   useVendorStatus,
   useQuarantineChats,
@@ -88,6 +98,7 @@ import {
   useReportVendorTyping,
   type AgentMessage,
   type AgentStepProgress,
+  type MerchantMemoryItem,
   type QuarantineRecord,
 } from '../src/api/client';
 import { ChatLoadSkeleton, InlineLoadingDots } from '../src/components/PulsingSkeleton';
@@ -163,7 +174,26 @@ export default function BiblioAssistantScreen() {
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
 
-  const { data: rawMessages, isLoading, isFetched, refetch } = useAgentMessages();
+  // ─── Multi-Session Switcher + Shared Central Memory Base ───────────────────
+  const [activeSessionId, setActiveSessionId] = useState<string>('main');
+  const [showMemoryModal, setShowMemoryModal] = useState(false);
+  const [newMemoryFact, setNewMemoryFact] = useState('');
+  const [newMemoryCategory, setNewMemoryCategory] = useState<MerchantMemoryItem['category']>('preference');
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameTitleInput, setRenameTitleInput] = useState('');
+
+  const { data: sessionsData } = useAgentSessions();
+  const sessionsList = useMemo(() => (Array.isArray(sessionsData?.sessions) ? sessionsData!.sessions : []), [sessionsData]);
+  const createSessionMutation = useCreateAgentSession();
+  const renameSessionMutation = useRenameAgentSession();
+  const deleteSessionMutation = useDeleteAgentSession();
+
+  const { data: memoriesData, refetch: refetchMemories } = useMerchantMemories();
+  const memoriesList = useMemo(() => (Array.isArray(memoriesData?.memories) ? memoriesData!.memories : []), [memoriesData]);
+  const addMemoryMutation = useAddMerchantMemory();
+  const deleteMemoryMutation = useDeleteMerchantMemory();
+
+  const { data: rawMessages, isLoading, isFetched, refetch } = useAgentMessages(activeSessionId);
   const messages = useMemo(() => (Array.isArray(rawMessages) ? rawMessages : []), [rawMessages]);
   const [hasLoadedMessagesOnce, setHasLoadedMessagesOnce] = useState(false);
   useEffect(() => {
@@ -179,6 +209,7 @@ export default function BiblioAssistantScreen() {
   );
   const sendMessageMutation = useSendAgentMessage();
   const sendAudioMutation = useSendAgentAudio();
+  const transcribeAudioMutation = useTranscribeAgentAudio();
   const { data: quarantineList } = useQuarantineChats();
   const resolveQuarantineMutation = useResolveQuarantine();
   const { data: vendorPresence } = useVendorPresenceStatus();
@@ -398,11 +429,31 @@ export default function BiblioAssistantScreen() {
     return `${m}:${String(s).padStart(2, '0')}`;
   };
 
-  // Real Audio Recording State (Expo Audio — SDK 58 native)
-  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  // Real Audio Recording State (Expo Audio — SDK 58 native + live metering for wavy waveform)
+  const audioRecorder = useAudioRecorder({
+    ...RecordingPresets.HIGH_QUALITY,
+    isMeteringEnabled: true,
+  });
+  const recorderState = useAudioRecorderState(audioRecorder, 90);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [voiceAmplitudes, setVoiceAmplitudes] = useState<number[]>(() => Array(24).fill(0.12));
   const [isProcessingAudio, setIsProcessingAudio] = useState(false);
+  const [audioStatusLabel, setAudioStatusLabel] = useState('Transcribing with Groq Whisper v3 Turbo...');
+
+  // Feed live metering samples (or gentle harmonic fallback if device omits dB) into waveform bars
+  useEffect(() => {
+    if (!isRecordingVoice) return;
+    const sampleTimer = setInterval(() => {
+      const db = typeof recorderState?.metering === 'number' ? recorderState.metering : -60;
+      const fromDb = Math.max(0, Math.min(1, (db + 55) / 50));
+      const t = Date.now() / 220;
+      const organicWave = 0.16 + Math.abs(Math.sin(t)) * 0.24 + Math.abs(Math.cos(t * 1.7)) * 0.14;
+      const level = fromDb > 0.04 ? Math.max(0.12, Math.min(1, fromDb * 0.85 + 0.12)) : organicWave;
+      setVoiceAmplitudes((prev) => [...prev.slice(-23), level]);
+    }, 90);
+    return () => clearInterval(sampleTimer);
+  }, [isRecordingVoice, recorderState?.metering]);
 
   // Real Media Picker with Distinguishable Categories
   const [isMediaModalOpen, setIsMediaModalOpen] = useState(false);
@@ -526,6 +577,7 @@ export default function BiblioAssistantScreen() {
         imageBase64: mediaToSend ? `data:image/jpeg;base64,${mediaToSend.base64}` : undefined,
         attachmentType: mediaToSend?.type,
         turnId,
+        sessionId: activeSessionId,
       });
       if (response?.reply) {
         didReceiveReply = true;
@@ -580,10 +632,26 @@ export default function BiblioAssistantScreen() {
     }
   };
 
-  // ─── Real Microphone Recording (Expo Audio) ────────────────────────────────
+  // ─── Real Microphone Recording (Expo Audio + Groq Whisper v3 Turbo) ────────
+  const readRecordedBase64 = async (): Promise<{ base64: string; uri: string } | null> => {
+    await audioRecorder.stop();
+    const uri = audioRecorder.uri;
+    if (!uri) return null;
+    const FileSystem = getSafeFileSystem();
+    if (!FileSystem) {
+      Alert.alert('Audio Unavailable', 'File system module is unavailable in this build.');
+      return null;
+    }
+    const base64 = await FileSystem.readAsStringAsync(uri, { encoding: 'base64' });
+    if (!base64 || base64.length < 100) {
+      Alert.alert('Recording Too Short', 'Please speak for at least a second before stopping.');
+      return null;
+    }
+    return { base64, uri };
+  };
+
   const handleToggleVoice = async () => {
     safeHaptics.impact();
-
     if (!isRecordingVoice) {
       try {
         const { granted } = await requestRecordingPermissionsAsync();
@@ -591,51 +659,127 @@ export default function BiblioAssistantScreen() {
           Alert.alert('Microphone Access Needed', 'Please allow microphone access to record spoken voice notes for Biblio.');
           return;
         }
-
         await setAudioModeAsync({
           allowsRecording: true,
           playsInSilentMode: true,
         });
-
         await audioRecorder.prepareToRecordAsync();
         audioRecorder.record();
+        setVoiceAmplitudes(Array(24).fill(0.14));
         setIsRecordingVoice(true);
       } catch (err: any) {
         console.error('Failed to start audio recording:', err);
-        Alert.alert('Recording Error', err.message || 'Could not access device microphone.');
+        Alert.alert('Recording Error', err?.message || 'Could not access device microphone.');
       }
     } else {
-      // Stop and send recording
-      try {
-        setIsRecordingVoice(false);
-        setIsProcessingAudio(true);
-
-        await audioRecorder.stop();
-        const uri = audioRecorder.uri;
-
-        if (uri) {
-          const FileSystem = getSafeFileSystem();
-          if (!FileSystem) {
-            Alert.alert('Audio Unavailable', 'File system module is unavailable in this build.');
-            return;
-          }
-          const base64 = await FileSystem.readAsStringAsync(uri, {
-            encoding: 'base64',
-          });
-
-          await sendAudioMutation.mutateAsync({
-            audioBase64: base64,
-            mimeType: 'audio/m4a',
-            durationSeconds: recordingSeconds,
-          });
-        }
-      } catch (err: any) {
-        console.error('Failed to process voice note:', err);
-        Alert.alert('Voice Note Error', 'Could not process audio. Please try again.');
-      } finally {
-        setIsProcessingAudio(false);
-      }
+      await handleSendVoiceRecording();
     }
+  };
+
+  const handleCancelVoiceRecording = async () => {
+    safeHaptics.impact();
+    setIsRecordingVoice(false);
+    try {
+      await audioRecorder.stop();
+    } catch {}
+  };
+
+  const handleTranscribeVoiceToInput = async () => {
+    safeHaptics.impact();
+    setIsRecordingVoice(false);
+    setAudioStatusLabel('Transcribing voice to text via Groq Whisper v3 Turbo...');
+    setIsProcessingAudio(true);
+    try {
+      const rec = await readRecordedBase64();
+      if (!rec) return;
+      const res = await transcribeAudioMutation.mutateAsync({
+        audioBase64: rec.base64,
+        mimeType: 'audio/m4a',
+      });
+      if (res?.transcription) {
+        setInputText((prev) => (prev ? `${prev} ${res.transcription}` : res.transcription));
+      } else {
+        Alert.alert('No Speech Detected', 'Could not hear clear speech. Please try again.');
+      }
+    } catch (err: any) {
+      Alert.alert('Transcription Failed', err?.response?.data?.error || err?.message || 'Could not transcribe audio.');
+    } finally {
+      setIsProcessingAudio(false);
+    }
+  };
+
+  const handleSendVoiceRecording = async () => {
+    safeHaptics.impact();
+    setIsRecordingVoice(false);
+    setAudioStatusLabel('Transcribing via Groq Whisper v3 Turbo & sending to Biblio...');
+    setIsProcessingAudio(true);
+    try {
+      const rec = await readRecordedBase64();
+      if (!rec) return;
+      // First transcribe cleanly to text (Wispr-Flow speed), then send through normal live-step agent flow!
+      const res = await transcribeAudioMutation.mutateAsync({
+        audioBase64: rec.base64,
+        mimeType: 'audio/m4a',
+      });
+      if (res?.transcription) {
+        setIsProcessingAudio(false);
+        await handleSend(res.transcription);
+      } else {
+        await sendAudioMutation.mutateAsync({
+          audioBase64: rec.base64,
+          mimeType: 'audio/m4a',
+          durationSeconds: recordingSeconds,
+          sessionId: activeSessionId,
+        });
+      }
+    } catch (err: any) {
+      console.error('Failed to process voice note:', err);
+      Alert.alert('Voice Note Error', err?.response?.data?.error || err?.message || 'Could not process audio. Please try again.');
+    } finally {
+      setIsProcessingAudio(false);
+    }
+  };
+
+  const handleCreateNewSession = async () => {
+    safeHaptics.impact();
+    try {
+      const res = await createSessionMutation.mutateAsync('New Chat');
+      if (res?.session?.id) {
+        setActiveSessionId(res.session.id);
+        setOptimisticMessages([]);
+        setStreamingDraftText('');
+        setTypedDraftText('');
+        lastCountRef.current = 0;
+      }
+    } catch (err: any) {
+      Alert.alert('Could Not Start Chat', err?.message || 'Try again in a moment.');
+    }
+  };
+
+  const handleOpenSessionOptions = (session: { id: string; title: string }) => {
+    safeHaptics.impact();
+    Alert.alert(session.title, 'Manage this chat session (shared memory stays intact across all sessions).', [
+      {
+        text: 'Rename',
+        onPress: () => {
+          setRenamingSessionId(session.id);
+          setRenameTitleInput(session.title);
+        },
+      },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: async () => {
+          try {
+            await deleteSessionMutation.mutateAsync(session.id);
+            if (activeSessionId === session.id) setActiveSessionId('main');
+          } catch (e: any) {
+            Alert.alert('Delete Failed', e?.message || 'Could not delete session.');
+          }
+        },
+      },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
   };
 
   // ─── Distinguishable Media Picker (Camera & Gallery) ───────────────────────
@@ -1073,6 +1217,101 @@ export default function BiblioAssistantScreen() {
         )}
       </View>
 
+      {/* ─── Horizontal Gemini/ChatGPT-Style Session Tabs + Shared Memory Base ─── */}
+      <View
+        style={{
+          borderBottomColor: c.border,
+          borderBottomWidth: 1,
+          backgroundColor: isDark ? '#0F131A' : '#FAF8F3',
+        }}
+        className="py-2"
+      >
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ paddingHorizontal: 14, gap: 8, alignItems: 'center' }}
+        >
+          <Pressable
+            onPress={handleCreateNewSession}
+            disabled={createSessionMutation.isPending}
+            style={{ backgroundColor: c.accentSoft, borderColor: c.accent }}
+            className="px-3 py-1.5 rounded-full border flex-row items-center gap-1 active:opacity-75"
+          >
+            <Plus size={12} color={c.accent} />
+            <Text style={{ color: c.accent }} className="text-[11px] font-bold">
+              New Chat
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => {
+              safeHaptics.impact();
+              setActiveSessionId('main');
+              setOptimisticMessages([]);
+              lastCountRef.current = 0;
+            }}
+            style={{
+              backgroundColor: activeSessionId === 'main' ? c.accent : c.surface,
+              borderColor: activeSessionId === 'main' ? c.accent : c.border,
+            }}
+            className="px-3 py-1.5 rounded-full border active:opacity-75"
+          >
+            <Text
+              style={{ color: activeSessionId === 'main' ? '#FFFFFF' : c.textSecondary }}
+              className="text-[11px] font-bold"
+              numberOfLines={1}
+            >
+              Main
+            </Text>
+          </Pressable>
+
+          {sessionsList.map((sess) => {
+            const isSel = activeSessionId === sess.id;
+            return (
+              <Pressable
+                key={sess.id}
+                onPress={() => {
+                  safeHaptics.impact();
+                  setActiveSessionId(sess.id);
+                  setOptimisticMessages([]);
+                  lastCountRef.current = 0;
+                }}
+                onLongPress={() => handleOpenSessionOptions(sess)}
+                style={{
+                  backgroundColor: isSel ? c.accent : c.surface,
+                  borderColor: isSel ? c.accent : c.border,
+                  maxWidth: 150,
+                }}
+                className="px-3 py-1.5 rounded-full border active:opacity-75"
+              >
+                <Text
+                  style={{ color: isSel ? '#FFFFFF' : c.textPrimary }}
+                  className="text-[11px] font-semibold"
+                  numberOfLines={1}
+                >
+                  {sess.title}
+                </Text>
+              </Pressable>
+            );
+          })}
+
+          <Pressable
+            onPress={() => {
+              safeHaptics.impact();
+              void refetchMemories();
+              setShowMemoryModal(true);
+            }}
+            style={{ backgroundColor: c.settledTint, borderColor: c.settled }}
+            className="px-3 py-1.5 rounded-full border flex-row items-center gap-1 active:opacity-75"
+          >
+            <Sparkles size={11} color={c.settled} />
+            <Text style={{ color: c.settled }} className="text-[11px] font-bold">
+              Memory ({memoriesList.length})
+            </Text>
+          </Pressable>
+        </ScrollView>
+      </View>
+
       {/* ─── Multi-Channel Parity Switcher & Filter Pills ─── */}
       <View
         style={{
@@ -1209,22 +1448,24 @@ export default function BiblioAssistantScreen() {
         </View>
       </View>
 
-      {/* ─── Categorized Quick-Action Suggestions (Collapsed by default, clean Z-order) ─── */}
+      {/* ─── Categorized Quick-Action Suggestions (Wrapped & Readable — Never Clips Off Screen) ─── */}
       {showSuggestions && (
-        <View
+        <Animated.View
+          entering={FadeInDown.duration(180)}
+          exiting={FadeOutUp.duration(120)}
           style={{
             borderBottomColor: c.border,
             borderBottomWidth: 1,
             backgroundColor: c.surface,
             zIndex: 10,
+            maxHeight: 230,
           }}
-          className="py-2"
+          className="py-2.5"
         >
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ paddingHorizontal: 16 }}
-            className="flex-row gap-2"
+            contentContainerStyle={{ paddingHorizontal: 14, gap: 8 }}
           >
             {(['products', 'finance', 'sales', 'profile'] as CategoryTray[]).map((cat) => {
               const isCatActive = selectedCategory === cat;
@@ -1256,15 +1497,14 @@ export default function BiblioAssistantScreen() {
           </ScrollView>
 
           <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 8, paddingBottom: 2 }}
-            className="flex-row gap-2"
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 10, paddingBottom: 4, gap: 7 }}
           >
             {categoryPrompts[selectedCategory].prompts.map((promptText, idx) => (
               <Pressable
                 key={idx}
                 onPress={() => {
+                  safeHaptics.impact();
                   setShowSuggestions(false);
                   handleSend(promptText);
                 }}
@@ -1272,20 +1512,23 @@ export default function BiblioAssistantScreen() {
                   backgroundColor: c.surfaceAlt,
                   borderColor: c.border,
                 }}
-                className="px-3 py-1.5 rounded-xl border flex-row items-center gap-1.5 active:opacity-70"
+                className="px-3.5 py-2.5 rounded-xl border flex-row items-start gap-2.5 active:opacity-75"
               >
-                <Zap size={11} color={c.accent} />
+                <View style={{ marginTop: 2 }}>
+                  <Zap size={13} color={c.accent} />
+                </View>
                 <Text
-                  style={{ color: c.textPrimary }}
-                  className="text-xs font-medium"
-                  numberOfLines={1}
+                  style={{ color: c.textPrimary, lineHeight: 18 }}
+                  className="text-[13px] font-medium flex-1"
+                  numberOfLines={2}
                 >
                   {promptText}
                 </Text>
+                <ArrowUpRight size={14} color={c.textTertiary} style={{ marginTop: 2 }} />
               </Pressable>
             ))}
           </ScrollView>
-        </View>
+        </Animated.View>
       )}
 
       {/* ─── Quarantine Personal-to-Business Transition Banners ─── */}
@@ -1740,12 +1983,12 @@ export default function BiblioAssistantScreen() {
         {/* Active Audio Processing Indicator */}
         {isProcessingAudio && (
           <View
-            style={{ backgroundColor: isDark ? '#161F30' : '#EFF6FF', borderColor: '#3B82F6' }}
+            style={{ backgroundColor: c.accentSoft, borderColor: c.accent }}
             className="mx-4 mb-2 p-2.5 rounded-xl border flex-row items-center gap-2"
           >
-            <ActivityIndicator size="small" color="#3B82F6" />
-            <Text className="text-xs font-semibold text-blue-600 dark:text-blue-400">
-              Gemini 3.8 / 3.5 Flash listening across pauses & extracting booking...
+            <ActivityIndicator size="small" color={c.accent} />
+            <Text style={{ color: c.accent }} className="text-xs font-semibold flex-1">
+              {audioStatusLabel}
             </Text>
           </View>
         )}
@@ -1870,36 +2113,16 @@ export default function BiblioAssistantScreen() {
           </View>
         )}
 
-        {/* Active Microphone Recording Banner */}
+        {/* WhatsApp-Inspired Wavy Voice Recording HUD (Groq Whisper v3 Turbo) */}
         {isRecordingVoice ? (
-          <View
-            style={{
-              backgroundColor: '#EF4444',
-              borderColor: '#DC2626',
-            }}
-            className="mx-4 mb-3 p-3 rounded-2xl flex-row items-center justify-between shadow-md"
-          >
-            <View className="flex-row items-center gap-2.5">
-              <View className="w-3 h-3 rounded-full bg-white animate-pulse" />
-              <View>
-                <Text className="text-xs font-bold text-white">
-                  Recording Live Voice Note ({formatSeconds(recordingSeconds)})
-                </Text>
-                <Text className="text-[10px] text-white/80">
-                  Gemini 3.8 / 3.5 Flash listening across all natural pauses
-                </Text>
-              </View>
-            </View>
-
-            <Pressable
-              onPress={handleToggleVoice}
-              className="px-3 py-1.5 rounded-xl bg-white active:opacity-80"
-            >
-              <Text className="text-xs font-bold text-red-600">
-                Finish & Ingest
-              </Text>
-            </Pressable>
-          </View>
+          <VoiceWaveformBar
+            seconds={recordingSeconds}
+            amplitudes={voiceAmplitudes}
+            isBusy={isProcessingAudio}
+            onCancel={() => void handleCancelVoiceRecording()}
+            onTranscribeToInput={() => void handleTranscribeVoiceToInput()}
+            onSendVoice={() => void handleSendVoiceRecording()}
+          />
         ) : (
           <View className="px-3 pt-1 pb-2" style={{ backgroundColor: 'transparent' }}>
             {/* Status strip cleanly ABOVE the composer box (never pushes TextInput down) */}
@@ -2106,7 +2329,7 @@ export default function BiblioAssistantScreen() {
           <Pressable
             onPress={(e) => e.stopPropagation()}
             style={{
-              backgroundColor: isDark ? '#18211E' : '#FFFFFF',
+              backgroundColor: c.surface,
               borderTopLeftRadius: 24,
               borderTopRightRadius: 24,
             }}
@@ -2351,6 +2574,149 @@ export default function BiblioAssistantScreen() {
             </View>
           </View>
         </View>
+      </Modal>
+      {/* ─── Rename Session Modal ─── */}
+      <Modal
+        visible={Boolean(renamingSessionId)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRenamingSessionId(null)}
+      >
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} className="flex-1 bg-black/65 justify-center px-6">
+          <View style={{ backgroundColor: c.surface, borderColor: c.border }} className="rounded-2xl border p-5">
+            <Text style={{ color: c.textPrimary }} className="text-base font-bold mb-2">
+              Rename Chat Session
+            </Text>
+            <TextInput
+              value={renameTitleInput}
+              onChangeText={setRenameTitleInput}
+              placeholder="e.g. Monthly iPhone Restocks"
+              placeholderTextColor={c.textTertiary}
+              style={{ backgroundColor: c.surfaceAlt, color: c.textPrimary, borderColor: c.border }}
+              className="border rounded-xl px-3.5 py-2.5 text-sm mb-4"
+            />
+            <View className="flex-row gap-2">
+              <Pressable
+                onPress={() => setRenamingSessionId(null)}
+                style={{ backgroundColor: c.surfaceAlt }}
+                className="flex-1 py-2.5 rounded-xl items-center"
+              >
+                <Text style={{ color: c.textPrimary }} className="text-xs font-bold">Cancel</Text>
+              </Pressable>
+              <Pressable
+                onPress={async () => {
+                  if (!renamingSessionId || !renameTitleInput.trim()) return;
+                  await renameSessionMutation.mutateAsync({ sessionId: renamingSessionId, title: renameTitleInput.trim() });
+                  setRenamingSessionId(null);
+                }}
+                style={{ backgroundColor: c.accent }}
+                className="flex-1 py-2.5 rounded-xl items-center"
+              >
+                <Text className="text-white text-xs font-bold">Save</Text>
+              </Pressable>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* ─── Shared Central Long-Term Memory Modal ─── */}
+      <Modal
+        visible={showMemoryModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowMemoryModal(false)}
+      >
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} className="flex-1 bg-black/65 justify-end">
+          <View style={{ backgroundColor: c.surface, maxHeight: '82%' }} className="rounded-t-3xl p-5">
+            <View className="flex-row items-center justify-between mb-2">
+              <View className="flex-1 pr-3">
+                <Text style={{ color: c.textPrimary }} className="text-lg font-bold">
+                  Shared Memory Base
+                </Text>
+                <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
+                  Durable habits, tastes & restock patterns learned across all chat sessions.
+                </Text>
+              </View>
+              <Pressable onPress={() => setShowMemoryModal(false)} className="p-2">
+                <X size={20} color={c.textSecondary} />
+              </Pressable>
+            </View>
+
+            {/* Quick Add Memory */}
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, marginVertical: 10 }}>
+              {(['preference', 'restock_pattern', 'pricing_rule', 'schedule', 'customer_habit', 'store_fact'] as MerchantMemoryItem['category'][]).map((cat) => {
+                const active = newMemoryCategory === cat;
+                return (
+                  <Pressable
+                    key={cat}
+                    onPress={() => setNewMemoryCategory(cat)}
+                    style={{ backgroundColor: active ? c.accent : c.surfaceAlt }}
+                    className="px-2.5 py-1 rounded-full"
+                  >
+                    <Text style={{ color: active ? '#FFFFFF' : c.textSecondary }} className="text-[11px] font-semibold capitalize">
+                      {cat.replace('_', ' ')}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            <View className="flex-row gap-2 mb-4">
+              <TextInput
+                value={newMemoryFact}
+                onChangeText={setNewMemoryFact}
+                placeholder="e.g. I restock iPhone 13 around the 12th monthly"
+                placeholderTextColor={c.textTertiary}
+                style={{ backgroundColor: c.surfaceAlt, color: c.textPrimary, borderColor: c.border }}
+                className="flex-1 border rounded-xl px-3 py-2 text-xs"
+              />
+              <Pressable
+                onPress={async () => {
+                  const fact = newMemoryFact.trim();
+                  if (fact.length < 4) return;
+                  await addMemoryMutation.mutateAsync({ category: newMemoryCategory, fact });
+                  setNewMemoryFact('');
+                }}
+                style={{ backgroundColor: c.accent }}
+                className="px-4 rounded-xl items-center justify-center"
+              >
+                <Text className="text-white text-xs font-bold">Add</Text>
+              </Pressable>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 24, gap: 8 }}>
+              {memoriesList.length === 0 ? (
+                <Text style={{ color: c.textTertiary }} className="text-xs text-center py-6 leading-relaxed">
+                  No memories yet. As you chat across sessions, Biblio automatically learns lasting preferences, restock cadences, and rules here.
+                </Text>
+              ) : (
+                memoriesList.map((mem) => (
+                  <View
+                    key={mem.id}
+                    style={{ backgroundColor: c.surfaceAlt, borderColor: c.border }}
+                    className="p-3 rounded-xl border flex-row items-start justify-between gap-2"
+                  >
+                    <View className="flex-1">
+                      <Text style={{ color: c.accent }} className="text-[10px] font-bold uppercase tracking-wider mb-0.5">
+                        {mem.category.replace('_', ' ')}
+                      </Text>
+                      <Text style={{ color: c.textPrimary }} className="text-xs leading-relaxed">
+                        {mem.fact}
+                      </Text>
+                    </View>
+                    <Pressable
+                      onPress={() => void deleteMemoryMutation.mutateAsync(mem.id)}
+                      className="p-1.5"
+                      hitSlop={8}
+                    >
+                      <X size={14} color={c.textTertiary} />
+                    </Pressable>
+                  </View>
+                ))
+              )}
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
       </Modal>
     </SafeAreaView>
   );

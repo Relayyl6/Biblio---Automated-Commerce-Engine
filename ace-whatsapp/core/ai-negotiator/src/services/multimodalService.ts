@@ -53,10 +53,85 @@ function getGeminiModelCascade(): string[] {
  *
  * Only resorts to Groq Whisper Large v3 + Llama 3.3 if all Gemini models fail or key is unset.
  */
-export async function processAudioMultimodal(
+export async function transcribeAudioWithGroqWhisper(
   merchantId: string,
   audioBase64: string,
   mimeType: string = "audio/m4a"
+): Promise<{ ok: boolean; transcription: string; engineUsed: string; error?: string }> {
+  const cleanBase64 = (audioBase64 || "").replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, "");
+  if (!cleanBase64 || cleanBase64.length < 100) {
+    return { ok: false, transcription: "", engineUsed: "groq-whisper-large-v3-turbo", error: "Recording was too short or empty." };
+  }
+  if (!GROQ_API_KEY) {
+    return { ok: false, transcription: "", engineUsed: "groq-whisper-large-v3-turbo", error: "GROQ_API_KEY is not configured." };
+  }
+
+  const audioBuffer = Buffer.from(cleanBase64, "base64");
+  const safeMime = mimeType.includes("webm")
+    ? "audio/webm"
+    : mimeType.includes("wav")
+    ? "audio/wav"
+    : mimeType.includes("mp3") || mimeType.includes("mpeg")
+    ? "audio/mpeg"
+    : mimeType.includes("ogg")
+    ? "audio/ogg"
+    : "audio/mp4";
+  const ext = safeMime.includes("webm")
+    ? "webm"
+    : safeMime.includes("wav")
+    ? "wav"
+    : safeMime.includes("mpeg")
+    ? "mp3"
+    : safeMime.includes("ogg")
+    ? "ogg"
+    : "m4a";
+
+  const models = ["whisper-large-v3-turbo", "whisper-large-v3"];
+  let lastErr: any = null;
+  for (const model of models) {
+    try {
+      const whisperStarted = Date.now();
+      const file = await toFile(audioBuffer, `voice-note.${ext}`, { type: safeMime });
+      const res = await groq.audio.transcriptions.create({
+        file,
+        model,
+        temperature: 0.0,
+        response_format: "verbose_json",
+        prompt: "Nigerian business commerce voice note, may include English, Pidgin, Naira (₦), product names, restock dates, bank details, or customer names.",
+      });
+      const text = (res.text || "").trim();
+      if (text) {
+        await recordLlmCall({
+          merchantId,
+          feature: "whisper_transcribe",
+          provider: "groq",
+          modelId: model,
+          inputTokens: Math.max(20, Math.ceil(audioBuffer.length / 4096)),
+          outputTokens: Math.max(10, Math.ceil(text.length / 4)),
+          latencyMs: Date.now() - whisperStarted,
+        }).catch(() => {});
+        return { ok: true, transcription: text, engineUsed: `groq-${model}` };
+      }
+      lastErr = new Error(`${model} returned empty transcription`);
+    } catch (err: any) {
+      lastErr = err;
+      logger.warn(`[MultimodalService] ${model} transcription failed, trying next:`, err?.message || err);
+    }
+  }
+
+  return {
+    ok: false,
+    transcription: "",
+    engineUsed: "groq-whisper-large-v3-turbo",
+    error: lastErr?.message || "Could not transcribe voice recording.",
+  };
+}
+
+export async function processAudioMultimodal(
+  merchantId: string,
+  audioBase64: string,
+  mimeType: string = "audio/m4a",
+  sessionId?: string | null
 ): Promise<MultimodalAudioResult> {
   const geminiApiKey =
     process.env.GEMINI_API_KEY ||
@@ -65,7 +140,7 @@ export async function processAudioMultimodal(
     "";
 
   // Clean raw base64 string
-  const cleanBase64 = audioBase64.replace(/^data:audio\/[a-z0-9]+;base64,/, "");
+  const cleanBase64 = audioBase64.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, "");
 
   // ─── 1. Cascade through Gemini 3.8 / 3.5 Flash / 3.5 Flash Lite ───────────
   if (geminiApiKey) {
@@ -184,39 +259,16 @@ Respond ONLY with valid, raw JSON with this exact schema:
     }
   }
 
-  // ─── 2. Resilient Fallback: Groq Whisper Large v3 + Llama 3.3 ───────────────
+  // ─── 2. Resilient Free Primary/Fallback: Groq Whisper v3 Turbo ───────────────
   try {
-    logger.info("[MultimodalService] All Gemini models exhausted or key unset. Ingesting via Groq Whisper Large v3...", { merchantId });
-
-    const audioBuffer = Buffer.from(cleanBase64, "base64");
-    const file = await toFile(audioBuffer, "voice-note.m4a", { type: mimeType });
-
-    const whisperStarted = Date.now();
-    const transcriptionRes = await groq.audio.transcriptions.create({
-      file,
-      model: "whisper-large-v3",
-      language: "en",
-      temperature: 0.0,
-      response_format: "verbose_json",
-    });
-
-    const transcription = transcriptionRes.text?.trim() || "";
-    if (transcription) {
-      await recordLlmCall({
-        merchantId,
-        feature: "multimodal_whisper_audio",
-        provider: "groq",
-        modelId: "whisper-large-v3",
-        inputTokens: Math.max(20, Math.ceil(audioBuffer.length / 4096)),
-        outputTokens: Math.max(10, Math.ceil(transcription.length / 4)),
-        latencyMs: Date.now() - whisperStarted,
-      }).catch(() => {});
+    logger.info("[MultimodalService] Ingesting audio via Groq Whisper v3 Turbo...", { merchantId });
+    const whisperRes = await transcribeAudioWithGroqWhisper(merchantId, cleanBase64, mimeType);
+    if (!whisperRes.ok || !whisperRes.transcription) {
+      throw new Error(whisperRes.error || "Whisper returned empty transcription.");
     }
-    if (!transcription) {
-      throw new Error("Whisper returned empty transcription.");
-    }
+    const transcription = whisperRes.transcription;
 
-    logger.info("[MultimodalService] Whisper transcribed audio:", { transcription });
+    logger.info("[MultimodalService] Whisper transcribed audio:", { transcription, engine: whisperRes.engineUsed });
 
     // Extract structured intent using Llama 3.3
     let intent = "general_inquiry";
@@ -267,7 +319,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
       orderState: { status: "no_order" as const },
     };
 
-    const agentReply = await runBiblioAgentTurn(turn, "in_app");
+    const agentReply = await runBiblioAgentTurn(turn, "in_app", { sessionId });
 
     return {
       ok: true,
@@ -276,7 +328,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
       entities,
       actionSummary,
       reply: agentReply,
-      engineUsed: "groq-whisper",
+      engineUsed: whisperRes.engineUsed,
     };
   } catch (groqErr: any) {
     logger.error("[MultimodalService] Audio transcription failed completely:", groqErr);

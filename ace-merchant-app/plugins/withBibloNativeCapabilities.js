@@ -642,8 +642,14 @@ class BibloOverlayService : Service() {
     val container = rootContainer ?: return
     val lp = layoutParams ?: return
     val (_, screenH) = safeScreenSize()
-    val navSafePx = dp(18)
-    val targetBottom = if (measuredImePx > dp(80)) measuredImePx + dp(8) else navSafePx
+    // Single source of truth: SOFT_INPUT_ADJUST_NOTHING is active while expanded,
+    // so lp.y moves the bottom-anchored card cleanly above the IME exactly ONCE (never double-offset to top!).
+    val maxSafeBottom = (screenH - dp(260)).coerceAtLeast(dp(18))
+    val targetBottom = if (measuredImePx > dp(80)) {
+      (measuredImePx + dp(8)).coerceAtMost(maxSafeBottom)
+    } else {
+      dp(18)
+    }
     if (lp.y != targetBottom) {
       lp.y = targetBottom
       try {
@@ -651,7 +657,7 @@ class BibloOverlayService : Service() {
       } catch (_: Exception) {}
     }
     // Keep results scrollable within the remaining space above keyboard so header/composer never clip off screen
-    val maxResultsH = ((screenH - targetBottom - dp(210)).coerceIn(dp(110), dp(260)))
+    val maxResultsH = ((screenH - targetBottom - dp(215)).coerceIn(dp(96), dp(250)))
     val currentH = resultsScroll?.layoutParams?.height ?: 0
     if (resultsScroll?.visibility == View.VISIBLE && currentH > maxResultsH) {
       (resultsScroll?.layoutParams as? LinearLayout.LayoutParams)?.height = maxResultsH
@@ -1351,8 +1357,8 @@ class BibloOverlayService : Service() {
         lp.x = 0
         lp.y = dp(18)
         lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-        @Suppress("DEPRECATION")
-        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+        // Use ADJUST_NOTHING so Android does NOT resize/pan the overlay window on top of our manual lp.y offset
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
       } else {
         imeBottomInsetPx = 0
         try {

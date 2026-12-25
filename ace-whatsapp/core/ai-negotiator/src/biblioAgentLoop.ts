@@ -9,6 +9,12 @@ import { toolHandlers } from "./toolHandlers.js";
 import { recordTokenUsage } from "@ace/shared/tokenLedger.js";
 import { narrateLiveBiblioStep } from "../../../../shared/ai-sdk/narrator/biblioNarrator.js";
 import {
+  ensureSessionsAndMemorySchema,
+  extractAndPersistMemories,
+  formatMemoriesForPrompt,
+  getMerchantMemories,
+} from "./services/merchantMemoryService.js";
+import {
   isProviderAvailable,
   resolveLanguageModel,
   type ModelSpec,
@@ -134,6 +140,7 @@ export interface BiblioStepProgress {
 
 export interface BiblioTurnOptions {
   turnId?: string;
+  sessionId?: string | null;
   onProgress?: (payload: {
     steps: BiblioStepProgress[];
     draftText?: string;
@@ -362,11 +369,52 @@ ${hasLinkedBank
 5. NEVER say you lack access to WhatsApp chat logs, customer inquiries, or store data. You have direct database access to all store logs, customer messages, inventory, orders, and settlements.
 6. Be concise, direct, and actionable. Zero generic AI filler, no robotic declarations, no corporate fluff.`;
 
+  // 2b. Load central shared long-term memory across ALL chat sessions + recent turns in THIS session
+  const sessionId = options?.sessionId || null;
+  await ensureSessionsAndMemorySchema();
+  const [sharedMemories, sessionHistoryRows] = await Promise.all([
+    getMerchantMemories(merchantId, 25),
+    sessionId
+      ? sql<{ sender_role: string; content: string }[]>`
+          SELECT sender_role, content
+          FROM merchant_agent_transcripts
+          WHERE merchant_id = ${merchantId} AND session_id = ${sessionId}::uuid
+          ORDER BY created_at DESC
+          LIMIT 8
+        `.catch(() => [])
+      : sql<{ sender_role: string; content: string }[]>`
+          SELECT sender_role, content
+          FROM merchant_agent_transcripts
+          WHERE merchant_id = ${merchantId} AND session_id IS NULL
+          ORDER BY created_at DESC
+          LIMIT 8
+        `.catch(() => []),
+  ]);
+  const sharedMemoryContext = formatMemoriesForPrompt(sharedMemories);
+  const recentSessionContext = sessionHistoryRows.length > 0
+    ? `RECENT CONVERSATION IN THIS SESSION:\n${[...sessionHistoryRows]
+        .reverse()
+        .map((r) => `  ${r.sender_role === 'agent' ? 'Biblio' : 'Merchant'}: ${(r.content || '').replace(/\n/g, ' ').slice(0, 220)}`)
+        .join('\n')}`
+    : '';
+
   // Log inbound turn to transcript table
   await sql`
-    INSERT INTO merchant_agent_transcripts (merchant_id, channel, sender_role, content, metadata)
-    VALUES (${merchantId}, ${channel}, 'vendor', ${textToProcess}, ${JSON.stringify({ phone: merchantPhone })}::jsonb)
+    INSERT INTO merchant_agent_transcripts (merchant_id, session_id, channel, sender_role, content, metadata)
+    VALUES (${merchantId}, ${sessionId}, ${channel}, 'vendor', ${textToProcess}, ${JSON.stringify({ phone: merchantPhone })}::jsonb)
   `.catch(e => logger.warn("[BiblioAgent] Transcript insert failed", e));
+
+  if (sessionId) {
+    const snippet = userTextClean.replace(/\s+/g, ' ').slice(0, 48);
+    await sql`
+      UPDATE merchant_agent_sessions
+      SET title = CASE WHEN title IN ('New Chat', 'Untitled') AND ${snippet.length > 0} THEN ${snippet} ELSE title END,
+          message_count = message_count + 1,
+          last_message_at = NOW(),
+          updated_at = NOW()
+      WHERE id = ${sessionId}::uuid AND merchant_id = ${merchantId}::uuid
+    `.catch(() => {});
+  }
 
   // --- STEP 1: ROUTER AGENT ---
   const routerSystemPrompt = `You are Biblio, the autonomous AI business assistant for ${ownerName || "the store owner"}.
@@ -376,6 +424,10 @@ Fee Padding Model: ${m.fee_padding_model} (${m.platform_fee_percent}% Biblio pla
 Bank Account: ${bankDisplay}
 Payout Frequency: ${m.payout_frequency || 'instant'}
 Onboarding State: ${m.onboarding_state || 'completed'}
+
+${sharedMemoryContext}
+
+${recentSessionContext}
 
 ${inquiriesContext}
 
@@ -447,16 +499,37 @@ ADDRESSING & IDENTITY RULES:
     }
     // Record outbound to transcript (including live step log in metadata)
     await sql`
-      INSERT INTO merchant_agent_transcripts (merchant_id, channel, sender_role, content, metadata)
-      VALUES (${merchantId}, ${channel}, 'agent', ${cleanText}, ${JSON.stringify({ timestamp: Date.now(), turnId, steps: liveSteps })}::jsonb)
+      INSERT INTO merchant_agent_transcripts (merchant_id, session_id, channel, sender_role, content, metadata)
+      VALUES (${merchantId}, ${sessionId}, ${channel}, 'agent', ${cleanText}, ${JSON.stringify({ timestamp: Date.now(), turnId, sessionId, steps: liveSteps })}::jsonb)
     `.catch(e => logger.warn("[BiblioAgent] Outbound transcript insert failed", e));
+
+    if (sessionId) {
+      await sql`
+        UPDATE merchant_agent_sessions
+        SET message_count = message_count + 1,
+            last_message_at = NOW(),
+            updated_at = NOW()
+        WHERE id = ${sessionId}::uuid AND merchant_id = ${merchantId}::uuid
+      `.catch(() => {});
+    }
+
+    // Fire-and-forget long-term memory extraction into central shared knowledge base
+    if (cleanText.length > 0) {
+      void extractAndPersistMemories({
+        merchantId,
+        sessionId,
+        userText: userTextClean,
+        assistantReply: cleanText,
+      }).catch(() => {});
+    }
 
     // Publish to Redis for real-time mobile app sync
     await redis.publish(`agent:stream:${merchantId}`, JSON.stringify({
       channel,
+      session_id: sessionId,
       sender_role: "agent",
       content: cleanText,
-      metadata: { turnId, steps: liveSteps },
+      metadata: { turnId, sessionId, steps: liveSteps },
       created_at: new Date().toISOString()
     })).catch(e => logger.warn("[BiblioAgent] PubSub failed", e));
 
@@ -576,6 +649,10 @@ ADDRESSING & IDENTITY RULES:
 You are talking directly to ${ownerName || "the merchant"}. Address them warmly as "${personalizedGreeting}" when greeting.
 Store: "${m.name}"
 Fee Padding Model: ${m.fee_padding_model} (${m.platform_fee_percent}% platform cut)
+
+${sharedMemoryContext}
+
+${recentSessionContext}
 
 ${inquiriesContext}
 

@@ -360,6 +360,20 @@ export const useCustomers = () => {
   });
 };
 
+export const useAddCustomer = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (customerId: string) => {
+      const res = await api.post(`/merchants/${merchantId}/customers`, { customerId });
+      return res.data;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['customers', merchantId] });
+    },
+  });
+};
+
 // --- INBOX ---
 export const useInbox = () => {
   const merchantId = useAuthStore((state) => state.merchantId);
@@ -810,14 +824,143 @@ export interface AgentMessage {
   created_at: string;
 }
 
-export const useAgentMessages = () => {
+export interface AgentSession {
+  id: string;
+  title: string;
+  summary?: string | null;
+  is_pinned?: boolean;
+  message_count?: number;
+  last_message_at?: string;
+  created_at?: string;
+}
+
+export interface MerchantMemoryItem {
+  id: string;
+  category: 'preference' | 'restock_pattern' | 'pricing_rule' | 'customer_habit' | 'schedule' | 'store_fact';
+  fact: string;
+  confidence: number;
+  source_session_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export const useAgentSessions = () => {
   const merchantId = useAuthStore((state) => state.merchantId);
+  return useQuery<{ ok: boolean; sessions: AgentSession[]; legacyCount: number }>({
+    queryKey: ['agentSessions', merchantId],
+    queryFn: async () => {
+      if (!merchantId) return { ok: false, sessions: [], legacyCount: 0 };
+      try {
+        const res = await api.get(`/merchants/${merchantId}/agent-sessions`);
+        return res.data;
+      } catch {
+        return { ok: false, sessions: [], legacyCount: 0 };
+      }
+    },
+    enabled: !!merchantId,
+    staleTime: 10000,
+  });
+};
+
+export const useCreateAgentSession = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (title?: string) => {
+      const res = await api.post(`/merchants/${merchantId}/agent-sessions`, { title: title || 'New Chat' });
+      return res.data as { ok: boolean; session: AgentSession };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['agentSessions', merchantId] });
+    },
+  });
+};
+
+export const useRenameAgentSession = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ sessionId, title, isPinned }: { sessionId: string; title?: string; isPinned?: boolean }) => {
+      const res = await api.patch(`/merchants/${merchantId}/agent-sessions/${encodeURIComponent(sessionId)}`, { title, isPinned });
+      return res.data;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['agentSessions', merchantId] });
+    },
+  });
+};
+
+export const useDeleteAgentSession = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (sessionId: string) => {
+      const res = await api.delete(`/merchants/${merchantId}/agent-sessions/${encodeURIComponent(sessionId)}`);
+      return res.data;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['agentSessions', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['agentMessages', merchantId] });
+    },
+  });
+};
+
+export const useMerchantMemories = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  return useQuery<{ ok: boolean; memories: MerchantMemoryItem[]; count: number }>({
+    queryKey: ['merchantMemories', merchantId],
+    queryFn: async () => {
+      if (!merchantId) return { ok: false, memories: [], count: 0 };
+      try {
+        const res = await api.get(`/merchants/${merchantId}/memories`);
+        return res.data;
+      } catch {
+        return { ok: false, memories: [], count: 0 };
+      }
+    },
+    enabled: !!merchantId,
+    staleTime: 10000,
+  });
+};
+
+export const useAddMerchantMemory = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ category, fact }: { category: MerchantMemoryItem['category']; fact: string }) => {
+      const res = await api.post(`/merchants/${merchantId}/memories`, { category, fact });
+      return res.data;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['merchantMemories', merchantId] });
+    },
+  });
+};
+
+export const useDeleteMerchantMemory = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (memoryId: string) => {
+      const res = await api.delete(`/merchants/${merchantId}/memories/${encodeURIComponent(memoryId)}`);
+      return res.data;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['merchantMemories', merchantId] });
+    },
+  });
+};
+
+export const useAgentMessages = (sessionId?: string | null) => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const effectiveSession = sessionId || 'all';
   return useQuery<AgentMessage[]>({
-    queryKey: ['agentMessages', merchantId],
+    queryKey: ['agentMessages', merchantId, effectiveSession],
     queryFn: async () => {
       if (!merchantId) return [];
       try {
-        const res = await api.get(`/merchants/${merchantId}/agent-messages`);
+        const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+        const res = await api.get(`/merchants/${merchantId}/agent-messages${qs}`);
         return Array.isArray(res.data) ? res.data : [];
       } catch {
         // Avoid throwing into repeated loading/skeleton retries on transient tunnel blips
@@ -860,12 +1003,14 @@ export const useSendAgentMessage = () => {
       imageBase64,
       attachmentType,
       turnId,
+      sessionId,
     }: {
       text?: string;
       imageUrl?: string;
       imageBase64?: string;
       attachmentType?: string;
       turnId?: string;
+      sessionId?: string | null;
     }) => {
       const res = await api.post(`/merchants/${merchantId}/agent-messages`, {
         text: text || '',
@@ -873,11 +1018,33 @@ export const useSendAgentMessage = () => {
         imageBase64,
         attachmentType,
         turnId,
+        sessionId: sessionId && sessionId !== 'main' && sessionId !== 'all' ? sessionId : undefined,
       });
       return res.data;
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['agentMessages', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['agentSessions', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantMemories', merchantId] });
+    },
+  });
+};
+
+export const useTranscribeAgentAudio = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  return useMutation({
+    mutationFn: async ({
+      audioBase64,
+      mimeType,
+    }: {
+      audioBase64: string;
+      mimeType?: string;
+    }) => {
+      const res = await api.post(`/merchants/${merchantId}/agent-audio/transcribe`, {
+        audioBase64,
+        mimeType: mimeType || 'audio/m4a',
+      }, { timeout: 45000 });
+      return res.data as { ok: boolean; transcription: string; engineUsed: string };
     },
   });
 };
@@ -934,20 +1101,25 @@ export const useSendAgentAudio = () => {
       audioBase64,
       mimeType,
       durationSeconds,
+      sessionId,
     }: {
       audioBase64: string;
       mimeType?: string;
       durationSeconds?: number;
+      sessionId?: string | null;
     }) => {
       const res = await api.post(`/merchants/${merchantId}/agent-audio`, {
         audioBase64,
         mimeType: mimeType || 'audio/m4a',
         durationSeconds,
-      });
+        sessionId: sessionId && sessionId !== 'main' && sessionId !== 'all' ? sessionId : undefined,
+      }, { timeout: 60000 });
       return res.data;
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['agentMessages', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['agentSessions', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantMemories', merchantId] });
     },
   });
 };

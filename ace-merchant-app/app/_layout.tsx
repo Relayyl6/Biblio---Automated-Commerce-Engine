@@ -151,10 +151,11 @@ function RootNavigator() {
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: c.bg },
-          animation: 'fade',
+          animation: 'slide_from_right',
+          gestureEnabled: true,
         }}
       >
-        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        <Stack.Screen name="(tabs)" options={{ headerShown: false, animation: 'fade' }} />
         <Stack.Screen name="suppliers" options={{ headerShown: false }} />
         <Stack.Screen name="crm" options={{ headerShown: false }} />
         <Stack.Screen name="chats" options={{ headerShown: false }} />
@@ -165,12 +166,12 @@ function RootNavigator() {
         <Stack.Screen name="support" options={{ headerShown: false }} />
         <Stack.Screen name="notifications" options={{ headerShown: false }} />
         <Stack.Screen name="notification-history" options={{ headerShown: false }} />
-        <Stack.Screen name="search" options={{ headerShown: false }} />
-        <Stack.Screen name="biblio-assistant" options={{ headerShown: false }} />
+        <Stack.Screen name="search" options={{ headerShown: false, animation: 'slide_from_bottom' }} />
+        <Stack.Screen name="biblio-assistant" options={{ headerShown: false, animation: 'slide_from_bottom' }} />
         <Stack.Screen name="delete-account" options={{ headerShown: false }} />
         <Stack.Screen name="veto" options={{ headerShown: false }} />
         <Stack.Screen name="tokens" options={{ headerShown: false }} />
-        <Stack.Screen name="login" options={{ headerShown: false }} />
+        <Stack.Screen name="login" options={{ headerShown: false, animation: 'fade' }} />
       </Stack>
       )}
       {!splashFinished && (
