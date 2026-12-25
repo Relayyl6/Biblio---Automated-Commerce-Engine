@@ -49,6 +49,7 @@ import { InboxSkeleton } from '../../src/components/PulsingSkeleton';
 import { BottomSheetModal } from '../../src/components/BottomSheetModal';
 import { PriceBand } from '../../src/components/PriceBand';
 import { Avatar } from '../../src/components/Avatar';
+import { SpringPressable } from '../../src/components/SpringPressable';
 import { useAlert } from '../../src/store/alertStore';
 import { safeHaptics } from '../../src/utils/sanitizers';
 import Animated, { FadeInDown, SlideInDown, SlideOutDown } from 'react-native-reanimated';
@@ -341,35 +342,129 @@ export default function InboxScreen() {
             {leadsLoading ? (
               <InboxSkeleton count={5} />
             ) : leadsError ? (
-              <View className="py-6 items-start">
-                <View className="flex-row items-center mb-2">
-                  <AlertCircle size={16} color={c.alert} style={{ marginRight: 6 }} />
-                  <Text style={{ color: c.textPrimary }} className="font-semibold text-base">
-                    Could not load leads right now
-                  </Text>
+              <Animated.View
+                entering={FadeInDown.duration(260).springify().damping(18)}
+                style={{ flex: 1, paddingBottom: Math.max(insets.bottom, 16) + 90 }}
+                className="items-center justify-center px-6"
+              >
+                <View className="mb-4">
+                  <BeanMascot state="problem" size="large" />
                 </View>
-                <Pressable onPress={() => refetchLeads()} style={{ backgroundColor: c.accent }} className="px-4 py-2.5 rounded-full min-h-[44px] justify-center">
-                  <Text className="text-white text-[13px] font-bold">Retry</Text>
-                </Pressable>
-              </View>
-            ) : leadsList.length === 0 ? (
-              <View className="py-8">
-                <Text style={{ color: c.textPrimary }} className="text-base font-bold mb-1">
-                  No customer leads yet
-                </Text>
-                <Text style={{ color: c.textSecondary }} className="text-[13px] leading-relaxed mb-4">
-                  Connect your Email in Hub or wait for WhatsApp enquiries — every quote and question shows up together here without duplicates.
-                </Text>
-                <Pressable
-                  onPress={() => router.push('/(tabs)/more')}
-                  style={{ backgroundColor: c.surfaceAlt }}
-                  className="px-4 py-2.5 rounded-full self-start min-h-[44px] justify-center"
+                <Text
+                  style={{ color: c.textPrimary }}
+                  className="text-xl font-extrabold tracking-tight text-center mb-2"
                 >
-                  <Text style={{ color: c.textPrimary }} className="text-[13px] font-bold">
-                    Check Channel Connections →
-                  </Text>
-                </Pressable>
-              </View>
+                  Couldn’t reach your leads
+                </Text>
+                <Text
+                  style={{ color: c.textSecondary }}
+                  className="text-sm text-center leading-relaxed max-w-[290px] mb-6"
+                >
+                  The connection dropped before your enquiries loaded. Check your signal or try again.
+                </Text>
+                <View className="w-full max-w-[280px]" style={{ gap: 10 }}>
+                  <SpringPressable
+                    onPress={() => {
+                      safeHaptics.impact();
+                      void refetchLeads();
+                    }}
+                    disabled={leadsRefetching}
+                    style={{
+                      backgroundColor: c.accent,
+                      borderRadius: radius.pill,
+                      minHeight: 50,
+                    }}
+                    className="w-full flex-row items-center justify-center px-6"
+                  >
+                    <RotateCcw size={16} color="#FFFFFF" style={{ marginRight: 8 }} />
+                    <Text className="text-white text-sm font-bold">
+                      {leadsRefetching ? 'Retrying...' : 'Try Again'}
+                    </Text>
+                  </SpringPressable>
+                  <SpringPressable
+                    onPress={() => {
+                      safeHaptics.impact();
+                      router.push('/settings/developer' as any);
+                    }}
+                    style={{
+                      backgroundColor: c.surfaceAlt,
+                      borderColor: c.border,
+                      borderRadius: radius.pill,
+                      minHeight: 46,
+                    }}
+                    className="w-full border items-center justify-center px-6"
+                  >
+                    <Text style={{ color: c.textPrimary }} className="text-xs font-bold">
+                      Check Server URL
+                    </Text>
+                  </SpringPressable>
+                </View>
+              </Animated.View>
+            ) : leadsList.length === 0 ? (
+              <Animated.View
+                entering={FadeInDown.duration(260).springify().damping(18)}
+                style={{ flex: 1, paddingBottom: Math.max(insets.bottom, 16) + 90 }}
+                className="items-center justify-center px-6"
+              >
+                <View className="mb-4">
+                  <BeanMascot state="waiting" size="large" />
+                </View>
+                <Text
+                  style={{ color: c.textPrimary }}
+                  className="text-xl font-extrabold tracking-tight text-center mb-2"
+                >
+                  {leadChannelFilter === 'all'
+                    ? 'No customer leads yet'
+                    : `No ${leadChannelFilter === 'email' ? 'email' : 'WhatsApp'} leads`}
+                </Text>
+                <Text
+                  style={{ color: c.textSecondary }}
+                  className="text-sm text-center leading-relaxed max-w-[290px] mb-6"
+                >
+                  {leadChannelFilter === 'all'
+                    ? 'Connect your email in Hub or wait for WhatsApp enquiries — every buyer question lands here together.'
+                    : 'Switch back to All Channels or link another source in Hub to see enquiries here.'}
+                </Text>
+                <View className="w-full max-w-[280px]" style={{ gap: 10 }}>
+                  <SpringPressable
+                    onPress={() => {
+                      safeHaptics.impact();
+                      if (leadChannelFilter !== 'all') {
+                        setLeadChannelFilter('all');
+                      } else {
+                        router.push('/(tabs)/more');
+                      }
+                    }}
+                    style={{
+                      backgroundColor: c.accent,
+                      borderRadius: radius.pill,
+                      minHeight: 50,
+                    }}
+                    className="w-full items-center justify-center px-6"
+                  >
+                    <Text className="text-white text-sm font-bold">
+                      {leadChannelFilter !== 'all' ? 'Show All Channels' : 'Open Channel Connections'}
+                    </Text>
+                  </SpringPressable>
+                  <SpringPressable
+                    onPress={() => {
+                      safeHaptics.impact();
+                      setInboxMode('actions');
+                    }}
+                    style={{
+                      backgroundColor: c.surfaceAlt,
+                      borderColor: c.border,
+                      borderRadius: radius.pill,
+                      minHeight: 46,
+                    }}
+                    className="w-full border items-center justify-center px-6"
+                  >
+                    <Text style={{ color: c.textPrimary }} className="text-xs font-bold">
+                      View Agent Drafts ({counts.all})
+                    </Text>
+                  </SpringPressable>
+                </View>
+              </Animated.View>
             ) : (
               <ScrollView
                 showsVerticalScrollIndicator={false}
