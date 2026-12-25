@@ -4525,16 +4525,19 @@ app.post('/auth/merchant/login', { config: { rateLimit: { max: 5, timeWindow: '5
     }
     const cleanPhone = phone.replace(/\D/g, '');
     const cooldownKey = `otp:cooldown:phone:${cleanPhone}`;
-    const inCooldown = await redis.set(cooldownKey, '1', 'EX', OTP_RESEND_COOLDOWN_SECONDS, 'NX').catch(() => 'OK');
-    if (!inCooldown) {
+    const { isOtpInCooldown, saveOtpWithCooldown } = await import('@ace/shared/auth/pgOtpStore.js');
+    if (await isOtpInCooldown(cooldownKey)) {
       return reply.code(429).send({ error: `Please wait ${OTP_RESEND_COOLDOWN_SECONDS} seconds before requesting another code.`, code: 'OTP_COOLDOWN' });
     }
     const code = generateSecureOtpCode();
-    for (const k of buildPhoneOtpKeys(cleanPhone)) {
-      const idPart = k.replace(/^otp:phone:/, '');
-      await redis.set(k, hashOtpCode(idPart, code), "EX", OTP_TTL_SECONDS);
-      await redis.del(`otp:attempts:phone:${idPart}`);
-    }
+    const phoneOtpKeys = buildPhoneOtpKeys(cleanPhone);
+    await saveOtpWithCooldown({
+      otpKeys: phoneOtpKeys,
+      codeHashes: phoneOtpKeys.map((k) => hashOtpCode(k.replace(/^otp:phone:/, ''), code)),
+      cooldownKey,
+      ttlSeconds: OTP_TTL_SECONDS,
+      cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+    });
     const routed = await routeOtpDelivery({
       phone: cleanPhone,
       email,
@@ -4563,22 +4566,22 @@ app.post('/auth/merchant/login', { config: { rateLimit: { max: 5, timeWindow: '5
       });
     }
     const cleanEmail = email.toLowerCase().trim();
-    const cleanPhone = phone ? phone.replace(/\D/g, '') : '';
     const cooldownKey = `otp:cooldown:email:${cleanEmail}`;
-    const inCooldown = await redis.set(cooldownKey, '1', 'EX', OTP_RESEND_COOLDOWN_SECONDS, 'NX').catch(() => 'OK');
-    if (!inCooldown) {
+    const { isOtpInCooldown, saveOtpWithCooldown } = await import('@ace/shared/auth/pgOtpStore.js');
+    if (await isOtpInCooldown(cooldownKey)) {
       return reply.code(429).send({ error: `Please wait ${OTP_RESEND_COOLDOWN_SECONDS} seconds before requesting another code.`, code: 'OTP_COOLDOWN' });
     }
 
     const code = generateSecureOtpCode();
 
-    // Store hashed OTPs only (never plaintext) for 5 minutes
-    await redis.set(`otp:email:${cleanEmail}`, hashOtpCode(cleanEmail, code), "EX", OTP_TTL_SECONDS);
-    await Promise.all([
-      redis.set(`otp:email:${cleanEmail}`, hashOtpCode(cleanEmail, code), "EX", OTP_TTL_SECONDS),
-      redis.del(`otp:attempts:email:${cleanEmail}`),
-      // Security: never bind an email-dispatched OTP under phone keys (prevents cross-account phone takeover)
-    ]);
+    // Durable Postgres hashed OTP storage (0 Redis commands; never bind email OTP under phone keys)
+    await saveOtpWithCooldown({
+      otpKeys: [`otp:email:${cleanEmail}`],
+      codeHashes: [hashOtpCode(cleanEmail, code)],
+      cooldownKey,
+      ttlSeconds: OTP_TTL_SECONDS,
+      cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+    });
 
     const emailResult = await dispatchConfirmationEmail(cleanEmail, code, app.log);
 
@@ -4599,19 +4602,22 @@ app.post('/auth/merchant/login', { config: { rateLimit: { max: 5, timeWindow: '5
 
   const cleanPhone = phone.replace(/\D/g, '');
   const cooldownKey = `otp:cooldown:phone:${cleanPhone}`;
-  const inCooldown = await redis.set(cooldownKey, '1', 'EX', OTP_RESEND_COOLDOWN_SECONDS, 'NX').catch(() => 'OK');
-  if (!inCooldown) {
+  const { isOtpInCooldown, saveOtpWithCooldown } = await import('@ace/shared/auth/pgOtpStore.js');
+  if (await isOtpInCooldown(cooldownKey)) {
     return reply.code(429).send({ error: `Please wait ${OTP_RESEND_COOLDOWN_SECONDS} seconds before requesting another code.`, code: 'OTP_COOLDOWN' });
   }
 
   const code = generateSecureOtpCode();
 
-  // Store hashed OTPs only (never plaintext) for 5 minutes
-  for (const k of buildPhoneOtpKeys(cleanPhone)) {
-    const idPart = k.replace(/^otp:phone:/, '');
-    await redis.set(k, hashOtpCode(idPart, code), "EX", OTP_TTL_SECONDS);
-    await redis.del(`otp:attempts:phone:${idPart}`);
-  }
+  // Durable Postgres hashed OTP storage (0 Redis commands)
+  const phoneOtpKeys = buildPhoneOtpKeys(cleanPhone);
+  await saveOtpWithCooldown({
+    otpKeys: phoneOtpKeys,
+    codeHashes: phoneOtpKeys.map((k) => hashOtpCode(k.replace(/^otp:phone:/, ''), code)),
+    cooldownKey,
+    ttlSeconds: OTP_TTL_SECONDS,
+    cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+  });
 
   // Dispatch via SMS first
   const smsResult = await dispatchConfirmationSMS(cleanPhone, code, app.log);
@@ -4631,27 +4637,28 @@ app.post('/auth/merchant/login', { config: { rateLimit: { max: 5, timeWindow: '5
 
 // Dedicated Email Fallback Endpoint (when user does not receive SMS)
 app.post('/auth/merchant/email-otp', { config: { rateLimit: { max: 5, timeWindow: '5 minutes' } } }, async (req, reply) => {
-  const { phone, email } = (req.body || {}) as { phone?: string; email?: string };
+  const { email } = (req.body || {}) as { phone?: string; email?: string };
   if (!email || typeof email !== 'string' || !email.includes('@')) {
     return reply.code(400).send({ error: "Valid email address required", code: "INVALID_EMAIL" });
   }
 
   const cleanEmail = email.toLowerCase().trim();
-  const cleanPhone = phone ? phone.replace(/\D/g, '') : '';
   const cooldownKey = `otp:cooldown:email:${cleanEmail}`;
-  const inCooldown = await redis.set(cooldownKey, '1', 'EX', OTP_RESEND_COOLDOWN_SECONDS, 'NX').catch(() => 'OK');
-  if (!inCooldown) {
+  const { isOtpInCooldown, saveOtpWithCooldown } = await import('@ace/shared/auth/pgOtpStore.js');
+  if (await isOtpInCooldown(cooldownKey)) {
     return reply.code(429).send({ error: `Please wait ${OTP_RESEND_COOLDOWN_SECONDS} seconds before requesting another code.`, code: 'OTP_COOLDOWN' });
   }
 
-  // Always generate a fresh cryptographically secure OTP (never forward another user's phone OTP!)
+  // Always generate a fresh cryptographically secure OTP bound strictly to email
   const code = generateSecureOtpCode();
 
-  // Store hashed OTP in Redis bound strictly to email (never under phone keys — prevents cross-account takeover)
-  await Promise.all([
-    redis.set(`otp:email:${cleanEmail}`, hashOtpCode(cleanEmail, code), "EX", OTP_TTL_SECONDS),
-    redis.del(`otp:attempts:email:${cleanEmail}`),
-  ]);
+  await saveOtpWithCooldown({
+    otpKeys: [`otp:email:${cleanEmail}`],
+    codeHashes: [hashOtpCode(cleanEmail, code)],
+    cooldownKey,
+    ttlSeconds: OTP_TTL_SECONDS,
+    cooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+  });
 
   const emailResult = await dispatchConfirmationEmail(cleanEmail, code, app.log);
 
@@ -5118,7 +5125,8 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
   const cleanEmail = email ? String(email).toLowerCase().trim() : '';
   const candidateCode = String(code).trim();
 
-  // Check per-identifier attempt lockout for BOTH phone and email (prevents bypassing email lockout via random fake phone)
+  // Durable PostgreSQL OTP verification (0 Redis commands required; immune to Upstash 500k exhaustion)
+  const { getOtpEntries, recordOtpFailure, consumeOtpEntries } = await import('@ace/shared/auth/pgOtpStore.js');
   const attemptKey = cleanEmail ? `otp:attempts:email:${cleanEmail}` : `otp:attempts:phone:${cleanPhone}`;
   const phoneKeys = cleanPhone ? buildPhoneOtpKeys(cleanPhone) : [];
   const emailKey = cleanEmail ? `otp:email:${cleanEmail}` : null;
@@ -5126,9 +5134,9 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
   const idempKey = `otp:verified:${idempId}:${hashOtpCode(idempId, candidateCode)}`;
 
   const keysToFetch = [attemptKey, idempKey, ...phoneKeys, ...(emailKey ? [emailKey] : [])];
-  const values = await redis.mget(...keysToFetch).catch(() => keysToFetch.map(() => null));
-  const currentAttempts = Number(values[0] || '0');
-  const cachedVerified = values[1];
+  const pgEntries = await getOtpEntries(keysToFetch);
+  const currentAttempts = pgEntries.get(attemptKey)?.attempts ?? 0;
+  const cachedVerified = pgEntries.get(idempKey)?.codeHash;
 
   if (cachedVerified) {
     try {
@@ -5145,7 +5153,7 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
 
   let isMatch = false;
   for (let i = 0; i < phoneKeys.length; i++) {
-    const storedHash = values[2 + i];
+    const storedHash = pgEntries.get(phoneKeys[i])?.codeHash;
     const idPart = phoneKeys[i].replace(/^otp:phone:/, '');
     if (storedHash && verifyOtpHash(idPart, candidateCode, storedHash)) {
       isMatch = true;
@@ -5153,7 +5161,7 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
     }
   }
   if (!isMatch && emailKey) {
-    const storedEmailHash = values[2 + phoneKeys.length];
+    const storedEmailHash = pgEntries.get(emailKey)?.codeHash;
     if (storedEmailHash && verifyOtpHash(cleanEmail, candidateCode, storedEmailHash)) {
       isMatch = true;
     }
@@ -5162,13 +5170,12 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
   if (!isMatch) {
     const success = cleanPhone ? await identityEngine.verifyOTP(cleanPhone, candidateCode, 'system') : false;
     if (!success) {
-      const nextAttempts = await redis.incr(attemptKey).catch(() => currentAttempts + 1);
-      if (nextAttempts === 1) await redis.expire(attemptKey, OTP_TTL_SECONDS).catch(() => {});
+      await recordOtpFailure(attemptKey, OTP_TTL_SECONDS);
       return reply.code(401).send({ error: "Invalid OTP code. Please check and try again." });
     }
   }
 
-  const keysToConsume: string[] = [];
+  const keysToConsume: string[] = [attemptKey];
   if (cleanPhone) {
     for (const k of phoneKeys) {
       const idPart = k.replace(/^otp:phone:/, '');
@@ -5288,11 +5295,16 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
 
   const token = await authEngine.issueToken(merchantId, 'merchant');
   const responsePayload = { ok: true, merchantId, token, isNewUser };
-  // Consume OTP keys in one batched call & cache idempotent response for 30s so network retries never falsely 401
-  await Promise.all([
-    keysToConsume.length > 0 ? redis.del(...keysToConsume).catch(() => {}) : Promise.resolve(),
-    redis.set(idempKey, JSON.stringify(responsePayload), 'EX', 30).catch(() => {}),
-  ]);
+  // Consume OTP rows in Postgres & cache idempotent response for 30s so network retries never falsely 401
+  await consumeOtpEntries(keysToConsume).catch(() => {});
+  await sql`
+    INSERT INTO auth_otps (otp_key, code_hash, attempts, expires_at, updated_at)
+    VALUES (${idempKey}, ${JSON.stringify(responsePayload)}, 0, NOW() + INTERVAL '30 seconds', NOW())
+    ON CONFLICT (otp_key) DO UPDATE SET
+      code_hash = EXCLUDED.code_hash,
+      expires_at = EXCLUDED.expires_at,
+      updated_at = NOW()
+  `.catch(() => {});
   return reply.send(responsePayload);
 });
 

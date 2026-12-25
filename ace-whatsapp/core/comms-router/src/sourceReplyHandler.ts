@@ -88,16 +88,27 @@ export async function handleSourceReply(msg: InboundMessage, source: SourceRow):
     WHERE id = ${quote.id}
   `.catch(() => {});
 
-  // Resume the Arc
+  // Resume the Arc (with Postgres fallback if Redis quota exhausted)
   const arcKey = `arc:${msg.toPhoneNumberId!}:${quote.customer_id}`;
-  const rawArc = await redis.get(arcKey);
-  
+  let rawArc = await redis.get(arcKey).catch(() => null);
+  let arc: NegotiationArc | null = null;
   if (rawArc) {
-    let arc = JSON.parse(rawArc) as NegotiationArc;
+    try { arc = JSON.parse(rawArc) as NegotiationArc; } catch {}
+  }
+  if (!arc) {
+    const pgArcRows = await sql<{ arc: NegotiationArc }[]>`
+      SELECT arc FROM negotiation_arcs
+      WHERE merchant_id = ${msg.toPhoneNumberId!} AND customer_id = ${quote.customer_id}
+      ORDER BY updated_at DESC LIMIT 1
+    `.catch(() => []);
+    arc = pgArcRows[0]?.arc ?? null;
+  }
+
+  if (arc) {
     if (arc.stage === "awaiting_source") {
       try {
         arc = advanceArc(arc, { type: "SOURCE_REPLIED", customerPrice, sourceName: source.name });
-        await redis.setex(arcKey, 60 * 60 * 24, JSON.stringify(arc));
+        await redis.setex(arcKey, 60 * 60 * 24, JSON.stringify(arc)).catch(() => {});
         
         const isMerchantUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(msg.toPhoneNumberId!);
         const orderRows = isMerchantUuid

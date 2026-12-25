@@ -507,9 +507,16 @@ export class InventoryManagementService {
     const { merchantId, sku, quantity, customerId, ttlMinutes = 15 } = params;
 
     const lockKey = `inv_lock:${merchantId}:${sku}`;
-    const acquired = await redis.set(lockKey, 'locked', 'EX', 10, 'NX');
-    if (!acquired) {
-      throw new Error('Stock is currently being updated by another customer. Please retry in a moment.');
+    let acquiredRedisLock = false;
+    try {
+      const acquired = await redis.set(lockKey, 'locked', 'EX', 10, 'NX');
+      if (!acquired) {
+        throw new Error('Stock is currently being updated by another customer. Please retry in a moment.');
+      }
+      acquiredRedisLock = true;
+    } catch (lockErr: any) {
+      if (String(lockErr?.message || '').includes('currently being updated')) throw lockErr;
+      logger.warn(`[InventoryManagementService] Redis lock unavailable (${lockErr?.message}); continuing with atomic SQL check`);
     }
 
     try {
@@ -523,14 +530,19 @@ export class InventoryManagementService {
         throw new Error(`Insufficient stock. Only ${p[0]?.stock || 0} units available.`);
       }
 
-      // Deduct available stock atomically from whichever stock/quantity column is populated
-      await sql`
+      // Deduct available stock atomically (prevents overselling even without Redis lock)
+      const deducted = await sql`
         UPDATE products
-        SET stock = GREATEST(COALESCE(stock, quantity, 0) - ${quantity}, 0),
-            quantity = GREATEST(COALESCE(quantity, stock, 0) - ${quantity}, 0),
+        SET stock = COALESCE(stock, quantity, 0) - ${quantity},
+            quantity = COALESCE(quantity, stock, 0) - ${quantity},
             updated_at = now()
         WHERE id = ${p[0].id}::uuid
+          AND COALESCE(stock, quantity, 0) >= ${quantity}
+        RETURNING id
       `;
+      if (deducted.length === 0) {
+        throw new Error('Insufficient stock after concurrent update. Please retry.');
+      }
 
       const reservationId = `RES-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
@@ -540,35 +552,63 @@ export class InventoryManagementService {
         JSON.stringify({ merchantId, sku, quantity, customerId, expiresAt }),
         'EX',
         ttlMinutes * 60
-      );
+      ).catch((err: any) => {
+        logger.warn('[InventoryManagementService] Could not cache reservation in Redis', { reservationId, err: err?.message });
+      });
 
       logger.info('[InventoryManagementService] Reserved inventory', { reservationId, sku, quantity });
       return { success: true, reservationId, expiresAt };
     } finally {
-      await redis.del(lockKey);
+      if (acquiredRedisLock) {
+        await redis.del(lockKey).catch(() => {});
+      }
     }
   }
 
   /**
-   * Release reserved inventory back to available stock.
+   * Release reserved inventory back to available stock (atomic GETDEL + safe parse + optional merchantId check).
    */
-  static async releaseInventoryReservation(reservationId: string): Promise<boolean> {
-    const raw = await redis.get(`inv_reservation:${reservationId}`);
+  static async releaseInventoryReservation(reservationId: string, callerMerchantId?: string): Promise<boolean> {
+    const key = `inv_reservation:${reservationId}`;
+    let raw: string | null = null;
+    try {
+      raw = await (typeof (redis as any).getdel === 'function'
+        ? (redis as any).getdel(key)
+        : redis.get(key));
+      if (raw && typeof (redis as any).getdel !== 'function') {
+        await redis.del(key).catch(() => {});
+      }
+    } catch (err: any) {
+      logger.warn('[InventoryManagementService] Redis unavailable releasing reservation', { reservationId, err: err?.message });
+      return false;
+    }
     if (!raw) return false;
 
-    const data = JSON.parse(raw);
-    const { merchantId, sku, quantity } = data;
+    let data: any = null;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      logger.warn('[InventoryManagementService] Corrupt reservation payload', { reservationId });
+      return false;
+    }
+    const { merchantId, sku, quantity } = data || {};
+    if (!merchantId || !sku || !Number.isFinite(Number(quantity)) || Number(quantity) <= 0) {
+      return false;
+    }
+    if (callerMerchantId && merchantId !== callerMerchantId) {
+      logger.warn('[InventoryManagementService] Cross-tenant releaseInventoryReservation blocked', { reservationId, callerMerchantId, merchantId });
+      return false;
+    }
 
     await sql`
       UPDATE products
-      SET stock = stock + ${quantity},
-          quantity = quantity + ${quantity},
+      SET stock = COALESCE(stock, 0) + ${Number(quantity)},
+          quantity = COALESCE(quantity, 0) + ${Number(quantity)},
           updated_at = now()
       WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
         AND sku = ${sku}
     `;
 
-    await redis.del(`inv_reservation:${reservationId}`);
     logger.info('[InventoryManagementService] Released inventory reservation', { reservationId, sku, quantity });
     return true;
   }

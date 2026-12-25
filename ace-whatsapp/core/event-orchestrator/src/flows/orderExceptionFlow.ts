@@ -159,10 +159,16 @@ export async function handleOrderExceptionEvent(
   if (!resolvedMerchantId) return;
 
   const lockKey = `lock:exception_supervisor:${orderId}`;
-  const lock = await redis.set(lockKey, '1', 'EX', 60, 'NX');
-  if (!lock) {
-    logger.info(`[OrderExceptionFlow] Concurrent supervisor already running for ${orderId}; skipping duplicate`);
-    return;
+  let acquiredLock = false;
+  try {
+    const lock = await redis.set(lockKey, '1', 'EX', 60, 'NX');
+    if (!lock) {
+      logger.info(`[OrderExceptionFlow] Concurrent supervisor already running for ${orderId}; skipping duplicate`);
+      return;
+    }
+    acquiredLock = true;
+  } catch (err: any) {
+    logger.warn(`[OrderExceptionFlow] Redis lock unavailable (${err?.message}); proceeding with DB state guards`);
   }
 
   try {
@@ -197,6 +203,8 @@ export async function handleOrderExceptionEvent(
       `[OrderExceptionFlow] Completed ${triggerEvent} for ${orderId}: mode=${result.effectiveMode}, outcome=${result.outcome}, proposals=${result.proposals.length}, executions=${result.executions.length}`,
     );
   } finally {
-    await redis.del(lockKey).catch(() => {});
+    if (acquiredLock) {
+      await redis.del(lockKey).catch(() => {});
+    }
   }
 }

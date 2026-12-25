@@ -264,16 +264,35 @@ export const negotiationHandlers: Record<string, (merchantId: string, args: any)
     }
   },
   resolve_escalation: async (merchantId: string, args: any) => {
-    const decision = args.decision || 'approve';
-    const res = await sql`UPDATE vendor_decisions SET decision = ${decision}, updated_at = now() WHERE merchant_id = ${merchantId}::uuid AND channel = 'whatsapp' RETURNING id`.catch(() => []);
-    await redis.del(`communique:${merchantId}:active`).catch(() => {});
-    
-    // Auto-apply discount if it's an approved counter offer
-    if (decision === 'approve' || decision === 'counter_offer') {
-        const amount = Math.max(0, Number(args.amount || 0));
-        await sql`INSERT INTO active_promotions (merchant_id, type, value) VALUES (${merchantId}::uuid, 'negotiated_discount', ${amount})`.catch(() => {});
+    const decision = String(args.decision || 'approve');
+    // Match live vendor_decisions schema (choice column, no decision/updated_at columns)
+    const latestRows = await sql<{ id: string }[]>`
+      SELECT id FROM vendor_decisions
+      WHERE merchant_id = ${merchantId}::uuid AND channel = 'whatsapp'
+      ORDER BY created_at DESC
+      LIMIT 1
+    `;
+    let updated: any[] = [];
+    if (latestRows[0]) {
+      updated = await sql`
+        UPDATE vendor_decisions
+        SET choice = ${decision}
+        WHERE id = ${latestRows[0].id}::uuid AND merchant_id = ${merchantId}::uuid
+        RETURNING id
+      `;
     }
-    return res.length > 0 ? "Escalation resolved, and logic applied." : "No active escalation found.";
+    await redis.del(`communique:${merchantId}:active`).catch(() => {});
+
+    // Auto-apply negotiated discount promotion using real active_promotions schema
+    if ((decision === 'approve' || decision === 'counter_offer') && Number(args.amount || 0) > 0) {
+      const amount = Math.max(0, Number(args.amount || 0));
+      const promoCode = `NEG-${Date.now().toString(36).toUpperCase()}`;
+      await sql`
+        INSERT INTO active_promotions (merchant_id, code, discount_flat, max_uses, uses, active, expires_at)
+        VALUES (${merchantId}::uuid, ${promoCode}, ${amount}, 1, 0, true, NOW() + INTERVAL '24 hours')
+      `;
+    }
+    return updated.length > 0 ? "Escalation resolved, and logic applied." : "No active escalation found.";
   },
   set_floor_price: async (merchantId: string, args: any) => {
     try {

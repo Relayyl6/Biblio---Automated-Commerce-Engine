@@ -338,23 +338,18 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
     const cleanPhone = customerId.replace(/@s\.whatsapp\.net$/i, "").replace(/[^0-9]/g, "");
     const normalizedPhone = cleanPhone.startsWith("0") && cleanPhone.length === 11 ? "234" + cleanPhone.slice(1) : cleanPhone;
 
-    // Update customer tier in customers table
+    // Update per-merchant customer tier in customer_merchant_links (prevents global cross-tenant VIP escalation)
     try {
-      const updated = await sql`
-        UPDATE customers 
-        SET tier = ${tier}, updated_at = NOW()
-        WHERE (phone_hash = ${customerId} OR phone_hash = ${normalizedPhone} OR global_buyer_id::text = ${customerId})
-        RETURNING global_buyer_id
+      const targetCustomerKey = normalizedPhone || customerId;
+      await sql`
+        INSERT INTO customer_merchant_links (customer_id, merchant_id, tier, updated_at)
+        VALUES (${targetCustomerKey}, ${merchantId}::uuid, ${tier}, NOW())
+        ON CONFLICT (customer_id, merchant_id) DO UPDATE SET
+          tier = EXCLUDED.tier,
+          updated_at = NOW()
       `;
 
-      if (updated.length === 0) {
-        await sql`
-          INSERT INTO customers (global_buyer_id, phone_hash, tier, created_at, updated_at)
-          VALUES (gen_random_uuid(), ${normalizedPhone || customerId}, ${tier}, NOW(), NOW())
-        `;
-      }
-
-      return `Customer ${customerId} successfully upgraded to '${tier.toUpperCase()}' tier.`;
+      return `Customer ${customerId} successfully upgraded to '${tier.toUpperCase()}' tier for your store.`;
     } catch (e: any) {
       logger.error("[upgrade_customer_tier error]", e);
       return `Failed to upgrade customer tier: ${e.message}`;

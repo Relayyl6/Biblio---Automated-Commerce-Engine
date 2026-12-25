@@ -184,7 +184,8 @@ export class VendorCommuniqueEngine {
       return false; // No active communiqué — not a reply we own
     }
 
-    const session = JSON.parse(sessionRaw);
+    let session: any = null;
+    try { session = JSON.parse(sessionRaw); } catch { return false; }
     const trimmed = replyText.trim();
     const digitMatch = trimmed.match(/^[123]/);
     const code = digitMatch ? digitMatch[0] : trimmed;
@@ -213,7 +214,7 @@ export class VendorCommuniqueEngine {
       `.catch((e) => logger.warn('[VendorCommunique] DB insert vendor_decisions error:', e));
     }
 
-    await redis.del(sessionKey);
+    await redis.del(sessionKey).catch(() => {});
 
     // Resume the AI negotiator loop with new constraints.
     // We inject a SYSTEM message acting as the customer, so the AI sees the decision.
@@ -253,7 +254,13 @@ export const smsFallbackWorker = createWorker<{ merchantId: string, merchantPhon
   async (job: PgJob<{ merchantId: string, merchantPhone: string, text: string }>) => {
     const { merchantId, merchantPhone, text } = job.data;
     const sessionKey = `communique:${merchantId}:active`;
-    const isActive = await redis.exists(sessionKey);
+    let isActive = 0;
+    try {
+      isActive = await redis.exists(sessionKey);
+    } catch (err: any) {
+      logger.warn(`[VendorCommunique] Redis exists check unavailable (${err?.message}); skipping SMS fallback check`);
+      return;
+    }
     
       if (isActive) {
       logger.log(`[VendorCommunique] WhatsApp timeout reached for ${merchantId}. Dispatching SMS fallback.`);

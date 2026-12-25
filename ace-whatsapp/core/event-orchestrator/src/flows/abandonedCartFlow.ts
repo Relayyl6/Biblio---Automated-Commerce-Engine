@@ -7,10 +7,15 @@ const outboundQueue = createQueue("outbound_messages");
 
 export async function handleCartRecovery(orderId: string, merchantId: string, customerId: string) {
 
-  // #5 Idempotency: never fire twice for the same order
+  // #5 Idempotency: never fire twice for the same order (fail-safe if Redis quota exhausted)
   const dedupe = `idempotency:cart:${orderId}`;
-  const isNew = await redis.set(dedupe, "1", "EX", 86400, "NX");
-  if (!isNew) return;
+  try {
+    const isNew = await redis.set(dedupe, "1", "EX", 86400, "NX");
+    if (!isNew) return;
+  } catch (err: any) {
+    logger.warn(`[AbandonedCartFlow] Redis dedupe unavailable (${err?.message}); skipping recovery to avoid duplicate reminders`);
+    return;
+  }
 
   const orderRows = await sql<any[]>`SELECT * FROM orders WHERE id = ${orderId}::uuid`.catch(() => []);
   const order = orderRows[0];

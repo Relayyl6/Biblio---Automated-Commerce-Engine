@@ -128,11 +128,18 @@ export class AppointmentBookingService {
   }): Promise<{ appointment: AppointmentRecord; depositRequired: number; paymentLink?: string; message: string }> {
     const { merchantId, customerId, customerName, customerPhone, serviceId, date, startTime, notes } = params;
 
-    // Distributed lock to prevent slot double booking
+    // Distributed lock to prevent slot double booking (best-effort when Redis quota is exhausted)
     const slotLock = `slot_lock:${merchantId}:${date}:${startTime}`;
-    const acquired = await redis.set(slotLock, '1', 'EX', 15, 'NX');
-    if (!acquired) {
-      throw new Error(`That time slot (${date} at ${startTime}) was just selected by someone else. Please choose another slot.`);
+    let acquiredRedisLock = false;
+    try {
+      const acquired = await redis.set(slotLock, '1', 'EX', 15, 'NX');
+      if (!acquired) {
+        throw new Error(`That time slot (${date} at ${startTime}) was just selected by someone else. Please choose another slot.`);
+      }
+      acquiredRedisLock = true;
+    } catch (lockErr: any) {
+      if (String(lockErr?.message || '').includes('just selected by someone else')) throw lockErr;
+      logger.warn(`[AppointmentBooking] Redis slot lock unavailable (${lockErr?.message}); continuing with DB insert`);
     }
 
     try {
@@ -258,7 +265,9 @@ export class AppointmentBookingService {
         message,
       };
     } finally {
-      await redis.del(slotLock);
+      if (acquiredRedisLock) {
+        await redis.del(slotLock).catch(() => {});
+      }
     }
   }
 

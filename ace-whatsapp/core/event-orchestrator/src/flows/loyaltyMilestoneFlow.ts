@@ -4,10 +4,15 @@ import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import { createQueue } from "@ace/shared/pgQueue.js";
 
 export async function handleLoyaltyCheck(merchantId: string, customerId: string) {
-  // #5 Idempotency: only fire once per customer per milestone tier per day
+  // #5 Idempotency: only fire once per customer per milestone tier per day (fail-safe on Redis quota)
   const dedupe = `idempotency:loyalty:${merchantId}:${customerId}:${new Date().toISOString().slice(0, 10)}`;
-  const isNew = await redis.set(dedupe, "1", "EX", 86400, "NX");
-  if (!isNew) return;
+  try {
+    const isNew = await redis.set(dedupe, "1", "EX", 86400, "NX");
+    if (!isNew) return;
+  } catch (err: any) {
+    logger.warn(`[LoyaltyMilestone] Redis dedupe unavailable (${err?.message}); skipping milestone alert to avoid duplicates`);
+    return;
+  }
 
   const rows = await sql`
     SELECT COALESCE(SUM(amount), 0) as ltv, COUNT(id) as order_count 
