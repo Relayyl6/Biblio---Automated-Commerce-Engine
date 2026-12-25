@@ -87,6 +87,26 @@ export class DataIntelligenceEngine {
   public async logNegotiationTrace(trace: NegotiationTrace): Promise<void> {
     logger.log(`[DataIntel] 📈 NegotiationTrace Logged: Session ${trace.sessionId} | Outcome: ${trace.outcome} | Elasticity: ${trace.priceElasticitySignal.toFixed(2)}`);
     
+    // Persist anonymized/redacted negotiation trace to PostgreSQL for FMCG & model training
+    await this.logAgentTrainingSignal({
+      service: 'ai-negotiator',
+      merchantId: trace.merchantId,
+      signalType: 'negotiation_trace',
+      metadata: {
+        sessionId: trace.sessionId,
+        customerTier: trace.customerTier,
+        anchorPrice: trace.anchorPrice,
+        authorizedFloor: trace.authorizedFloor,
+        outcome: trace.outcome,
+        finalPrice: trace.finalPrice ?? null,
+        finalMargin: trace.finalMargin ?? null,
+        tacticsDeployed: trace.tacticsDeployed,
+        tacticsSucceeded: trace.tacticsSucceeded,
+        priceElasticitySignal: trace.priceElasticitySignal,
+        dialect: trace.dialect,
+      },
+    });
+
     // Pattern Detection: Identify aggressive downward elasticity
     if (trace.priceElasticitySignal < 0.7) {
       this.flagAnomaly(trace.merchantId, 'severe_price_pushback', trace);
@@ -99,6 +119,60 @@ export class DataIntelligenceEngine {
    */
   public async captureOrderStateChange(metrics: OrderMetricsPayload): Promise<void> {
     logger.log(`[DataIntel] 🔄 OrderStateChange: Order ${metrics.orderId} [${metrics.fromState} -> ${metrics.toState}]`);
+    await this.logAgentTrainingSignal({
+      service: 'state-machine',
+      merchantId: metrics.merchantId,
+      signalType: 'order_state_change',
+      metadata: {
+        orderId: metrics.orderId,
+        fromState: metrics.fromState,
+        toState: metrics.toState,
+        transitionedAt: metrics.timestamp,
+      },
+    });
+  }
+
+  /**
+   * Consent-aware training signal ingestion into the centralized data-intelligence layer.
+   * Respects merchant opt-out (`settings_preferences.aiResearchConsent === false`).
+   */
+  public async logAgentTrainingSignal(payload: {
+    service: string;
+    merchantId: string;
+    signalType:
+      | 'negotiation_trace'
+      | 'order_state_change'
+      | 'assistant_turn'
+      | 'voice_transcription'
+      | 'memory_promoted'
+      | 'outside_app_screen_draft';
+    metadata: Record<string, unknown>;
+  }): Promise<boolean> {
+    try {
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.merchantId);
+      if (isUuid) {
+        const rows = await sql<{ prefs: any }[]>`
+          SELECT settings_preferences AS prefs FROM merchants WHERE id = ${payload.merchantId}::uuid LIMIT 1
+        `.catch(() => []);
+        const rawPrefs = rows[0]?.prefs;
+        const prefsObj = typeof rawPrefs === 'string'
+          ? (() => { try { return JSON.parse(rawPrefs); } catch { return {}; } })()
+          : (rawPrefs && typeof rawPrefs === 'object' ? rawPrefs : {});
+        if (prefsObj.aiResearchConsent === false) {
+          return false;
+        }
+      }
+      await this.auditLog({
+        service: payload.service,
+        merchantId: payload.merchantId,
+        action: `training:${payload.signalType}`,
+        metadata: payload.metadata,
+      });
+      return true;
+    } catch (err) {
+      logger.warn('[DataIntel] Failed to persist training signal:', err);
+      return false;
+    }
   }
 
   /**

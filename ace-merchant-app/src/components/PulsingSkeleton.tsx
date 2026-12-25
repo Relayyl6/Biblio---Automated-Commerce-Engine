@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useId } from 'react';
 import { View, StyleProp, ViewStyle } from 'react-native';
 import Animated, {
   useSharedValue,
@@ -7,36 +7,35 @@ import Animated, {
   withSequence,
   withTiming,
   useReducedMotion,
+  interpolate,
   Easing,
   type SharedValue,
 } from 'react-native-reanimated';
+import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
 import { useColorScheme } from 'nativewind';
 import { colors } from '../../theme';
 
 /**
- * Single shared pulse driver per screen (Part 1C: one native-driven SharedValue
- * per screen instead of one animation per placeholder, respecting Reduce Motion).
+ * Single shared shimmer driver per screen (one UI-thread SharedValue sweeping 0 -> 1,
+ * respecting Reduce Motion). Used by both diagonal linear-gradient hue sweep and pulse.
  */
 export function useSharedSkeletonOpacity(): SharedValue<number> {
   const reducedMotion = useReducedMotion();
-  const opacity = useSharedValue(reducedMotion ? 0.55 : 0.35);
+  const progress = useSharedValue(reducedMotion ? 0.5 : 0);
 
   useEffect(() => {
     if (reducedMotion) {
-      opacity.value = 0.55;
+      progress.value = 0.5;
       return;
     }
-    opacity.value = withRepeat(
-      withSequence(
-        withTiming(0.75, { duration: 850, easing: Easing.inOut(Easing.ease) }),
-        withTiming(0.35, { duration: 850, easing: Easing.inOut(Easing.ease) }),
-      ),
+    progress.value = withRepeat(
+      withTiming(1, { duration: 1450, easing: Easing.inOut(Easing.cubic) }),
       -1,
-      true,
+      false,
     );
-  }, [opacity, reducedMotion]);
+  }, [progress, reducedMotion]);
 
-  return opacity;
+  return progress;
 }
 
 interface PulsingSkeletonItemProps {
@@ -48,6 +47,11 @@ interface PulsingSkeletonItemProps {
   sharedOpacity?: SharedValue<number>;
 }
 
+/**
+ * Diagonal linear-gradient pulsating shimmer skeleton block.
+ * Sweeps a subtle cobalt/warm-light sheen diagonally across a rounded placeholder surface
+ * with zero extra native dependencies (powered by react-native-svg + Reanimated 4).
+ */
 export function PulsingSkeletonItem({
   width = '100%',
   height = 20,
@@ -59,39 +63,76 @@ export function PulsingSkeletonItem({
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const reducedMotion = useReducedMotion();
-  const fallbackOpacity = useSharedValue(reducedMotion ? 0.55 : 0.45);
-  const driver = sharedOpacity ?? fallbackOpacity;
+  const gradId = `skel_${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
+  const fallbackProgress = useSharedValue(reducedMotion ? 0.5 : 0);
+  const driver = sharedOpacity ?? fallbackProgress;
 
   useEffect(() => {
     if (sharedOpacity || reducedMotion) return;
-    fallbackOpacity.value = withRepeat(
-      withSequence(
-        withTiming(0.75, { duration: 850, easing: Easing.inOut(Easing.ease) }),
-        withTiming(0.35, { duration: 850, easing: Easing.inOut(Easing.ease) }),
-      ),
+    fallbackProgress.value = withRepeat(
+      withTiming(1, { duration: 1450, easing: Easing.inOut(Easing.cubic) }),
       -1,
-      true,
+      false,
     );
-  }, [fallbackOpacity, reducedMotion, sharedOpacity]);
+  }, [fallbackProgress, reducedMotion, sharedOpacity]);
 
-  const animatedStyle = useAnimatedStyle(() => ({
-    opacity: driver.value,
-  }));
+  // Diagonal shimmer translation + subtle hue pulse
+  const shimmerStyle = useAnimatedStyle(() => {
+    const tx = interpolate(driver.value, [0, 1], [-120, 120]);
+    const ty = interpolate(driver.value, [0, 1], [-45, 45]);
+    const op = reducedMotion ? 0.5 : interpolate(driver.value, [0, 0.5, 1], [0.55, 0.95, 0.55]);
+    return {
+      opacity: op,
+      transform: [{ translateX: tx }, { translateY: ty }],
+    };
+  });
+
+  const baseBg = isDark ? '#1D222D' : '#E6E9F0';
+  const edgeTint = isDark ? '#1D222D' : '#E6E9F0';
+  const midHue = isDark ? '#32405A' : '#CFE0FA';
+  const peakHue = isDark ? '#465B82' : '#F4F8FF';
 
   return (
-    <Animated.View
+    <View
       style={[
         {
           width: width as any,
           height: height as any,
           borderRadius,
-          backgroundColor: isDark ? '#23272F' : '#E2E4EA',
+          backgroundColor: baseBg,
+          overflow: 'hidden',
         },
-        animatedStyle,
         style,
       ]}
       className={className}
-    />
+    >
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          {
+            position: 'absolute',
+            top: '-60%',
+            left: '-80%',
+            width: '260%',
+            height: '220%',
+          },
+          shimmerStyle,
+        ]}
+      >
+        <Svg width="100%" height="100%" preserveAspectRatio="none">
+          <Defs>
+            <LinearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+              <Stop offset="0%" stopColor={edgeTint} stopOpacity={0} />
+              <Stop offset="34%" stopColor={midHue} stopOpacity={isDark ? 0.38 : 0.48} />
+              <Stop offset="50%" stopColor={peakHue} stopOpacity={isDark ? 0.62 : 0.78} />
+              <Stop offset="66%" stopColor={midHue} stopOpacity={isDark ? 0.38 : 0.48} />
+              <Stop offset="100%" stopColor={edgeTint} stopOpacity={0} />
+            </LinearGradient>
+          </Defs>
+          <Rect x="0" y="0" width="100%" height="100%" fill={`url(#${gradId})`} />
+        </Svg>
+      </Animated.View>
+    </View>
   );
 }
 

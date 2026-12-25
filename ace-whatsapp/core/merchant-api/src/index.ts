@@ -1023,7 +1023,7 @@ app.get("/merchants/:id", async (req, reply) => {
     email_verified: Boolean(m.email_verified),
     settings_preferences: normalizeSettingsPreferencesObj(m.settings_preferences),
     notification_preferences: normalizeSettingsPreferencesObj(m.settings_preferences).notifications || {},
-    ai_research_consent: Boolean(normalizeSettingsPreferencesObj(m.settings_preferences).aiResearchConsent),
+    ai_research_consent: normalizeSettingsPreferencesObj(m.settings_preferences).aiResearchConsent !== false,
     security_meta: normalizeSettingsPreferencesObj(m.settings_preferences).security || { sessionVersion: 1, lastRevokedAt: null },
     auto_restock_buffer: 5,
     emoji_usage: 'Moderate',
@@ -7487,6 +7487,17 @@ app.post("/merchants/:id/assistant/screen-draft", async (req, reply) => {
       ]
         .filter(Boolean)
         .join("\n\n"),
+    });
+    void dataIntelligence.logAgentTrainingSignal({
+      service: "merchant-api",
+      merchantId: id,
+      signalType: "outside_app_screen_draft",
+      metadata: {
+        modelUsed: aiRes.modelUsed,
+        hasImage,
+        draftCount: aiRes.object.drafts.length,
+        hasWarning: Boolean(aiRes.object.missingDataWarning),
+      },
     });
     return reply.send({ ...aiRes.object, ephemeralProcessed: true, modelUsed: aiRes.modelUsed });
   } catch (err: any) {

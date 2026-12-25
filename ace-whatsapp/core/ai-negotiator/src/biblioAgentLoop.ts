@@ -7,6 +7,7 @@ import { logger } from "@ace/shared/logger.js";
 import { routerTools, subAgentToolsets, subAgentPrompts } from "./routerConfig.js";
 import { toolHandlers } from "./toolHandlers.js";
 import { recordTokenUsage } from "@ace/shared/tokenLedger.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import { narrateLiveBiblioStep } from "../../../../shared/ai-sdk/narrator/biblioNarrator.js";
 import {
   ensureSessionsAndMemorySchema,
@@ -512,6 +513,22 @@ ADDRESSING & IDENTITY RULES:
         WHERE id = ${sessionId}::uuid AND merchant_id = ${merchantId}::uuid
       `.catch(() => {});
     }
+
+    // Feed consent-gated redacted turn telemetry into centralized DataIntelligence layer
+    void dataIntelligence.logAgentTrainingSignal({
+      service: "biblio-assistant",
+      merchantId,
+      signalType: "assistant_turn",
+      metadata: {
+        channel,
+        dialect: activeDialect,
+        sessionId: sessionId || null,
+        promptLength: userTextClean.length,
+        replyLength: cleanText.length,
+        stepsCount: liveSteps.length,
+        toolsCalled: liveSteps.filter((s) => Boolean(s.toolName)).map((s) => s.toolName),
+      },
+    });
 
     // Fire-and-forget long-term memory extraction into central shared knowledge base
     if (cleanText.length > 0) {

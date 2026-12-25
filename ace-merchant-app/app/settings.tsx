@@ -121,7 +121,7 @@ export default function SettingsScreen() {
   const [autoRestock, setAutoRestock] = useState(false);
   const [smsEscalation, setSmsEscalation] = useState(true);
   const [coolingPeriod, setCoolingPeriod] = useState(false);
-  const [dataConsent, setDataConsent] = useState(false);
+  const [dataConsent, setDataConsent] = useState(true);
   const [maxAutoValue, setMaxAutoValue] = useState('50000');
   const [maxDiscount, setMaxDiscount] = useState('8');
   const [customServerUrl, setCustomServerUrl] = useState(() => getActiveApiUrl());

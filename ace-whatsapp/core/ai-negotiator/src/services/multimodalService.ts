@@ -1,6 +1,7 @@
 import { Groq, toFile } from "groq-sdk";
 import { logger } from "@ace/shared/logger.js";
 import { sql } from "@ace/shared/clients.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import { runBiblioAgentTurn } from "../biblioAgentLoop.js";
 import { meterGroqChatCompletion, recordLlmCall } from "../../../../../shared/ai-sdk/metering.js";
 
@@ -110,6 +111,17 @@ export async function transcribeAudioWithGroqWhisper(
           outputTokens: Math.max(10, Math.ceil(text.length / 4)),
           latencyMs: Date.now() - whisperStarted,
         }).catch(() => {});
+        void dataIntelligence.logAgentTrainingSignal({
+          service: "multimodal-voice",
+          merchantId,
+          signalType: "voice_transcription",
+          metadata: {
+            engineUsed: `groq-${model}`,
+            mimeType: safeMime,
+            audioBytes: audioBuffer.length,
+            transcriptLength: text.length,
+          },
+        });
         return { ok: true, transcription: text, engineUsed: `groq-${model}` };
       }
       lastErr = new Error(`${model} returned empty transcription`);

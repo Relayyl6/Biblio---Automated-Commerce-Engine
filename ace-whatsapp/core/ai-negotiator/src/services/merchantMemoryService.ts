@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { sql } from "@ace/shared/clients.js";
 import { logger } from "@ace/shared/logger.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import { generateStructuredObject } from "../../../../../shared/ai-sdk/structured.js";
 
 export type MemoryCategory =
@@ -213,6 +214,16 @@ export async function extractAndPersistMemories(params: {
         INSERT INTO merchant_memories (merchant_id, category, fact, confidence, source_session_id)
         VALUES (${merchantId}::uuid, ${item.category}, ${fact}, ${item.confidence}, ${sessionId || null})
       `;
+      void dataIntelligence.logAgentTrainingSignal({
+        service: "merchant-memory",
+        merchantId,
+        signalType: "memory_promoted",
+        metadata: {
+          category: item.category,
+          confidence: item.confidence,
+          factLength: fact.length,
+        },
+      });
       seenFacts.push(fact);
       saved += 1;
     }
