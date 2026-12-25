@@ -474,8 +474,8 @@ export default function ProfileScreen() {
               </Text>
             </View>
             <View className="flex-row items-center">
-              <CheckCircle2 size={14} color={config?.email_verified ? c.settled : c.textTertiary} style={{ marginRight: 4 }} />
-              <Text style={{ color: config?.email_verified ? c.settled : c.textTertiary }} className="text-xs font-semibold">
+              <CheckCircle2 size={14} color={config?.email_verified ? c.settled : config?.support_email ? c.review : c.textTertiary} style={{ marginRight: 4 }} />
+              <Text style={{ color: config?.email_verified ? c.settled : config?.support_email ? c.review : c.textTertiary }} className="text-xs font-semibold">
                 {config?.email_verified ? 'Verified' : config?.support_email ? 'Verify' : 'Add'}
               </Text>
             </View>

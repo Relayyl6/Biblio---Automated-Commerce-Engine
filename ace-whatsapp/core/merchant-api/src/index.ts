@@ -1485,12 +1485,12 @@ app.post("/merchants/:id/email-change/request-otp", { config: { rateLimit: { max
     return reply.code(400).send({ error: "Enter a valid email address (e.g. name@domain.com)." });
   }
 
-  const [current] = await sql<{ id: string; support_email: string | null }[]>`
-    SELECT id, support_email FROM merchants WHERE id = ${id}::uuid LIMIT 1
+  const [current] = await sql<{ id: string; support_email: string | null; email_verified: boolean }[]>`
+    SELECT id, support_email, email_verified FROM merchants WHERE id = ${id}::uuid LIMIT 1
   `;
   if (!current) return reply.code(404).send({ error: "Merchant not found." });
-  if (current.support_email && current.support_email.toLowerCase() === cleanEmail) {
-    return reply.code(400).send({ error: "That email is already linked to your account." });
+  if (current.support_email && current.support_email.toLowerCase() === cleanEmail && Boolean(current.email_verified)) {
+    return reply.code(400).send({ error: "That email is already linked and verified on your account." });
   }
 
   const conflicts = await sql<{ id: string }[]>`
@@ -1573,6 +1573,11 @@ app.post("/merchants/:id/email-change/verify-otp", { config: { rateLimit: { max:
     return reply.code(409).send({ error: "This email is already linked to another Biblio account." });
   }
 
+  const [prevMerchant] = await sql<{ support_email: string | null }[]>`
+    SELECT support_email FROM merchants WHERE id = ${id}::uuid LIMIT 1
+  `;
+  const isSameEmailVerify = Boolean(prevMerchant?.support_email && prevMerchant.support_email.toLowerCase() === cleanEmail);
+
   await sql`
     UPDATE merchants
     SET support_email = ${cleanEmail},
@@ -1588,8 +1593,11 @@ app.post("/merchants/:id/email-change/verify-otp", { config: { rateLimit: { max:
     INSERT INTO notifications (id, tenant_id, user_id, channel, priority, recipient, event_type, subject, body, payload, status, created_at, sent_at)
     VALUES (
       gen_random_uuid(), ${id}::uuid, ${id}::uuid, 'in_app'::notification_channel, 'high'::notification_priority,
-      ${cleanEmail}, 'email_changed', 'Account Email Updated',
-      ${`Your linked Biblio email was changed and verified to ${cleanEmail}.`},
+      ${cleanEmail}, ${isSameEmailVerify ? 'email_verified' : 'email_changed'},
+      ${isSameEmailVerify ? 'Account Email Verified' : 'Account Email Updated'},
+      ${isSameEmailVerify
+        ? `Your linked Biblio email (${cleanEmail}) has been verified.`
+        : `Your linked Biblio email was changed and verified to ${cleanEmail}.`},
       ${jsonb({ newEmail: cleanEmail, verifiedAt: new Date().toISOString() })}::jsonb,
       'sent'::notification_status, NOW(), NOW()
     )

@@ -48,10 +48,10 @@ export function SecurityEmailSessionsPanel({ onSave }: { onSave: () => void }) {
   const emailVerified = Boolean(sessionsData?.emailVerified ?? config?.email_verified);
   const sessions = sessionsData?.sessions || [];
 
-  const handleSendOtp = async () => {
-    const clean = newEmail.trim().toLowerCase();
+  const handleSendOtp = async (overrideEmail?: string) => {
+    const clean = (overrideEmail ?? newEmail).trim().toLowerCase();
     if (!clean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
-      alert.warning('Invalid Email', 'Enter a valid new email address (e.g. name@domain.com).');
+      alert.warning('Invalid Email', 'Enter a valid email address (e.g. name@domain.com).');
       return;
     }
     safeHaptics.impact();
@@ -60,7 +60,7 @@ export function SecurityEmailSessionsPanel({ onSave }: { onSave: () => void }) {
       setOtpSentTo(clean);
       setOtpCode('');
       setCooldownSec(45);
-      alert.success('Verification Code Sent', `We sent a 6-digit OTP to ${clean}. Enter it below to finish updating your email.`);
+      alert.success('Verification Code Sent', `We sent a 6-digit OTP to ${clean}. Enter it below to verify your email.`);
     } catch (e: any) {
       alert.error(
         'Could Not Send OTP',
@@ -142,14 +142,31 @@ export function SecurityEmailSessionsPanel({ onSave }: { onSave: () => void }) {
 
         <View
           style={{ backgroundColor: c.wellBg, borderColor: c.border, borderRadius: radius.sm }}
-          className="px-3.5 py-3 border"
+          className="px-3.5 py-3 border flex-row items-center justify-between gap-2"
         >
-          <Text style={{ color: c.textTertiary }} className="text-[10px] font-bold uppercase tracking-wider mb-0.5">
-            Current Linked Email
-          </Text>
-          <Text style={{ color: c.textPrimary }} className="text-sm font-semibold">
-            {currentEmail || 'No email linked yet'}
-          </Text>
+          <View className="flex-1">
+            <Text style={{ color: c.textTertiary }} className="text-[10px] font-bold uppercase tracking-wider mb-0.5">
+              Current Linked Email
+            </Text>
+            <Text style={{ color: c.textPrimary }} className="text-sm font-semibold" numberOfLines={1}>
+              {currentEmail || 'No email linked yet'}
+            </Text>
+          </View>
+          {!emailVerified && Boolean(currentEmail) && (
+            <Pressable
+              onPress={() => handleSendOtp(currentEmail)}
+              disabled={requestOtp.isPending || cooldownSec > 0}
+              style={{ backgroundColor: cooldownSec > 0 ? c.surfaceAlt : c.accent, borderRadius: radius.pill }}
+              className="px-3 py-1.5 active:opacity-80"
+            >
+              <Text
+                style={{ color: cooldownSec > 0 ? c.textSecondary : '#FFFFFF' }}
+                className="text-[11px] font-bold"
+              >
+                {cooldownSec > 0 ? `${cooldownSec}s` : 'Verify Now'}
+              </Text>
+            </Pressable>
+          )}
         </View>
 
         <View>
@@ -176,7 +193,7 @@ export function SecurityEmailSessionsPanel({ onSave }: { onSave: () => void }) {
         </View>
 
         <Pressable
-          onPress={handleSendOtp}
+          onPress={() => handleSendOtp()}
           disabled={requestOtp.isPending || cooldownSec > 0}
           style={{
             backgroundColor: cooldownSec > 0 ? c.surfaceAlt : c.accent,

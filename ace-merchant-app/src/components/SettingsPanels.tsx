@@ -15,6 +15,8 @@ import {
   usePostStatusNow,
   useMerchantConfig,
   useUpdateMerchantConfig,
+  useRequestEmailChangeOtp,
+  useVerifyEmailChangeOtp,
   useMerchantIntegrations,
   useUpdateMerchantIntegrations,
   useUpdateSubscriptionTier,
@@ -547,6 +549,8 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
   const alert = useAlert();
   const { data: config } = useMerchantConfig();
   const updateConfig = useUpdateMerchantConfig();
+  const requestEmailOtp = useRequestEmailChangeOtp();
+  const verifyEmailOtp = useVerifyEmailChangeOtp();
   const { data: integrations } = useMerchantIntegrations();
   const updateIntegrations = useUpdateMerchantIntegrations();
   const { data: statusSettings } = useStatusSettings();
@@ -556,6 +560,9 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
   const [ownerFirstName, setOwnerFirstName] = useState('');
   const [ownerLastName, setOwnerLastName] = useState('');
   const [linkedEmail, setLinkedEmail] = useState('');
+  const [emailOtpTarget, setEmailOtpTarget] = useState<string | null>(null);
+  const [emailOtpCode, setEmailOtpCode] = useState('');
+  const [emailOtpCooldown, setEmailOtpCooldown] = useState(0);
   const [primaryPhone, setPrimaryPhone] = useState('');
   const [supportPhone, setSupportPhone] = useState('');
   const [businessPolicies, setBusinessPolicies] = useState('');
@@ -563,6 +570,17 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
   const [supportsPickup, setSupportsPickup] = useState(true);
   const companionConnected = statusSettings?.settings?.session_status === 'connected' || vendorStatus?.dbStatus === 'connected';
   const metaConnected = Boolean(config?.whatsapp_catalog_id || companionConnected);
+  const isCurrentEmailVerified = Boolean(
+    config?.email_verified &&
+      linkedEmail.trim().toLowerCase() &&
+      linkedEmail.trim().toLowerCase() === String(config?.support_email || '').trim().toLowerCase(),
+  );
+
+  useEffect(() => {
+    if (emailOtpCooldown <= 0) return;
+    const t = setTimeout(() => setEmailOtpCooldown((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [emailOtpCooldown]);
 
   useEffect(() => {
     if (config) {
@@ -713,6 +731,116 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
         keyboardType="email-address"
         helper="Sign in using Email OTP with this address and receive account alerts."
       />
+
+      {linkedEmail.trim().length > 0 && (
+        <View
+          style={{
+            backgroundColor: isCurrentEmailVerified ? c.settledTint : c.reviewTint,
+            borderColor: isCurrentEmailVerified ? `${c.settled}40` : `${c.review}45`,
+          }}
+          className="rounded-2xl border p-3.5 -mt-1 mb-2 gap-2.5"
+        >
+          <View className="flex-row items-center justify-between gap-2">
+            <View className="flex-row items-center gap-2 flex-1">
+              {isCurrentEmailVerified ? (
+                <CheckCircle2 size={16} color={c.settled} />
+              ) : (
+                <AlertTriangle size={16} color={c.review} />
+              )}
+              <Text
+                style={{ color: isCurrentEmailVerified ? c.settled : c.review }}
+                className="text-xs font-bold flex-1"
+              >
+                {isCurrentEmailVerified ? 'Email verified' : 'Email not verified yet'}
+              </Text>
+            </View>
+            {!isCurrentEmailVerified && (
+              <Pressable
+                onPress={async () => {
+                  const target = linkedEmail.trim().toLowerCase();
+                  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target)) {
+                    alert.warning('Invalid Email', 'Enter a valid email address first.');
+                    return;
+                  }
+                  try {
+                    await requestEmailOtp.mutateAsync(target);
+                    setEmailOtpTarget(target);
+                    setEmailOtpCode('');
+                    setEmailOtpCooldown(45);
+                    alert.success('Code Sent', `We sent a 6-digit code to ${target}.`);
+                  } catch (e: any) {
+                    alert.error('Could Not Send Code', e?.response?.data?.error || e?.message || 'Try again in a moment.');
+                  }
+                }}
+                disabled={requestEmailOtp.isPending || emailOtpCooldown > 0}
+                style={{ backgroundColor: emailOtpCooldown > 0 ? c.surfaceAlt : c.accent }}
+                className="px-3 py-1.5 rounded-full active:opacity-80"
+              >
+                <Text
+                  style={{ color: emailOtpCooldown > 0 ? c.textSecondary : '#FFFFFF' }}
+                  className="text-[11px] font-bold"
+                >
+                  {requestEmailOtp.isPending
+                    ? 'Sending...'
+                    : emailOtpCooldown > 0
+                    ? `Resend (${emailOtpCooldown}s)`
+                    : emailOtpTarget
+                    ? 'Resend Code'
+                    : 'Verify Email'}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+
+          {!isCurrentEmailVerified && emailOtpTarget && (
+            <View className="flex-row items-center gap-2">
+              <TextInput
+                value={emailOtpCode}
+                onChangeText={(v) => setEmailOtpCode(v.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6-digit code"
+                placeholderTextColor={c.textTertiary}
+                keyboardType="number-pad"
+                maxLength={6}
+                style={{
+                  backgroundColor: c.surface,
+                  borderColor: c.border,
+                  color: c.textPrimary,
+                  letterSpacing: 4,
+                  textAlign: 'center',
+                }}
+                className="flex-1 h-10 rounded-xl border text-sm font-bold px-3"
+              />
+              <Pressable
+                onPress={async () => {
+                  const code = emailOtpCode.replace(/\D/g, '').trim();
+                  if (code.length !== 6) {
+                    alert.warning('6 Digits Required', 'Enter the 6-digit code from your email.');
+                    return;
+                  }
+                  try {
+                    await verifyEmailOtp.mutateAsync({ newEmail: emailOtpTarget, code });
+                    setEmailOtpTarget(null);
+                    setEmailOtpCode('');
+                    alert.success('Email Verified', `${emailOtpTarget} is now verified on your account.`);
+                  } catch (e: any) {
+                    alert.error('Verification Failed', e?.response?.data?.error || e?.message || 'Invalid or expired code.');
+                  }
+                }}
+                disabled={verifyEmailOtp.isPending || emailOtpCode.length !== 6}
+                style={{
+                  backgroundColor: c.settled,
+                  opacity: emailOtpCode.length !== 6 ? 0.55 : 1,
+                }}
+                className="h-10 px-4 rounded-xl items-center justify-center active:opacity-85"
+              >
+                <Text className="text-white text-xs font-bold">
+                  {verifyEmailOtp.isPending ? '...' : 'Confirm'}
+                </Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+      )}
 
       <View className="flex-row gap-2.5">
         <View className="flex-1">
