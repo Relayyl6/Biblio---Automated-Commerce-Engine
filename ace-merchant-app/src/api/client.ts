@@ -2125,3 +2125,77 @@ export const useAssistantScreenDraft = () => {
     },
   });
 };
+
+// --- VERIFIED EMAIL CHANGE (OTP) & ACTIVE SESSIONS ---
+
+export const useRequestEmailChangeOtp = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  return useMutation({
+    mutationFn: async (newEmail: string) => {
+      const res = await api.post(`/merchants/${merchantId}/email-change/request-otp`, { newEmail });
+      return res.data as { ok: boolean; email: string; expiresInSec: number; provider: string };
+    },
+  });
+};
+
+export const useVerifyEmailChangeOtp = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ newEmail, code }: { newEmail: string; code: string }) => {
+      const res = await api.post(`/merchants/${merchantId}/email-change/verify-otp`, { newEmail, code });
+      return res.data as { ok: boolean; email: string; emailVerified: boolean };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchant', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantSessions', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['notificationHistory', merchantId] });
+    },
+  });
+};
+
+export interface MerchantSessionItem {
+  id: string;
+  device: string;
+  type: 'mobile_app' | 'whatsapp_gateway';
+  status: string;
+  isCurrent: boolean;
+  ipMasked: string;
+  lastActiveAt: string;
+}
+
+export const useMerchantSessions = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  return useQuery<{
+    ok: boolean;
+    sessionVersion: number;
+    lastRevokedAt: string | null;
+    linkedEmail: string | null;
+    emailVerified: boolean;
+    sessions: MerchantSessionItem[];
+  }>({
+    queryKey: ['merchantSessions', merchantId],
+    queryFn: async () => {
+      const res = await api.get(`/merchants/${merchantId}/sessions`);
+      return res.data;
+    },
+    enabled: Boolean(merchantId),
+  });
+};
+
+export const useRevokeOtherSessions = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async () => {
+      const res = await api.post(`/merchants/${merchantId}/sessions/revoke-others`);
+      return res.data as { ok: boolean; sessionVersion: number; lastRevokedAt: string };
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['merchantSessions', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['notificationHistory', merchantId] });
+    },
+  });
+};

@@ -275,6 +275,7 @@ export function BentoNavTile({
       style={{
         flex,
         minWidth: 0,
+        minHeight: 126,
         backgroundColor: accentTint ? c.accentSoft : c.surface,
         borderColor: dangerTint ? `${c.danger}44` : accentTint ? `${c.accent}55` : c.border,
         borderRadius: radius.lg,
@@ -332,6 +333,7 @@ export function BentoToggleTile({
       style={{
         flex,
         minWidth: 0,
+        minHeight: 126,
         backgroundColor: value ? `${c.accentSoft}` : c.surface,
         borderColor: value ? `${c.accent}55` : c.border,
         borderRadius: radius.lg,

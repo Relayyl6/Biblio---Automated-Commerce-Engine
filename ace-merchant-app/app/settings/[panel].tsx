@@ -16,6 +16,7 @@ import {
   VoiceCallSettingsPanel,
 } from '../../src/components/SettingsPanels';
 import { OutsideAppStudioPanel } from '../../src/components/OutsideAppStudioPanel';
+import { SecurityEmailSessionsPanel } from '../../src/components/SecuritySessionsPanel';
 
 export type SettingsPanelKey =
   | 'dispatch'
@@ -26,7 +27,8 @@ export type SettingsPanelKey =
   | 'status'
   | 'plan'
   | 'voice_calls'
-  | 'outside_app';
+  | 'outside_app'
+  | 'security';
 
 const PANEL_META: Record<SettingsPanelKey, { title: string; subtitle: string }> = {
   dispatch: { title: 'Dispatch API Keys', subtitle: 'Gokada, Kwik and MAX logistics credentials.' },
@@ -38,6 +40,7 @@ const PANEL_META: Record<SettingsPanelKey, { title: string; subtitle: string }> 
   plan: { title: 'Subscription & Features', subtitle: 'Your active plan and unlocked platform capabilities.' },
   voice_calls: { title: 'Autonomous Voice Calling', subtitle: 'Call triggers, vendor pre-approval & speech previews.' },
   outside_app: { title: 'Outside-App & Desktop Widget', subtitle: 'Gemini-style floating orb, external reply training & live widget appearance.' },
+  security: { title: 'Email, OTP & Active Sessions', subtitle: 'Verify email changes via 6-digit OTP and manage signed-in devices.' },
 };
 
 export default function SettingsDetailPage() {
@@ -86,6 +89,7 @@ export default function SettingsDetailPage() {
           {panelKey === 'plan' && <PlanPanel onSave={handleDone} />}
           {panelKey === 'voice_calls' && <VoiceCallSettingsPanel onSave={handleDone} />}
           {panelKey === 'outside_app' && <OutsideAppStudioPanel onSave={handleDone} />}
+          {panelKey === 'security' && <SecurityEmailSessionsPanel onSave={handleDone} />}
         </ScrollView>
       </KeyboardAvoidingView>
     </View>

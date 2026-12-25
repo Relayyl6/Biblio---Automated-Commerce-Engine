@@ -993,6 +993,9 @@ app.get("/merchants/:id", async (req, reply) => {
     phone_verified: Boolean(m.phone_verified || m.phone_number_id),
     email_verified: Boolean(m.email_verified),
     settings_preferences: normalizeSettingsPreferencesObj(m.settings_preferences),
+    notification_preferences: normalizeSettingsPreferencesObj(m.settings_preferences).notifications || {},
+    ai_research_consent: Boolean(normalizeSettingsPreferencesObj(m.settings_preferences).aiResearchConsent),
+    security_meta: normalizeSettingsPreferencesObj(m.settings_preferences).security || { sessionVersion: 1, lastRevokedAt: null },
     auto_restock_buffer: 5,
     emoji_usage: 'Moderate',
     preferred_rider: 'Gokada',
@@ -1172,10 +1175,16 @@ const updateMerchantHandler = async (req: any, reply: any) => {
   }
 
   const rawSettingsPrefs = b.settingsPreferences ?? b.settings_preferences;
-  const rawSettingsPrefsObj =
-    rawSettingsPrefs && typeof rawSettingsPrefs === 'object' && !Array.isArray(rawSettingsPrefs)
-      ? (rawSettingsPrefs as Record<string, any>)
-      : null;
+  const rawNotifPrefs = b.notificationPreferences ?? b.notification_preferences;
+  const mergedSettingsPrefsObj: Record<string, any> = {};
+  if (rawSettingsPrefs && typeof rawSettingsPrefs === 'object' && !Array.isArray(rawSettingsPrefs)) {
+    Object.assign(mergedSettingsPrefsObj, rawSettingsPrefs as Record<string, any>);
+  }
+  if (rawNotifPrefs && typeof rawNotifPrefs === 'object' && !Array.isArray(rawNotifPrefs)) {
+    mergedSettingsPrefsObj.notifications = rawNotifPrefs;
+  }
+  const hasSettingsPrefsPatch = Object.keys(mergedSettingsPrefsObj).length > 0;
+  const rawSettingsPrefsObj = hasSettingsPrefsPatch ? mergedSettingsPrefsObj : null;
 
   const allowedBubbleModes = new Set(['all', 'chats_only', 'off']);
   const requestedBubbleMode = strOrNull(b.bubbleScreensMode ?? b.bubble_screens_mode);
@@ -1422,7 +1431,229 @@ app.post("/merchants/:id/consent", async (req, reply) => {
     VALUES (${id}::uuid, ${b.consentType}, ${version}, ${granted}, ${ipHash}, ${jsonb(b.metadata && typeof b.metadata === 'object' ? b.metadata : {})}::jsonb)
   `.catch(() => {});
 
+  if (b.consentType === 'ai_data_aggregation') {
+    await sql`
+      UPDATE merchants
+      SET settings_preferences = (CASE WHEN jsonb_typeof(settings_preferences) = 'object' THEN settings_preferences ELSE '{}'::jsonb END) || ${jsonb({ aiResearchConsent: granted })}::jsonb,
+          updated_at = now()
+      WHERE id = ${id}::uuid
+    `.catch(() => {});
+  }
+
   return reply.send({ ok: true, consentType: b.consentType, version, granted });
+});
+
+// ─── Verified Email Change via 6-Digit OTP ──────────────────────────────────
+const emailChangeOtpFallback = new Map<string, { newEmail: string; codeHash: string; attempts: number; expiresAt: number }>();
+
+app.post("/merchants/:id/email-change/request-otp", { config: { rateLimit: { max: 5, timeWindow: "10 minutes" } } }, async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const body = (req.body || {}) as { newEmail?: string };
+  const cleanEmail = String(body.newEmail || "").trim().toLowerCase();
+
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return reply.code(400).send({ error: "Enter a valid email address (e.g. name@domain.com)." });
+  }
+
+  const [current] = await sql<{ id: string; support_email: string | null }[]>`
+    SELECT id, support_email FROM merchants WHERE id = ${id}::uuid LIMIT 1
+  `;
+  if (!current) return reply.code(404).send({ error: "Merchant not found." });
+  if (current.support_email && current.support_email.toLowerCase() === cleanEmail) {
+    return reply.code(400).send({ error: "That email is already linked to your account." });
+  }
+
+  const conflicts = await sql<{ id: string }[]>`
+    SELECT id FROM merchants WHERE LOWER(support_email) = LOWER(${cleanEmail}) AND id <> ${id}::uuid LIMIT 1
+  `;
+  if (conflicts.length > 0) {
+    return reply.code(409).send({ error: "This email is already linked to another Biblio account." });
+  }
+
+  const code = String(crypto.randomInt(100000, 999999));
+  const codeHash = crypto.createHash("sha256").update(code).digest("hex");
+  const record = { newEmail: cleanEmail, codeHash, attempts: 0, expiresAt: Date.now() + 300_000 };
+
+  try {
+    await redis.set(`email_change_otp:${id}`, JSON.stringify(record), "EX", 300);
+  } catch {
+    emailChangeOtpFallback.set(id, record);
+  }
+  emailChangeOtpFallback.set(id, record);
+
+  const emailRes = await dispatchConfirmationEmail(cleanEmail, code, req.log);
+  if (!emailRes.sent) {
+    return reply.code(502).send({ error: "Could not send verification email right now. Check SMTP configuration and try again." });
+  }
+
+  return reply.send({
+    ok: true,
+    email: cleanEmail,
+    expiresInSec: 300,
+    provider: emailRes.provider,
+  });
+});
+
+app.post("/merchants/:id/email-change/verify-otp", { config: { rateLimit: { max: 10, timeWindow: "10 minutes" } } }, async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const body = (req.body || {}) as { newEmail?: string; code?: string };
+  const cleanEmail = String(body.newEmail || "").trim().toLowerCase();
+  const cleanCode = String(body.code || "").replace(/\D/g, "").trim();
+
+  if (!cleanEmail || cleanCode.length !== 6) {
+    return reply.code(400).send({ error: "Enter the new email and 6-digit verification code." });
+  }
+
+  let stored: { newEmail: string; codeHash: string; attempts: number; expiresAt: number } | null = null;
+  try {
+    const raw = await redis.get(`email_change_otp:${id}`);
+    if (raw) stored = JSON.parse(raw);
+  } catch {}
+  if (!stored) stored = emailChangeOtpFallback.get(id) || null;
+
+  if (!stored || stored.expiresAt < Date.now()) {
+    emailChangeOtpFallback.delete(id);
+    return reply.code(400).send({ error: "Verification code expired. Please request a new code." });
+  }
+  if (stored.newEmail !== cleanEmail) {
+    return reply.code(400).send({ error: "This verification code was sent to a different email address." });
+  }
+  if (stored.attempts >= 5) {
+    emailChangeOtpFallback.delete(id);
+    try { await redis.del(`email_change_otp:${id}`); } catch {}
+    return reply.code(429).send({ error: "Too many incorrect attempts. Please request a new code." });
+  }
+
+  const providedHash = crypto.createHash("sha256").update(cleanCode).digest("hex");
+  const match = crypto.timingSafeEqual(Buffer.from(providedHash), Buffer.from(stored.codeHash));
+  if (!match) {
+    stored.attempts += 1;
+    emailChangeOtpFallback.set(id, stored);
+    try {
+      const ttlLeft = Math.max(30, Math.floor((stored.expiresAt - Date.now()) / 1000));
+      await redis.set(`email_change_otp:${id}`, JSON.stringify(stored), "EX", ttlLeft);
+    } catch {}
+    return reply.code(400).send({ error: `Invalid code. ${5 - stored.attempts} attempt(s) left.` });
+  }
+
+  const conflicts = await sql<{ id: string }[]>`
+    SELECT id FROM merchants WHERE LOWER(support_email) = LOWER(${cleanEmail}) AND id <> ${id}::uuid LIMIT 1
+  `;
+  if (conflicts.length > 0) {
+    return reply.code(409).send({ error: "This email is already linked to another Biblio account." });
+  }
+
+  await sql`
+    UPDATE merchants
+    SET support_email = ${cleanEmail},
+        email_verified = true,
+        updated_at = now()
+    WHERE id = ${id}::uuid
+  `;
+
+  emailChangeOtpFallback.delete(id);
+  try { await redis.del(`email_change_otp:${id}`); } catch {}
+
+  await sql`
+    INSERT INTO notifications (id, tenant_id, user_id, channel, priority, recipient, event_type, subject, body, payload, status, created_at, sent_at)
+    VALUES (
+      gen_random_uuid(), ${id}::uuid, ${id}::uuid, 'in_app'::notification_channel, 'high'::notification_priority,
+      ${cleanEmail}, 'email_changed', 'Account Email Updated',
+      ${`Your linked Biblio email was changed and verified to ${cleanEmail}.`},
+      ${jsonb({ newEmail: cleanEmail, verifiedAt: new Date().toISOString() })}::jsonb,
+      'sent'::notification_status, NOW(), NOW()
+    )
+  `.catch(() => {});
+
+  return reply.send({ ok: true, email: cleanEmail, emailVerified: true });
+});
+
+// ─── Active Sessions & Device Security ──────────────────────────────────────
+app.get("/merchants/:id/sessions", async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const [m] = await sql<{ settings_preferences: any; support_email: string | null; email_verified: boolean; phone_number_id: string | null; updated_at: any }[]>`
+    SELECT settings_preferences, support_email, email_verified, phone_number_id, updated_at
+    FROM merchants WHERE id = ${id}::uuid LIMIT 1
+  `;
+  if (!m) return reply.code(404).send({ error: "Merchant not found" });
+
+  const prefs = normalizeSettingsPreferencesObj(m.settings_preferences);
+  const security = prefs.security && typeof prefs.security === 'object' ? prefs.security : {};
+  const sessionVersion = Number(security.sessionVersion || 1);
+  const lastRevokedAt = security.lastRevokedAt || null;
+
+  const waRows = await sql<{ status: string; updated_at: any; phone_number: string | null }[]>`
+    SELECT status, updated_at, phone_number FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
+  `.catch(() => []);
+
+  const ua = String(req.headers['user-agent'] || 'Biblio Mobile App').slice(0, 100);
+  const ip = String(req.ip || 'unknown');
+  const maskedIp = ip.includes('.') ? ip.split('.').slice(0, 3).join('.') + '.•••' : ip.slice(0, 10) + '•••';
+
+  const sessions = [
+    {
+      id: `current_v${sessionVersion}`,
+      device: ua.includes('okhttp') || ua.includes('Android') ? 'Android Device (This Phone)' : ua.includes('iPhone') || ua.includes('CFNetwork') ? 'iPhone (This Device)' : 'Current Biblio Session',
+      type: 'mobile_app',
+      status: 'active',
+      isCurrent: true,
+      ipMasked: maskedIp,
+      lastActiveAt: new Date().toISOString(),
+    },
+    ...(waRows[0] && waRows[0].status === 'connected'
+      ? [{
+          id: 'whatsapp_companion',
+          device: `WhatsApp Companion${waRows[0].phone_number ? ` (${waRows[0].phone_number})` : ''}`,
+          type: 'whatsapp_gateway',
+          status: 'connected',
+          isCurrent: false,
+          ipMasked: 'Gateway',
+          lastActiveAt: waRows[0].updated_at ? new Date(waRows[0].updated_at).toISOString() : new Date().toISOString(),
+        }]
+      : []),
+  ];
+
+  return reply.send({
+    ok: true,
+    sessionVersion,
+    lastRevokedAt,
+    linkedEmail: m.support_email || null,
+    emailVerified: Boolean(m.email_verified),
+    sessions,
+  });
+});
+
+app.post("/merchants/:id/sessions/revoke-others", async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const [m] = await sql<{ settings_preferences: any }[]>`
+    SELECT settings_preferences FROM merchants WHERE id = ${id}::uuid LIMIT 1
+  `;
+  if (!m) return reply.code(404).send({ error: "Merchant not found" });
+
+  const prefs = normalizeSettingsPreferencesObj(m.settings_preferences);
+  const prevSecurity = prefs.security && typeof prefs.security === 'object' ? prefs.security : {};
+  const nextVersion = Number(prevSecurity.sessionVersion || 1) + 1;
+  const revokedAt = new Date().toISOString();
+
+  await sql`
+    UPDATE merchants
+    SET settings_preferences = (CASE WHEN jsonb_typeof(settings_preferences) = 'object' THEN settings_preferences ELSE '{}'::jsonb END) || ${jsonb({ security: { sessionVersion: nextVersion, lastRevokedAt: revokedAt } })}::jsonb,
+        updated_at = now()
+    WHERE id = ${id}::uuid
+  `;
+
+  await sql`
+    INSERT INTO notifications (id, tenant_id, user_id, channel, priority, recipient, event_type, subject, body, payload, status, created_at, sent_at)
+    VALUES (
+      gen_random_uuid(), ${id}::uuid, ${id}::uuid, 'in_app'::notification_channel, 'high'::notification_priority,
+      ${id}, 'sessions_revoked', 'Other Sessions Signed Out',
+      ${`All other logged-in devices were signed out (Session v${nextVersion}).`},
+      ${jsonb({ sessionVersion: nextVersion, revokedAt })}::jsonb,
+      'sent'::notification_status, NOW(), NOW()
+    )
+  `.catch(() => {});
+
+  return reply.send({ ok: true, sessionVersion: nextVersion, lastRevokedAt: revokedAt });
 });
 
 // ─── Merchant Integrations & API Credentials ────────────────────────────────
