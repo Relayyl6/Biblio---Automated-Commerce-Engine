@@ -106,7 +106,7 @@ export function AgentDraftsView() {
     return {
       all: safe.filter((item: any) => item && item.status !== 'snoozed').length,
       priority: safe.filter(
-        (item: any) => item && (item.priority === 'high' || !item.priority) && item.status !== 'snoozed'
+        (item: any) => item && item.priority === 'high' && item.status !== 'snoozed'
       ).length,
       restocks: safe.filter((item: any) => item && item.type === 'restock' && item.status !== 'snoozed').length,
       snoozed: safe.filter((item: any) => item && item.status === 'snoozed').length,
@@ -118,7 +118,7 @@ export function AgentDraftsView() {
     if (activeFilter === 'all') return safe.filter((item: any) => item && item.status !== 'snoozed');
     if (activeFilter === 'priority') {
       return safe.filter(
-        (item: any) => item && (item.priority === 'high' || !item.priority) && item.status !== 'snoozed'
+        (item: any) => item && item.priority === 'high' && item.status !== 'snoozed'
       );
     }
     if (activeFilter === 'restocks') {
@@ -192,13 +192,12 @@ export function AgentDraftsView() {
 
   return (
     <View className="flex-1">
-      {/* Compact filter chips + Cards/List toggle on a single row to maximize deck space */}
-      <View className="flex-row items-center px-4 mb-2" style={{ height: 36 }}>
+      {/* Row 1: Full-width filter chips (never clipped by view toggle) */}
+      <View style={{ height: 36 }} className="mb-2">
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
-          className="flex-1"
-          contentContainerStyle={{ paddingRight: 10, alignItems: 'center' }}
+          contentContainerStyle={{ paddingHorizontal: 16, gap: 6, alignItems: 'center' }}
         >
           {FILTERS.map((f) => {
             const isActive = activeFilter === f.key;
@@ -210,11 +209,10 @@ export function AgentDraftsView() {
                   setActiveFilter(f.key);
                 }}
                 style={{
-                  backgroundColor: isActive ? c.textPrimary : c.surface,
-                  borderColor: isActive ? c.textPrimary : c.border,
+                  backgroundColor: isActive ? c.textPrimary : c.surfaceAlt,
                   height: 32,
                 }}
-                className="px-3 rounded-full border mr-1.5 active:opacity-80 flex-row items-center justify-center"
+                className="px-3.5 rounded-full active:opacity-80 flex-row items-center justify-center"
               >
                 <Text
                   style={{ color: isActive ? c.bg : c.textSecondary }}
@@ -224,7 +222,7 @@ export function AgentDraftsView() {
                 </Text>
                 <View
                   style={{
-                    backgroundColor: isActive ? c.accent : c.surfaceAlt,
+                    backgroundColor: isActive ? c.accent : isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,17,21,0.06)',
                   }}
                   className="ml-1.5 px-1.5 py-0.5 rounded-full"
                 >
@@ -241,10 +239,19 @@ export function AgentDraftsView() {
             );
           })}
         </ScrollView>
+      </View>
+
+      {/* Row 2: Queue count & clearly labeled Deck/List toggle */}
+      <View className="flex-row items-center justify-between px-4 mb-2">
+        <Text style={{ color: c.textTertiary }} className="text-xs font-medium">
+          {visibleCards.length === 0
+            ? 'No drafts in this view'
+            : `${visibleCards.length} ${visibleCards.length === 1 ? 'draft' : 'drafts'} · ${viewMode === 'stack' ? 'Deck' : 'List'}`}
+        </Text>
 
         <View
-          style={{ backgroundColor: c.surface, borderColor: c.border }}
-          className="flex-row items-center p-0.5 rounded-full border ml-2"
+          style={{ backgroundColor: c.surfaceAlt, borderColor: c.border }}
+          className="flex-row items-center p-0.5 rounded-full border"
         >
           <Pressable
             onPress={() => {
@@ -253,9 +260,15 @@ export function AgentDraftsView() {
             }}
             accessibilityLabel="Deck view"
             style={{ backgroundColor: viewMode === 'stack' ? c.accent : 'transparent' }}
-            className="w-7 h-7 rounded-full items-center justify-center active:opacity-80"
+            className="px-2.5 py-1 rounded-full flex-row items-center active:opacity-80"
           >
-            <Layers size={14} color={viewMode === 'stack' ? '#FFFFFF' : c.textTertiary} />
+            <Layers size={12} color={viewMode === 'stack' ? '#FFFFFF' : c.textSecondary} />
+            <Text
+              style={{ color: viewMode === 'stack' ? '#FFFFFF' : c.textSecondary }}
+              className="text-[11px] font-bold ml-1"
+            >
+              Cards
+            </Text>
           </Pressable>
           <Pressable
             onPress={() => {
@@ -264,9 +277,15 @@ export function AgentDraftsView() {
             }}
             accessibilityLabel="List view"
             style={{ backgroundColor: viewMode === 'list' ? c.accent : 'transparent' }}
-            className="w-7 h-7 rounded-full items-center justify-center active:opacity-80"
+            className="px-2.5 py-1 rounded-full flex-row items-center active:opacity-80"
           >
-            <LayoutGrid size={14} color={viewMode === 'list' ? '#FFFFFF' : c.textTertiary} />
+            <LayoutGrid size={12} color={viewMode === 'list' ? '#FFFFFF' : c.textSecondary} />
+            <Text
+              style={{ color: viewMode === 'list' ? '#FFFFFF' : c.textSecondary }}
+              className="text-[11px] font-bold ml-1"
+            >
+              List
+            </Text>
           </Pressable>
         </View>
       </View>
@@ -278,6 +297,7 @@ export function AgentDraftsView() {
         viewMode === 'stack' ? (
           <View className="flex-1 px-4" style={{ paddingBottom: stackBottomClearance }}>
             <TinderCardStack
+              key={`${activeFilter}-stack`}
               cards={visibleCards}
               onApprove={handleApprove}
               onReject={handleReject}
@@ -342,63 +362,85 @@ export function AgentDraftsView() {
             />
           }
         >
-          <View
-            style={{ backgroundColor: c.surface, borderColor: c.border }}
-            className="w-full p-5 rounded-[22px] border items-center"
-          >
-            <View className="mb-3">
-              <BeanMascot state="all_handled" size="medium" />
+          <View className="w-full px-4 items-center">
+            <View className="mb-4">
+              <BeanMascot state="all_handled" size="large" />
             </View>
-            <Text style={{ color: c.textPrimary }} className="text-lg font-bold text-center mb-1">
-              Nothing needs you right now
+            <Text style={{ color: c.textPrimary }} className="text-xl font-extrabold tracking-tight text-center mb-2">
+              {activeFilter === 'all'
+                ? 'Nothing needs you right now'
+                : activeFilter === 'restocks'
+                ? 'No restock drafts'
+                : activeFilter === 'snoozed'
+                ? 'No snoozed drafts'
+                : 'No high-priority drafts'}
             </Text>
             <Text
               style={{ color: c.textSecondary }}
-              className="text-xs text-center leading-relaxed mb-4 px-1"
+              className="text-sm text-center leading-relaxed max-w-[290px] mb-6"
             >
-              I&apos;m keeping watch on your WhatsApp chats. Anything that needs your call shows up here.
+              {activeFilter === 'all'
+                ? "I'm keeping watch on your WhatsApp chats. Anything that needs your call shows up here."
+                : 'Switch back to All to review the rest of your queued agent drafts.'}
             </Text>
 
-            <View className="w-full" style={{ gap: 8 }}>
-              <Pressable
-                onPress={() => router.push('/(tabs)/chats')}
-                style={{ backgroundColor: c.accent }}
-                className="py-3 px-4 rounded-xl items-center justify-center flex-row active:opacity-80"
-              >
-                <MessageCircle size={15} color="#FFFFFF" />
-                <Text style={{ color: '#FFFFFF' }} className="font-bold text-xs ml-2">
-                  Open Live Customer Chats →
-                </Text>
-              </Pressable>
+            <View className="w-full max-w-[280px]" style={{ gap: 10 }}>
+              {activeFilter !== 'all' ? (
+                <Pressable
+                  onPress={() => {
+                    safeHaptics.impact();
+                    setActiveFilter('all');
+                  }}
+                  style={{ backgroundColor: c.accent, minHeight: 48 }}
+                  className="w-full px-6 rounded-full items-center justify-center active:opacity-85"
+                >
+                  <Text style={{ color: '#FFFFFF' }} className="font-bold text-sm">
+                    Show All Drafts ({counts.all})
+                  </Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  onPress={() => router.push('/(tabs)/chats')}
+                  style={{ backgroundColor: c.accent, minHeight: 48 }}
+                  className="w-full px-6 rounded-full items-center justify-center flex-row active:opacity-85"
+                >
+                  <MessageCircle size={16} color="#FFFFFF" />
+                  <Text style={{ color: '#FFFFFF' }} className="font-bold text-sm ml-2">
+                    Open Live Chats
+                  </Text>
+                </Pressable>
+              )}
 
               <Pressable
                 onPress={() => router.push('/crm')}
-                style={{ backgroundColor: c.surfaceAlt, borderColor: c.border }}
-                className="py-3 px-4 rounded-xl border items-center justify-center flex-row active:opacity-80"
+                style={{ backgroundColor: c.surfaceAlt, borderColor: c.border, minHeight: 44 }}
+                className="w-full px-6 rounded-full border items-center justify-center active:opacity-80"
               >
                 <Text style={{ color: c.textPrimary }} className="font-bold text-xs">
                   Manage CRM & Inventory
                 </Text>
               </Pressable>
 
-              <Pressable
-                onPress={async () => {
-                  safeHaptics.impact();
-                  try {
-                    await seedMutation.mutateAsync();
-                    alert.success('Drafts Loaded', 'Sample action cards added to your Inbox deck.');
-                  } catch (e: any) {
-                    alert.error('Could Not Load', e?.message || 'Try again in a moment.');
-                  }
-                }}
-                disabled={seedMutation.isPending}
-                className="py-2.5 px-4 rounded-xl items-center justify-center flex-row active:opacity-75"
-              >
-                <Sparkles size={13} color={c.accent} />
-                <Text style={{ color: c.accent }} className="font-bold text-xs ml-1.5">
-                  {seedMutation.isPending ? 'Loading...' : 'Load Sample Drafts'}
-                </Text>
-              </Pressable>
+              {activeFilter === 'all' && (
+                <Pressable
+                  onPress={async () => {
+                    safeHaptics.impact();
+                    try {
+                      await seedMutation.mutateAsync();
+                      alert.success('Drafts Loaded', 'Sample action cards added to your Inbox deck.');
+                    } catch (e: any) {
+                      alert.error('Could Not Load', e?.message || 'Try again in a moment.');
+                    }
+                  }}
+                  disabled={seedMutation.isPending}
+                  className="py-2 px-4 rounded-full items-center justify-center flex-row active:opacity-75"
+                >
+                  <Sparkles size={13} color={c.accent} />
+                  <Text style={{ color: c.accent }} className="font-bold text-xs ml-1.5">
+                    {seedMutation.isPending ? 'Loading...' : 'Load Sample Drafts'}
+                  </Text>
+                </Pressable>
+              )}
             </View>
           </View>
         </ScrollView>

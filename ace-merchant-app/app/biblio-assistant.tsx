@@ -72,7 +72,7 @@ function getSafeImagePicker(): any | null {
 }
 function getSafeFileSystem(): any | null {
   try {
-    return require('expo-file-system');
+    return require('expo-file-system/legacy');
   } catch {
     return null;
   }
@@ -1313,224 +1313,243 @@ export default function BiblioAssistantScreen() {
         </ScrollView>
       </View>
 
-      {/* ─── Multi-Channel Parity Switcher & Filter Pills ─── */}
-      <View
-        style={{
-          borderBottomColor: c.border,
-          borderBottomWidth: 1,
-          backgroundColor: isDark ? '#111827' : '#FFFFFF',
-        }}
-        className="px-4 py-2 flex-row items-center justify-between"
-      >
-        <View className="flex-row items-center gap-2">
-          {/* Tab: All */}
-          <Pressable
-            onPress={() => {
-              safeHaptics.impact();
-              setSelectedChannel('all');
-            }}
-            style={{
-              backgroundColor:
-                selectedChannel === 'all'
-                  ? c.accent
-                  : isDark
-                  ? '#1E293B'
-                  : '#F1F5F9',
-            }}
-            className="px-3 py-1.5 rounded-full flex-row items-center gap-1.5"
-          >
-            <Layers
-              size={12}
-              color={selectedChannel === 'all' ? '#FFFFFF' : c.textSecondary}
-            />
-            <Text
-              style={{
-                color: selectedChannel === 'all' ? '#FFFFFF' : c.textSecondary,
-              }}
-              className="text-xs font-bold"
-            >
-              All ({messages.length})
-            </Text>
-          </Pressable>
-
-          {/* Tab: WhatsApp */}
-          <Pressable
-            onPress={() => {
-              safeHaptics.impact();
-              setSelectedChannel('whatsapp');
-            }}
-            style={{
-              backgroundColor:
-                selectedChannel === 'whatsapp'
-                  ? c.accent
-                  : isDark
-                  ? '#1E293B'
-                  : '#F1F5F9',
-            }}
-            className="px-3 py-1.5 rounded-full flex-row items-center gap-1.5"
-          >
-            <MessageSquare
-              size={12}
-              color={selectedChannel === 'whatsapp' ? '#FFFFFF' : c.textSecondary}
-            />
-            <Text
-              style={{
-                color: selectedChannel === 'whatsapp' ? '#FFFFFF' : c.textSecondary,
-              }}
-              className="text-xs font-bold"
-            >
-              WhatsApp ({whatsappCount})
-            </Text>
-          </Pressable>
-
-          {/* Tab: In-App */}
-          <Pressable
-            onPress={() => {
-              safeHaptics.impact();
-              setSelectedChannel('in_app');
-            }}
-            style={{
-              backgroundColor:
-                selectedChannel === 'in_app'
-                  ? c.accent
-                  : isDark
-                  ? '#1E293B'
-                  : '#F1F5F9',
-            }}
-            className="px-3 py-1.5 rounded-full flex-row items-center gap-1.5"
-          >
-            <Bot
-              size={12}
-              color={selectedChannel === 'in_app' ? '#FFFFFF' : c.textSecondary}
-            />
-            <Text
-              style={{
-                color: selectedChannel === 'in_app' ? '#FFFFFF' : c.textSecondary,
-              }}
-              className="text-xs font-bold"
-            >
-              In-App ({inAppCount})
-            </Text>
-          </Pressable>
-        </View>
-
-        <View className="flex-row items-center gap-1">
-          <Pressable
-            onPress={() => {
-              safeHaptics.impact();
-              setShowSuggestions((prev) => !prev);
-            }}
-            style={{
-              backgroundColor: showSuggestions ? c.accentSoft : 'transparent',
-            }}
-            className="px-2.5 py-1.5 rounded-full flex-row items-center gap-1 active:opacity-70"
-          >
-            <Sparkles size={12} color={c.accent} />
-            <Text style={{ color: c.accent }} className="text-[11px] font-bold">
-              Prompts
-            </Text>
-            {showSuggestions ? (
-              <ChevronUp size={12} color={c.accent} />
-            ) : (
-              <ChevronDown size={12} color={c.accent} />
-            )}
-          </Pressable>
-
-          <Pressable
-            onPress={() => {
-              safeHaptics.impact();
-              refetch();
-            }}
-            className="p-2 rounded-full active:opacity-70"
-            hitSlop={8}
-          >
-            <RefreshCw size={14} color={c.textTertiary} />
-          </Pressable>
-        </View>
-      </View>
-
-      {/* ─── Categorized Quick-Action Suggestions (Wrapped & Readable — Never Clips Off Screen) ─── */}
-      {showSuggestions && (
-        <Animated.View
-          entering={FadeInDown.duration(180)}
-          exiting={FadeOutUp.duration(120)}
+      {/* ─── Multi-Channel Parity Switcher & Floating Prompts Overlay ─── */}
+      <View style={{ position: 'relative', zIndex: 30 }}>
+        <View
           style={{
             borderBottomColor: c.border,
             borderBottomWidth: 1,
-            backgroundColor: c.surface,
-            zIndex: 10,
-            maxHeight: 230,
+            backgroundColor: isDark ? '#111827' : '#FFFFFF',
           }}
-          className="py-2.5"
+          className="pl-3 pr-2 py-2 flex-row items-center"
         >
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ paddingHorizontal: 14, gap: 8 }}
+            style={{ flex: 1 }}
+            contentContainerStyle={{ alignItems: 'center', gap: 6, paddingRight: 8 }}
           >
-            {(['products', 'finance', 'sales', 'profile'] as CategoryTray[]).map((cat) => {
-              const isCatActive = selectedCategory === cat;
-              return (
-                <Pressable
-                  key={cat}
-                  onPress={() => {
-                    safeHaptics.impact();
-                    setSelectedCategory(cat);
-                  }}
-                  style={{
-                    backgroundColor: isCatActive ? c.accent : c.surfaceAlt,
-                    borderColor: isCatActive ? c.accent : c.border,
-                  }}
-                  className="px-3 py-1.5 rounded-full border flex-row items-center gap-1.5 active:opacity-80"
-                >
-                  {categoryPrompts[cat].icon}
-                  <Text
-                    style={{
-                      color: isCatActive ? '#FFFFFF' : c.textPrimary,
-                    }}
-                    className="text-xs font-semibold"
-                  >
-                    {categoryPrompts[cat].label}
-                  </Text>
-                </Pressable>
-              );
-            })}
+            {/* Tab: All */}
+            <Pressable
+              onPress={() => {
+                safeHaptics.impact();
+                setSelectedChannel('all');
+              }}
+              style={{
+                backgroundColor:
+                  selectedChannel === 'all'
+                    ? c.accent
+                    : isDark
+                    ? '#1E293B'
+                    : '#F1F5F9',
+              }}
+              className="px-2.5 py-1.5 rounded-full flex-row items-center gap-1"
+            >
+              <Layers
+                size={11}
+                color={selectedChannel === 'all' ? '#FFFFFF' : c.textSecondary}
+              />
+              <Text
+                style={{
+                  color: selectedChannel === 'all' ? '#FFFFFF' : c.textSecondary,
+                }}
+                className="text-[11px] font-bold"
+              >
+                All ({messages.length})
+              </Text>
+            </Pressable>
+
+            {/* Tab: WhatsApp */}
+            <Pressable
+              onPress={() => {
+                safeHaptics.impact();
+                setSelectedChannel('whatsapp');
+              }}
+              style={{
+                backgroundColor:
+                  selectedChannel === 'whatsapp'
+                    ? c.accent
+                    : isDark
+                    ? '#1E293B'
+                    : '#F1F5F9',
+              }}
+              className="px-2.5 py-1.5 rounded-full flex-row items-center gap-1"
+            >
+              <MessageSquare
+                size={11}
+                color={selectedChannel === 'whatsapp' ? '#FFFFFF' : c.textSecondary}
+              />
+              <Text
+                style={{
+                  color: selectedChannel === 'whatsapp' ? '#FFFFFF' : c.textSecondary,
+                }}
+                className="text-[11px] font-bold"
+              >
+                WhatsApp ({whatsappCount})
+              </Text>
+            </Pressable>
+
+            {/* Tab: In-App */}
+            <Pressable
+              onPress={() => {
+                safeHaptics.impact();
+                setSelectedChannel('in_app');
+              }}
+              style={{
+                backgroundColor:
+                  selectedChannel === 'in_app'
+                    ? c.accent
+                    : isDark
+                    ? '#1E293B'
+                    : '#F1F5F9',
+              }}
+              className="px-2.5 py-1.5 rounded-full flex-row items-center gap-1"
+            >
+              <Bot
+                size={11}
+                color={selectedChannel === 'in_app' ? '#FFFFFF' : c.textSecondary}
+              />
+              <Text
+                style={{
+                  color: selectedChannel === 'in_app' ? '#FFFFFF' : c.textSecondary,
+                }}
+                className="text-[11px] font-bold"
+              >
+                In-App ({inAppCount})
+              </Text>
+            </Pressable>
           </ScrollView>
 
-          <ScrollView
-            showsVerticalScrollIndicator={false}
-            contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 10, paddingBottom: 4, gap: 7 }}
+          {/* Pinned right controls: Prompts & Refresh never clip off-screen */}
+          <View style={{ flexShrink: 0, marginLeft: 4 }} className="flex-row items-center gap-0.5">
+            <Pressable
+              onPress={() => {
+                safeHaptics.impact();
+                setShowSuggestions((prev) => !prev);
+              }}
+              style={{
+                backgroundColor: showSuggestions ? c.accentSoft : 'transparent',
+                borderColor: showSuggestions ? c.accent : 'transparent',
+                borderWidth: 1,
+              }}
+              className="px-2.5 py-1.5 rounded-full flex-row items-center gap-1 active:opacity-70"
+            >
+              <Sparkles size={11} color={c.accent} />
+              <Text style={{ color: c.accent }} className="text-[11px] font-bold">
+                Prompts
+              </Text>
+              {showSuggestions ? (
+                <ChevronUp size={11} color={c.accent} />
+              ) : (
+                <ChevronDown size={11} color={c.accent} />
+              )}
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
+                safeHaptics.impact();
+                refetch();
+              }}
+              className="p-1.5 rounded-full active:opacity-70"
+              hitSlop={8}
+            >
+              <RefreshCw size={13} color={c.textTertiary} />
+            </Pressable>
+          </View>
+        </View>
+
+        {/* ─── Floating Categorized Prompts Overlay (never shifts chat list) ─── */}
+        {showSuggestions && (
+          <Animated.View
+            entering={FadeInDown.duration(180)}
+            exiting={FadeOutUp.duration(120)}
+            style={{
+              position: 'absolute',
+              top: '100%',
+              left: 0,
+              right: 0,
+              zIndex: 40,
+              borderBottomColor: c.border,
+              borderBottomWidth: 1,
+              backgroundColor: c.surface,
+              maxHeight: 250,
+              shadowColor: '#0F1115',
+              shadowOffset: { width: 0, height: 10 },
+              shadowOpacity: isDark ? 0.45 : 0.12,
+              shadowRadius: 18,
+              elevation: 10,
+            }}
+            className="py-2.5"
           >
-            {categoryPrompts[selectedCategory].prompts.map((promptText, idx) => (
-              <Pressable
-                key={idx}
-                onPress={() => {
-                  safeHaptics.impact();
-                  setShowSuggestions(false);
-                  handleSend(promptText);
-                }}
-                style={{
-                  backgroundColor: c.surfaceAlt,
-                  borderColor: c.border,
-                }}
-                className="px-3.5 py-2.5 rounded-xl border flex-row items-start gap-2.5 active:opacity-75"
-              >
-                <View style={{ marginTop: 2 }}>
-                  <Zap size={13} color={c.accent} />
-                </View>
-                <Text
-                  style={{ color: c.textPrimary, lineHeight: 18 }}
-                  className="text-[13px] font-medium flex-1"
-                  numberOfLines={2}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ paddingHorizontal: 14, gap: 8 }}
+            >
+              {(['products', 'finance', 'sales', 'profile'] as CategoryTray[]).map((cat) => {
+                const isCatActive = selectedCategory === cat;
+                return (
+                  <Pressable
+                    key={cat}
+                    onPress={() => {
+                      safeHaptics.impact();
+                      setSelectedCategory(cat);
+                    }}
+                    style={{
+                      backgroundColor: isCatActive ? c.accent : c.surfaceAlt,
+                      borderColor: isCatActive ? c.accent : c.border,
+                    }}
+                    className="px-3 py-1.5 rounded-full border flex-row items-center gap-1.5 active:opacity-80"
+                  >
+                    {categoryPrompts[cat].icon}
+                    <Text
+                      style={{
+                        color: isCatActive ? '#FFFFFF' : c.textPrimary,
+                      }}
+                      className="text-xs font-semibold"
+                    >
+                      {categoryPrompts[cat].label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 10, paddingBottom: 4, gap: 7 }}
+            >
+              {categoryPrompts[selectedCategory].prompts.map((promptText, idx) => (
+                <Pressable
+                  key={idx}
+                  onPress={() => {
+                    safeHaptics.impact();
+                    setShowSuggestions(false);
+                    handleSend(promptText);
+                  }}
+                  style={{
+                    backgroundColor: c.surfaceAlt,
+                    borderColor: c.border,
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl border flex-row items-start gap-2.5 active:opacity-75"
                 >
-                  {promptText}
-                </Text>
-                <ArrowUpRight size={14} color={c.textTertiary} style={{ marginTop: 2 }} />
-              </Pressable>
-            ))}
-          </ScrollView>
-        </Animated.View>
-      )}
+                  <View style={{ marginTop: 2 }}>
+                    <Zap size={13} color={c.accent} />
+                  </View>
+                  <Text
+                    style={{ color: c.textPrimary, lineHeight: 18 }}
+                    className="text-[13px] font-medium flex-1"
+                    numberOfLines={2}
+                  >
+                    {promptText}
+                  </Text>
+                  <ArrowUpRight size={14} color={c.textTertiary} style={{ marginTop: 2 }} />
+                </Pressable>
+              ))}
+            </ScrollView>
+          </Animated.View>
+        )}
+      </View>
 
       {/* ─── Quarantine Personal-to-Business Transition Banners ─── */}
       {Array.isArray(quarantineList) && quarantineList.length > 0 && (
