@@ -2,6 +2,7 @@ import { sql } from '@ace/shared/clients.js';
 import { Queue } from 'bullmq';
 import { redis } from '@ace/shared/clients.js';
 import { logger } from '@ace/shared/logger.js';
+import { dataIntelligence } from '@ace/shared/data-intelligence/engine.js';
 
 export const outboundQueue = new Queue('outbound_messages', {
   connection: { ...redis.options, maxRetriesPerRequest: null }
@@ -48,6 +49,13 @@ export class RetentionApprovalGate {
         logger.log('Winback message dispatched to outbound queue', { draftId, targetPhone });
       }
 
+      void dataIntelligence.logAgentTrainingSignal({
+        service: 'retention-engine',
+        merchantId,
+        signalType: 'retention_event',
+        metadata: { draftId, action: 'approved_and_sent', hasTargetPhone: Boolean(targetPhone) },
+      });
+
       return true;
     } catch (err) {
       logger.error('Failed to approve and send winback draft', { err, draftId });
@@ -66,6 +74,14 @@ export class RetentionApprovalGate {
         WHERE id = ${draftId} AND merchant_id = ${merchantId}::uuid
         RETURNING id
       `;
+      if (result.length > 0) {
+        void dataIntelligence.logAgentTrainingSignal({
+          service: 'retention-engine',
+          merchantId,
+          signalType: 'retention_event',
+          metadata: { draftId, action: 'rejected' },
+        });
+      }
       return result.length > 0;
     } catch (err) {
       logger.error('Failed to reject draft', { err, draftId });

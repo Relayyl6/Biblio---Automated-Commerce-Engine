@@ -2,6 +2,7 @@ import pino from "pino";
 import { getMerchantApiKey } from "@ace/shared/integrations/credentials.js";
 import { normalizeNigerianPhone, formatRiderPhone } from "./phoneUtils.js";
 import { resolveCoordinates } from "./geocodingUtils.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 
 const logger = pino({ level: process.env.LOG_LEVEL || "info", name: "logistics-api" });
 
@@ -251,6 +252,12 @@ export async function bookRider(
   // to MANUAL_DISPATCH so merchant is notified to arrange direct delivery.
   if (process.env.NODE_ENV === "production" || !process.env.ALLOW_SANDBOX_DISPATCH) {
     logger.warn({ orderId, merchantId }, "Automated courier dispatch unavailable — routing order to MANUAL_DISPATCH");
+    void dataIntelligence.logAgentTrainingSignal({
+      service: "logistics-api",
+      merchantId,
+      signalType: "logistics_event",
+      metadata: { orderId, provider: "manual", outcome: "manual_dispatch_fallback" },
+    });
     return {
       trackingUrl: "MANUAL_DISPATCH",
       riderName: "Merchant Direct Dispatch",

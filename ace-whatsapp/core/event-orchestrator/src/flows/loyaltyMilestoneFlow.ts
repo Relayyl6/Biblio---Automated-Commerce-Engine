@@ -1,5 +1,6 @@
 import { logger } from "@ace/shared/logger.js";
 import { redis, sql } from "@ace/shared/clients.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import { Queue } from "bullmq";
 
 export async function handleLoyaltyCheck(merchantId: string, customerId: string) {
@@ -47,6 +48,12 @@ export async function handleLoyaltyCheck(merchantId: string, customerId: string)
     });
     logger.log(`[LoyaltyMilestone] Merchant notified for customer ${customerId}`);
   }
+  void dataIntelligence.logAgentTrainingSignal({
+    service: "event-orchestrator",
+    merchantId,
+    signalType: "orchestrator_flow",
+    metadata: { flow: "loyalty_milestone", orderCount, ltv },
+  });
 }
 
 function ordinalSuffix(n: number): string {

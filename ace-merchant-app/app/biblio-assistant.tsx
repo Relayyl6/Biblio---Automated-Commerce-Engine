@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import Animated, { FadeInDown, FadeOutUp, LinearTransition } from 'react-native-reanimated';
 import {
   View,
@@ -464,6 +464,23 @@ export default function BiblioAssistantScreen() {
 
   const flatListRef = useRef<FlatList>(null);
   const lastCountRef = useRef(0);
+  const isNearBottomRef = useRef(true);
+  const needsScrollToBottomRef = useRef(true);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  const scrollToBottom = useCallback((animated = false) => {
+    try {
+      flatListRef.current?.scrollToEnd({ animated });
+    } catch {}
+  }, []);
+
+  // Reset scroll-to-bottom whenever session or channel filter changes
+  useEffect(() => {
+    needsScrollToBottomRef.current = true;
+    isNearBottomRef.current = true;
+    setShowScrollToBottom(false);
+    lastCountRef.current = 0;
+  }, [activeSessionId, selectedChannel]);
 
   // Recording seconds timer
   useEffect(() => {
@@ -481,15 +498,25 @@ export default function BiblioAssistantScreen() {
     };
   }, [isRecordingVoice]);
 
-  // Clean, non-flickering scroll to bottom (only when genuine new messages arrive)
+  // Scroll to bottom when new messages arrive or when initial/session load finishes
   useEffect(() => {
-    if (messages.length > lastCountRef.current) {
+    if (messages.length === 0) return;
+    if (needsScrollToBottomRef.current || messages.length > lastCountRef.current) {
+      const animate = !needsScrollToBottomRef.current && lastCountRef.current > 0;
       lastCountRef.current = messages.length;
-      setTimeout(() => {
-        flatListRef.current?.scrollToEnd({ animated: true });
-      }, 100);
+      const t1 = setTimeout(() => scrollToBottom(animate), 60);
+      const t2 = setTimeout(() => {
+        if (needsScrollToBottomRef.current) {
+          scrollToBottom(false);
+          needsScrollToBottomRef.current = false;
+        }
+      }, 220);
+      return () => {
+        clearTimeout(t1);
+        clearTimeout(t2);
+      };
     }
-  }, [messages.length]);
+  }, [messages.length, scrollToBottom]);
 
   // Filter messages based on channel tab (suppress duplicate committed agent reply while typewriter is still revealing it)
   const filteredMessages = useMemo(() => {
@@ -1632,18 +1659,30 @@ export default function BiblioAssistantScreen() {
           </Text>
         </ScrollView>
       ) : (
+        <View style={{ flex: 1, position: 'relative' }}>
         <FlatList
           ref={flatListRef}
           data={filteredMessages}
           keyExtractor={(item, index) => item?.id || `msg_${index}`}
-          contentContainerStyle={{ padding: 16, paddingBottom: 28 }}
+          contentContainerStyle={{ padding: 16, paddingBottom: 28, flexGrow: 1, justifyContent: 'flex-end' }}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={16}
+          onScroll={(e) => {
+            const { contentOffset, layoutMeasurement, contentSize } = e.nativeEvent;
+            const distanceFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+            const near = distanceFromBottom <= 140;
+            isNearBottomRef.current = near;
+            setShowScrollToBottom((prev) => (prev === !near ? prev : !near));
+          }}
+          onLayout={() => {
+            if (needsScrollToBottomRef.current || isNearBottomRef.current || isAgentProcessing || typedDraftText) {
+              scrollToBottom(false);
+            }
+          }}
           onContentSizeChange={() => {
-            if (isAgentProcessing || typedDraftText) {
-              try {
-                flatListRef.current?.scrollToEnd({ animated: false });
-              } catch {}
+            if (needsScrollToBottomRef.current || isNearBottomRef.current || isAgentProcessing || typedDraftText) {
+              scrollToBottom(false);
             }
           }}
           ListFooterComponent={
@@ -1984,6 +2023,39 @@ export default function BiblioAssistantScreen() {
             );
           }}
         />
+        {showScrollToBottom && (
+          <Pressable
+            onPress={() => {
+              safeHaptics.impact();
+              isNearBottomRef.current = true;
+              setShowScrollToBottom(false);
+              scrollToBottom(true);
+            }}
+            accessibilityLabel="Scroll to latest message"
+            style={{
+              position: 'absolute',
+              right: 16,
+              bottom: 14,
+              width: 38,
+              height: 38,
+              borderRadius: 19,
+              backgroundColor: c.surface,
+              borderColor: c.border,
+              borderWidth: 1,
+              alignItems: 'center',
+              justifyContent: 'center',
+              shadowColor: '#0F1115',
+              shadowOffset: { width: 0, height: 4 },
+              shadowOpacity: isDark ? 0.4 : 0.14,
+              shadowRadius: 8,
+              elevation: 5,
+            }}
+            className="active:opacity-75"
+          >
+            <ChevronDown size={20} color={c.accent} />
+          </Pressable>
+        )}
+        </View>
       )}
       </View>
 

@@ -5,6 +5,8 @@ import { logger } from "../logger.js";
 import { encryptTenantSecret } from "../crypto/tenantEncryption.js";
 import { generateStructuredObject } from "../../ai-sdk/structured.js";
 import { recordLlmCall } from "../../ai-sdk/metering.js";
+import { dataIntelligence } from "../data-intelligence/engine.js";
+import { dispatchTransactionalOrCampaignEmail } from "./massEmailService.js";
 
 export type EmailProvider = "gmail" | "microsoft" | "forwarding" | "imap";
 export type LeadStatus = "new" | "contacted" | "in_talks" | "won" | "lost";
@@ -36,6 +38,32 @@ export const DraftLeadRepliesSchema = z.object({
 export function buildForwardingAlias(merchantId: string): string {
   const shortId = String(merchantId || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 10).toLowerCase() || "merchant";
   return `leads+${shortId}@inbound.biblo.ng`;
+}
+
+export async function resolveMerchantByForwardingAlias(recipient?: string | null): Promise<string | null> {
+  const clean = normalizeEmailAddress(recipient);
+  if (!clean) return null;
+  const rows = await sql<{ merchant_id: string }[]>`
+    SELECT merchant_id::text AS merchant_id
+    FROM email_connections
+    WHERE LOWER(forwarding_alias) = ${clean} AND status = 'connected'
+    LIMIT 1
+  `.catch(() => []);
+  if (rows[0]?.merchant_id) return rows[0].merchant_id;
+
+  // Fallback match by plus-address prefix (leads+<10-char-merchant-prefix>@...)
+  const plusMatch = clean.match(/^leads\+([a-z0-9]{8,16})@/i);
+  if (plusMatch?.[1]) {
+    const prefix = plusMatch[1].toLowerCase();
+    const prefixRows = await sql<{ id: string }[]>`
+      SELECT id::text AS id
+      FROM merchants
+      WHERE REPLACE(LOWER(id::text), '-', '') LIKE ${prefix + '%'}
+      LIMIT 1
+    `.catch(() => []);
+    if (prefixRows[0]?.id) return prefixRows[0].id;
+  }
+  return null;
 }
 
 export function normalizeEmailAddress(raw?: string | null): string {
@@ -442,6 +470,20 @@ export async function ingestEmailMessage(params: {
     RETURNING id
   `;
 
+  void dataIntelligence.logAgentTrainingSignal({
+    service: "email-leads",
+    merchantId: params.merchantId,
+    signalType: "email_lead_classified",
+    metadata: {
+      leadId,
+      classification: classified.classification,
+      urgency: classified.urgency,
+      confidenceScore: classified.confidenceScore,
+      deduplicatedAcrossChannels: Boolean(existingLeadId),
+      hasPhone: Boolean(cleanPhone),
+    },
+  });
+
   return {
     ingested: true,
     duplicate: false,
@@ -538,6 +580,18 @@ export async function draftLeadReply(params: {
       latencyMs: Date.now() - startedAt,
     });
 
+    void dataIntelligence.logAgentTrainingSignal({
+      service: "email-leads",
+      merchantId: params.merchantId,
+      signalType: "email_lead_drafted",
+      metadata: {
+        leadId: params.leadId,
+        draftCount: aiRes.object.replies.length,
+        preferredTone: params.preferredTone || null,
+        modelUsed: aiRes.modelUsed,
+      },
+    });
+
     return { leadId: params.leadId, drafts: aiRes.object.replies };
   } catch {
     return { leadId: params.leadId, drafts: deterministicDrafts };
@@ -588,6 +642,21 @@ export async function sendApprovedLeadReply(params: {
     ? `${params.bodyText.trim()}\n\n---\nReply UNSUBSCRIBE to opt out of future emails from this business.`
     : params.bodyText.trim();
 
+  // Dispatch real email via configured provider (Brevo -> Mailjet -> SMTP)
+  let dispatchResult: { sent: boolean; provider: string; messageId?: string; error?: string } = {
+    sent: true,
+    provider: lead.primary_channel || "internal",
+  };
+  if (lead.primary_channel === "email" && targetEmail) {
+    dispatchResult = await dispatchTransactionalOrCampaignEmail({
+      to: targetEmail,
+      subject: params.subject.slice(0, 240),
+      text: finalBody,
+    });
+  }
+
+  const storedDraftStatus = dispatchResult.sent ? "sent" : "failed";
+
   const [msg] = await sql<{ id: string }[]>`
     INSERT INTO lead_messages (
       lead_id, merchant_id, channel, direction, recipient, subject, body_text, draft_status, metadata
@@ -599,19 +668,55 @@ export async function sendApprovedLeadReply(params: {
       ${targetEmail || lead.contact_phone || null},
       ${params.subject.slice(0, 240)},
       ${finalBody},
-      'sent',
-      ${jsonb({ approvedByMerchant: true })}
+      ${storedDraftStatus},
+      ${jsonb({
+        approvedByMerchant: true,
+        provider: dispatchResult.provider,
+        providerMessageId: dispatchResult.messageId || null,
+        deliveryError: dispatchResult.error || null,
+      })}
     )
     RETURNING id
   `;
 
-  await sql`
-    UPDATE leads
-    SET status = CASE WHEN status = 'new' THEN 'contacted' ELSE status END,
-        last_activity_at = NOW(),
-        updated_at = NOW()
-    WHERE id = ${params.leadId}::uuid
-  `;
+  if (dispatchResult.sent) {
+    await sql`
+      UPDATE leads
+      SET status = CASE WHEN status = 'new' THEN 'contacted' ELSE status END,
+          last_activity_at = NOW(),
+          updated_at = NOW()
+      WHERE id = ${params.leadId}::uuid
+    `;
+  }
 
-  return { sent: true, messageId: msg.id, channel: lead.primary_channel };
+  void dataIntelligence.logAgentTrainingSignal({
+    service: "email-leads",
+    merchantId: params.merchantId,
+    signalType: "email_lead_replied",
+    metadata: {
+      leadId: params.leadId,
+      channel: lead.primary_channel,
+      sent: dispatchResult.sent,
+      provider: dispatchResult.provider,
+      bodyLength: finalBody.length,
+    },
+  });
+
+  if (!dispatchResult.sent) {
+    return {
+      sent: false,
+      messageId: msg.id,
+      channel: lead.primary_channel,
+      provider: dispatchResult.provider,
+      reason: dispatchResult.error || "Email provider failed to deliver reply",
+    };
+  }
+
+  return {
+    sent: true,
+    messageId: msg.id,
+    channel: lead.primary_channel,
+    provider: dispatchResult.provider,
+    providerMessageId: dispatchResult.messageId,
+  };
 }

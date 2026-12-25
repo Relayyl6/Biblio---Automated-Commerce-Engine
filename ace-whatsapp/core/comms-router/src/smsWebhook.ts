@@ -3,6 +3,7 @@ import Fastify from "fastify";
 import fastifyRawBody from "fastify-raw-body";
 import { vendorCommunique } from "./vendorCommunique.js";
 import { sql } from "@ace/shared/clients.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import crypto from "crypto";
 
 const app = Fastify({ logger: true });
@@ -89,6 +90,12 @@ app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) =
       if (handled) {
         await vendorCommunique.sendSms(merchantId, fromPhone, "Decision recorded. Continuing negotiation.");
       }
+      void dataIntelligence.logAgentTrainingSignal({
+        service: "sms-webhook",
+        merchantId,
+        signalType: "sms_decision",
+        metadata: { actor: "vendor", handled, replyCode: text.trim().slice(0, 12) },
+      });
       return reply.send({ success: true, handled });
     }
 
@@ -118,6 +125,12 @@ app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) =
         },
       });
 
+      void dataIntelligence.logAgentTrainingSignal({
+        service: "sms-webhook",
+        merchantId: customerMatch.merchant_id,
+        signalType: "sms_decision",
+        metadata: { actor: "customer", routedToCustomerInbox: true, textLength: text.length },
+      });
       return reply.send({ success: true, routedToCustomerInbox: true });
     }
 

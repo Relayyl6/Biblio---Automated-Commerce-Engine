@@ -366,28 +366,6 @@ function CustomTabBar({ state }: BottomTabBarProps) {
           className="w-full h-full items-center justify-center"
         >
           <BeanMascot state={tabBibloState} size="xs" />
-          {inboxBadge > 0 && (
-            <View
-              style={{
-                position: 'absolute',
-                top: -2,
-                right: -2,
-                minWidth: 18,
-                height: 18,
-                borderRadius: 9,
-                backgroundColor: c.accent,
-                alignItems: 'center',
-                justifyContent: 'center',
-                paddingHorizontal: 4,
-                borderWidth: 2,
-                borderColor: c.bg,
-              }}
-            >
-              <Text className="text-white text-[9px] font-extrabold">
-                {inboxBadge > 9 ? '9+' : inboxBadge}
-              </Text>
-            </View>
-          )}
         </Pressable>
       </BibloGlassSurface>
     </View>

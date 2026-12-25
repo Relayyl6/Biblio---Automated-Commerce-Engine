@@ -133,6 +133,7 @@ export class SharedAuthEngine {
         path.startsWith('/legal/') ||
         path.startsWith('/oauth/') ||
         path.startsWith('/media/') ||
+        path === '/webhooks/email/inbound' ||
         path === '/voice/callback';
 
       if (isPublicRoute) {

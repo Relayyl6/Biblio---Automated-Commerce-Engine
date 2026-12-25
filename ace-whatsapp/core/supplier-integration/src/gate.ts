@@ -1,6 +1,7 @@
 import { sql } from '@ace/shared/clients.js';
 import { Queue } from 'bullmq';
 import { redis } from '@ace/shared/clients.js';
+import { dataIntelligence } from '@ace/shared/data-intelligence/engine.js';
 import P from 'pino';
 
 const logger = P({ level: process.env.LOG_LEVEL || 'info' });
@@ -68,6 +69,13 @@ export class ApprovalGate {
         return false;
       }
 
+      void dataIntelligence.logAgentTrainingSignal({
+        service: 'supplier-integration',
+        merchantId,
+        signalType: 'supplier_event',
+        metadata: { draftId, action: 'approved_and_sent', channel: supplierPhone ? 'whatsapp' : 'email' },
+      });
+
       return true;
     } catch (err) {
       logger.error({ err, draftId }, 'Failed to approve and send restock draft');
@@ -89,6 +97,12 @@ export class ApprovalGate {
       
       if (result.length > 0) {
         logger.info({ draftId }, 'Restock draft rejected safely');
+        void dataIntelligence.logAgentTrainingSignal({
+          service: 'supplier-integration',
+          merchantId,
+          signalType: 'supplier_event',
+          metadata: { draftId, action: 'rejected' },
+        });
         return true;
       }
       return false;

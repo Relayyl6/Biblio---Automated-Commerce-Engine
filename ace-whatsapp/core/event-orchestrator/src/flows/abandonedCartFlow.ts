@@ -1,5 +1,6 @@
 import { logger } from "@ace/shared/logger.js";
 import { redis, sql } from "@ace/shared/clients.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import { Queue } from "bullmq";
 
 const defaultConnection = {
@@ -54,6 +55,12 @@ export async function handleCartRecovery(orderId: string, merchantId: string, cu
       INSERT INTO outbox_events (id, event_type, payload) 
       VALUES (gen_random_uuid(), 'escalation_sms', ${sql.json({ toPhone: customerPhone, message: smsMessage })})
     `;
+    void dataIntelligence.logAgentTrainingSignal({
+      service: "event-orchestrator",
+      merchantId,
+      signalType: "orchestrator_flow",
+      metadata: { flow: "abandoned_cart", orderId, totalAmount, action: "sms_escalation" },
+    });
     return;
   }
 

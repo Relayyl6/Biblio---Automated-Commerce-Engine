@@ -76,6 +76,7 @@ import { captureSentryException } from "@ace/shared/observability/telemetryClien
 import { routeOtpDelivery } from "@ace/shared/auth/otpRouter.js";
 import {
   buildForwardingAlias,
+  resolveMerchantByForwardingAlias,
   connectEmailChannel,
   disconnectEmailChannel,
   ingestEmailMessage,
@@ -2352,6 +2353,19 @@ app.patch("/merchants/:id/products/:sku", async (req, reply) => {
     `;
     const saved = rows[0];
     const savedFloor = Number(saved?.metadata?.floor ?? saved?.metadata?.floor_price ?? (saved?.price ? saved.price * 0.85 : 0));
+    void dataIntelligence.logAgentTrainingSignal({
+      service: "merchant-api",
+      merchantId: id,
+      signalType: "catalog_price_updated",
+      metadata: {
+        sku: saved?.sku || sku,
+        previousPrice: Number(existing.price ?? 0),
+        newPrice: Number(saved?.price ?? effectivePrice),
+        newFloor: savedFloor,
+        stockUpdated: nextStock !== undefined,
+        activeUpdated: nextActive !== null,
+      },
+    });
     return { ok: true, sku: saved?.sku || sku, floor: savedFloor };
   } catch (err: any) {
     app.log.error(err, "Failed to update product");
@@ -4008,6 +4022,14 @@ app.post("/merchants/:id/inbox/:cardId/execute", async (req, reply) => {
         }
       }
     }
+
+    const cardType = cardId.startsWith('w_') ? 'winback' : cardId.startsWith('r_') ? 'restock' : 'dispatch';
+    void dataIntelligence.logAgentTrainingSignal({
+      service: "merchant-api",
+      merchantId: id,
+      signalType: "inbox_decision",
+      metadata: { cardId, cardType, action, targetStatus },
+    });
     
     // Log to interaction feedback loop (RL preference dataset)
     const feedbackAction = action === 'approve' ? 'sent_as_is' : action === 'reject' ? 'rejected' : 'auto_sent';
@@ -5822,6 +5844,19 @@ app.post('/merchants/:id/disputes/:disputeId/resolve', async (req, reply) => {
       `;
     }
 
+    void dataIntelligence.logAgentTrainingSignal({
+      service: "merchant-api",
+      merchantId: id,
+      signalType: "dispute_event",
+      metadata: {
+        disputeId,
+        orderId: order_id,
+        decision,
+        status: newStatus,
+        refundAmount: refund_amount_ngn ? Number(refund_amount_ngn) : 0,
+      },
+    });
+
     return reply.send({
       ok: true,
       disputeId,
@@ -7202,6 +7237,44 @@ app.delete("/merchants/:id/channels/email", async (req, reply) => {
   return reply.send(result);
 });
 
+// Live inbound forwarding email webhook (Brevo / Mailgun / Cloudflare Email Workers / generic JSON)
+app.post("/webhooks/email/inbound", async (req, reply) => {
+  const configuredSecret = process.env.INBOUND_EMAIL_WEBHOOK_SECRET?.trim();
+  if (configuredSecret) {
+    const provided = String(req.headers["x-webhook-secret"] || req.headers["x-inbound-secret"] || "");
+    if (!timingSafeSecretMatch(provided, configuredSecret)) {
+      return reply.code(401).send({ error: "Invalid inbound email webhook secret" });
+    }
+  }
+  const b = (req.body || {}) as Record<string, any>;
+  const recipient = String(b.to || b.recipient || b.To || b.envelope?.to?.[0] || "").trim();
+  const sender = String(b.from || b.sender || b.From || "").trim();
+  const senderName = typeof b.senderName === "string" ? b.senderName : undefined;
+  const subject = String(b.subject || b.Subject || "Customer Enquiry").trim();
+  const bodyText = String(b.bodyText || b.text || b["body-plain"] || b.html || "").trim();
+  const externalMessageId = typeof (b.externalMessageId || b.messageId || b["Message-Id"]) === "string"
+    ? String(b.externalMessageId || b.messageId || b["Message-Id"])
+    : undefined;
+
+  if (!recipient || !sender || !bodyText) {
+    return reply.code(400).send({ error: "Missing required fields: to/recipient, from/sender, text/bodyText" });
+  }
+  const merchantId = await resolveMerchantByForwardingAlias(recipient);
+  if (!merchantId) {
+    return reply.code(404).send({ error: "No connected merchant matched forwarding alias", recipient });
+  }
+  const res = await ingestEmailMessage({
+    merchantId,
+    externalMessageId,
+    sender,
+    senderName,
+    recipient,
+    subject,
+    bodyText,
+  });
+  return reply.send({ ok: true, merchantId, ...res });
+});
+
 app.post("/merchants/:id/leads/ingest-email", async (req, reply) => {
   const { id } = req.params as { id: string };
   const schema = z.object({
@@ -7318,7 +7391,10 @@ app.post("/merchants/:id/leads/:leadId/reply", async (req, reply) => {
 
   try {
     const res = await sendApprovedLeadReply({ merchantId: id, leadId, ...parsed.data });
-    if (!res.sent) return reply.code(429).send(res);
+    if (!res.sent) {
+      const statusCode = /cap|unsubscribed/i.test(String(res.reason || "")) ? 429 : 502;
+      return reply.code(statusCode).send(res);
+    }
     return reply.send(res);
   } catch (err: any) {
     return reply.code(404).send({ error: err?.message || "Lead not found" });

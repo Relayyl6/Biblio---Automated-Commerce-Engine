@@ -145,7 +145,18 @@ export class DataIntelligenceEngine {
       | 'assistant_turn'
       | 'voice_transcription'
       | 'memory_promoted'
-      | 'outside_app_screen_draft';
+      | 'outside_app_screen_draft'
+      | 'inbox_decision'
+      | 'email_lead_classified'
+      | 'email_lead_drafted'
+      | 'email_lead_replied'
+      | 'dispute_event'
+      | 'logistics_event'
+      | 'retention_event'
+      | 'supplier_event'
+      | 'sms_decision'
+      | 'orchestrator_flow'
+      | 'catalog_price_updated';
     metadata: Record<string, unknown>;
   }): Promise<boolean> {
     try {

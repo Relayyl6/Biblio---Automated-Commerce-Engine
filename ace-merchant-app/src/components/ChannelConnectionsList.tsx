@@ -618,7 +618,7 @@ export function ChannelConnectionsList({ initialOpenPairing = false, compact = f
             {emailConnected ? (
               <View>
                 <Text style={{ color: c.textSecondary }} className="text-[13px] leading-relaxed mb-2">
-                  Connected via {(emailChannel?.provider || 'forwarding').toUpperCase()} ({emailChannel?.accountLabel || emailForwardAddress}). Forward customer enquiries to {emailForwardAddress} — personal mail is skipped automatically.
+                  Connected in {String(emailChannel?.provider || 'forwarding').toUpperCase()} mode ({emailChannel?.accountLabel || emailForwardAddress}). Outbound approved replies send via your configured email server (SMTP / Brevo / Mailjet). Forward incoming customer enquiries to {emailForwardAddress} — personal mail is skipped automatically.
                 </Text>
                 <View className="flex-row flex-wrap gap-2">
                   <Pressable
@@ -662,9 +662,9 @@ export function ChannelConnectionsList({ initialOpenPairing = false, compact = f
                 </Text>
                 <View className="flex-row flex-wrap gap-2 mb-3">
                   {([
-                    { id: 'forwarding', label: 'Forwarding Alias' },
-                    { id: 'gmail', label: 'Gmail OAuth' },
-                    { id: 'microsoft', label: 'Microsoft / Outlook' },
+                    { id: 'forwarding', label: 'Forwarding Alias (Ready)' },
+                    { id: 'gmail', label: 'Gmail (OAuth Setup Needed)' },
+                    { id: 'microsoft', label: 'Outlook (OAuth Setup Needed)' },
                   ] as const).map((opt) => {
                     const active = emailProviderChoice === opt.id;
                     return (
