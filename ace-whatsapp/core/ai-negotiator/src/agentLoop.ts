@@ -328,7 +328,12 @@ async function _runTurn(turn: ConversationTurn): Promise<void> {
         const { basePrice, productFloor, tier, productSku } = result.rangeUpdate;
 
         if (basePrice !== undefined) currentBasePrice = basePrice;
-        if (productFloor !== undefined && Number.isFinite(productFloor) && productFloor >= 0) {
+        if (basePrice !== undefined || productSku !== undefined) {
+          currentProductFloor =
+            productFloor !== undefined && Number.isFinite(productFloor) && productFloor >= 0
+              ? productFloor
+              : 0;
+        } else if (productFloor !== undefined && Number.isFinite(productFloor) && productFloor >= 0) {
           currentProductFloor = productFloor;
         }
         if (tier !== undefined) currentTier = tier;

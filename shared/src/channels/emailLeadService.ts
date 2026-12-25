@@ -643,19 +643,23 @@ export async function sendApprovedLeadReply(params: {
     : params.bodyText.trim();
 
   // Dispatch real email via configured provider (Brevo -> Mailjet -> SMTP)
-  let dispatchResult: { sent: boolean; provider: string; messageId?: string; error?: string } = {
-    sent: true,
-    provider: lead.primary_channel || "internal",
-  };
+  let dispatchResult: { sent: boolean; provider: string; messageId?: string; error?: string };
   if (lead.primary_channel === "email" && targetEmail) {
     dispatchResult = await dispatchTransactionalOrCampaignEmail({
       to: targetEmail,
       subject: params.subject.slice(0, 240),
       text: finalBody,
     });
+  } else {
+    dispatchResult = {
+      sent: false,
+      provider: lead.primary_channel || "internal",
+      error: "Direct outbound reply dispatch is currently wired for email leads only. Open WhatsApp Chats to message WhatsApp leads.",
+    };
   }
 
-  const storedDraftStatus = dispatchResult.sent ? "sent" : "failed";
+  // lead_messages_draft_status_check allows ('none','pending_approval','approved','sent')
+  const storedDraftStatus = dispatchResult.sent ? "sent" : "none";
 
   const [msg] = await sql<{ id: string }[]>`
     INSERT INTO lead_messages (

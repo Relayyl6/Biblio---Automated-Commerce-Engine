@@ -276,7 +276,7 @@ export const useUpdateMerchantConfig = () => {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
-      queryClient.invalidateQueries({ queryKey: ['merchant', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
       queryClient.invalidateQueries({ queryKey: ['widgetSummary', merchantId] });
     },
   });
@@ -403,7 +403,7 @@ export const useExecuteInboxAction = () => {
   const queryClient = useQueryClient();
   const merchantId = useAuthStore((state) => state.merchantId);
   return useMutation({
-    mutationFn: async ({ cardId, action, payload }: { cardId: string, action: 'approve' | 'reject' | 'snooze', payload?: any }) => {
+    mutationFn: async ({ cardId, action, payload }: { cardId: string, action: 'approve' | 'reject' | 'snooze' | 'unsnooze', payload?: any }) => {
       const res = await api.post(`/merchants/${encodeURIComponent(merchantId || '')}/inbox/${encodeURIComponent(cardId)}/execute`, { action, payload });
       return res.data;
     },
@@ -775,7 +775,7 @@ export const useClearNotificationHistory = () => {
       return res.data;
     },
     onSuccess: () => {
-      queryClient.setQueryData(['notificationHistory', merchantId, 50], { ok: true, count: 0, events: [] });
+      queryClient.invalidateQueries({ queryKey: ['notificationHistory', merchantId] });
     },
   });
 };
@@ -1269,7 +1269,7 @@ export const useUpdateMerchantIntegrations = () => {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['merchantIntegrations', merchantId] });
-      queryClient.invalidateQueries({ queryKey: ['merchant', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
     },
   });
 };
@@ -1291,7 +1291,7 @@ export const useUpdateSubscriptionTier = () => {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['merchantIntegrations', merchantId] });
-      queryClient.invalidateQueries({ queryKey: ['merchant', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
       queryClient.invalidateQueries({ queryKey: ['merchantFeatures', merchantId] });
     },
   });
@@ -1339,7 +1339,7 @@ export const useUpdateBankAccount = () => {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
-      queryClient.invalidateQueries({ queryKey: ['merchant', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
       queryClient.invalidateQueries({ queryKey: ['finance', merchantId] });
     },
   });
@@ -1363,7 +1363,7 @@ export const useUpdatePricingRules = () => {
       return res.data;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['merchant', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
     },
   });
 };
@@ -2069,7 +2069,7 @@ export const useConnectEmailChannel = () => {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['merchantChannels', merchantId] });
-      queryClient.invalidateQueries({ queryKey: ['merchant', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
     },
   });
 };
@@ -2320,7 +2320,7 @@ export const useVerifyEmailChangeOtp = () => {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
-      queryClient.invalidateQueries({ queryKey: ['merchant', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
       queryClient.invalidateQueries({ queryKey: ['merchantSessions', merchantId] });
       queryClient.invalidateQueries({ queryKey: ['notificationHistory', merchantId] });
     },

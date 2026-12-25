@@ -75,6 +75,7 @@ export function SwipeableDraftCard({
   };
 
   const panGesture = Gesture.Pan()
+    .activeOffsetX([-12, 12])
     .onUpdate((event) => {
       translateX.value = event.translationX;
     })

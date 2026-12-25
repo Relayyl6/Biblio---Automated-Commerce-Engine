@@ -619,9 +619,7 @@ ADDRESSING & IDENTITY RULES:
       }
     }
 
-    if (routerTokens > 0) {
-      recordTokenUsage(merchantId, 'Autonomous WhatsApp Replies', routerTokens, undefined, { stage: 'router' }).catch(() => {});
-    }
+    // NOTE: router token usage is already metered inside recordLlmCall(); avoid double-charging here.
 
     if (!routeName) {
       await completeStep("thinking", "Analyzed your request");

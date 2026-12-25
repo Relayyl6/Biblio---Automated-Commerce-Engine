@@ -25,10 +25,13 @@ export async function handleLoyaltyCheck(merchantId: string, customerId: string)
 
   logger.log(`[LoyaltyMilestone] Customer ${customerId} hit milestone! LTV: ₦${ltv.toLocaleString()}, Orders: ${orderCount}`);
 
+  const { identityEngine } = await import("@ace/shared/identity-resolution/index.js");
+  const phoneHash = identityEngine.hashPhone(customerId);
   const linkRows = await sql`
-    SELECT verified_profile FROM customers c 
-    JOIN customer_merchant_links l ON l.customer_id = ${customerId} 
-    WHERE c.global_buyer_id = l.merchant_id OR c.phone_hash IS NOT NULL 
+    SELECT c.verified_profile FROM customers c
+    JOIN customer_merchant_links l
+      ON l.merchant_id = ${merchantId}::uuid AND l.customer_id = ${customerId}
+    WHERE c.phone_hash = ${phoneHash}
     LIMIT 1
   `.catch(() => []);
   const customerName = linkRows[0]?.verified_profile?.name?.split(" ")[0] || "A loyal customer";

@@ -23,9 +23,9 @@ export async function reconcilePaymentsAndDispatches(
   const cutoffIso = new Date(Date.now() - lookbackHours * 60 * 60 * 1000).toISOString();
 
   await sql`
-    INSERT INTO reconciliation_runs (id, status, started_at)
-    VALUES (${runId}::uuid, 'running', now())
-  `.catch(() => {});
+    INSERT INTO reconciliation_runs (id, kind, status, started_at)
+    VALUES (${runId}::uuid, 'payments_and_dispatches', 'running', now())
+  `.catch((err: any) => logger.warn("[ReconciliationCron] Failed to insert reconciliation_runs:", err?.message));
 
   let ordersChecked = 0;
   let mismatchesFound = 0;
@@ -106,11 +106,15 @@ export async function reconcilePaymentsAndDispatches(
         AND t.created_at >= ${cutoffIso}::timestamptz
         AND NOT EXISTS (
           SELECT 1 FROM ledger_postings lp
+          JOIN ledger_accounts la ON la.id = lp.account_id
           WHERE lp.order_id = t.order_id
-            AND (lp.account_id LIKE 'CUSTOMER_ESCROW%' OR lp.account_id LIKE 'escrow_liability:%')
+            AND la.account_type = 'CUSTOMER_ESCROW'
         )
       GROUP BY t.order_id
-    `.catch(() => []);
+    `.catch((err: any) => {
+      logger.warn("[ReconciliationCron] confirmedWithoutLedger query failed:", err?.message);
+      return [];
+    });
 
     for (const row of confirmedWithoutLedger) {
       mismatchesFound++;
@@ -152,9 +156,9 @@ export async function reconcilePaymentsAndDispatches(
           checked_count = ${ordersChecked},
           mismatch_count = ${mismatchesFound},
           completed_at = now(),
-          summary = ${jsonb({ ordersChecked, mismatchesFound, flaggedNeedsReview })}
+          details = ${jsonb({ ordersChecked, mismatchesFound, flaggedNeedsReview })}
       WHERE id = ${runId}::uuid
-    `.catch(() => {});
+    `.catch((err: any) => logger.warn("[ReconciliationCron] Failed to complete reconciliation_runs:", err?.message));
 
     logger.info(
       `[ReconciliationCron] Run ${runId} finished: checked=${ordersChecked}, mismatches=${mismatchesFound}, flagged=${flaggedNeedsReview}`,
@@ -165,7 +169,7 @@ export async function reconcilePaymentsAndDispatches(
     await sql`
       UPDATE reconciliation_runs
       SET status = 'failed',
-          summary = ${jsonb({ error: err?.message || String(err) })},
+          details = ${jsonb({ error: err?.message || String(err) })},
           completed_at = now()
       WHERE id = ${runId}::uuid
     `.catch(() => {});

@@ -440,7 +440,7 @@ export default function LoginScreen() {
                 accountName: businessName.trim() || `${firstName.trim()} ${lastName.trim()}`.trim(),
               }
             : undefined,
-          firstProduct: firstProdName.trim() && Number(firstProdPrice) > 0
+          firstProduct: firstProdName.trim() && Number(firstProdPrice.replace(/\D/g, '')) > 0
             ? {
                 name: firstProdName.trim(),
                 price: Number(firstProdPrice.replace(/\D/g, '')),
@@ -1577,7 +1577,7 @@ export default function LoginScreen() {
                     { label: 'Bank Alert', amount: accountNumber ? `${bankName} ••${accountNumber.slice(-4)}` : 'Set later' },
                     { label: 'WhatsApp Line', amount: waLinked ? 'Linked' : 'Ready to link' },
                     ...(firstProdName
-                      ? [{ label: `${firstProdName} ×${firstProdStock}`, amount: Number(firstProdPrice || 0), isCurrency: true }]
+                      ? [{ label: `${firstProdName} ×${firstProdStock}`, amount: Number(firstProdPrice.replace(/\D/g, '') || 0), isCurrency: true }]
                       : []),
                   ]}
                   totalLabel="Status"

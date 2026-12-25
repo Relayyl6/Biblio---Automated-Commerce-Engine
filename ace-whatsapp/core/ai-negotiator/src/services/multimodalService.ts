@@ -248,7 +248,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
                 orderState: { status: "no_order" as const },
               };
 
-              const agentReply = await runBiblioAgentTurn(turn, "in_app");
+              const agentReply = await runBiblioAgentTurn(turn, "in_app", undefined, { sessionId });
 
               return {
                 ok: true,
@@ -491,8 +491,9 @@ export async function processImageMultimodal(
 
   const agentReply = await runBiblioAgentTurn(turn, "in_app");
   return {
-    ok: true,
-    analysis: `${attachmentType} registered and saved.`,
+    ok: false,
+    error: "Image analysis unavailable right now. Text note was passed to Biblio.",
+    analysis: `${attachmentType} could not be visually analyzed.`,
     reply: agentReply,
     engineUsed: "fallback",
   };

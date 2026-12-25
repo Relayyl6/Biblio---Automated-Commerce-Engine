@@ -45,14 +45,6 @@ export async function ensureSessionsAndMemorySchema(): Promise<void> {
       ON merchant_agent_sessions (merchant_id, is_pinned DESC, last_message_at DESC)
     `;
     await sql`
-      ALTER TABLE merchant_agent_transcripts
-      ADD COLUMN IF NOT EXISTS session_id UUID
-    `;
-    await sql`
-      CREATE INDEX IF NOT EXISTS idx_agent_transcripts_merchant_session
-      ON merchant_agent_transcripts (merchant_id, session_id, created_at DESC)
-    `;
-    await sql`
       CREATE TABLE IF NOT EXISTS merchant_memories (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         merchant_id UUID NOT NULL,
@@ -68,6 +60,18 @@ export async function ensureSessionsAndMemorySchema(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_merchant_memories_merchant
       ON merchant_memories (merchant_id, confidence DESC, updated_at DESC)
     `;
+    try {
+      await sql`
+        ALTER TABLE merchant_agent_transcripts
+        ADD COLUMN IF NOT EXISTS session_id UUID
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_agent_transcripts_merchant_session
+        ON merchant_agent_transcripts (merchant_id, session_id, created_at DESC)
+      `;
+    } catch (altErr: any) {
+      logger.warn("[MerchantMemory] Transcript session_id alter skipped:", altErr?.message || altErr);
+    }
     memorySchemaReady = true;
   } catch (err: any) {
     logger.warn("[MerchantMemory] Schema bootstrap warning:", err?.message || err);
@@ -101,7 +105,7 @@ export function formatMemoriesForPrompt(memories: MerchantMemory[]): string {
   return `LONG-TERM SHARED MEMORY (central knowledge learned across all chat sessions — apply naturally when relevant, never recite robotically):\n${lines.join("\n")}`;
 }
 
-// Strict JSON schema with NO optional keys (required by Groq strict response_format)
+// Strict JSON schema with NO optional keys or min/max keywords (Groq strict response_format compatibility; bounds enforced in JS)
 const MemoryExtractionSchema = z.object({
   shouldStore: z.boolean(),
   items: z.array(
@@ -114,10 +118,10 @@ const MemoryExtractionSchema = z.object({
         "schedule",
         "store_fact",
       ]),
-      fact: z.string().min(6).max(200),
-      confidence: z.number().min(0.5).max(1),
+      fact: z.string(),
+      confidence: z.number(),
     })
-  ).max(3),
+  ),
 });
 
 const TRIVIAL_MESSAGE_RE = /^(hi|hello|hey|ok|okay|thanks|thank you|cool|yes|no|yo|good morning|good afternoon|good evening|how far|wetin dey|test|testing)[\s!.?]*$/i;

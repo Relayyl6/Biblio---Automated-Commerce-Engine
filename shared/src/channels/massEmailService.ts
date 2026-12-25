@@ -278,7 +278,7 @@ export async function dispatchEmailCampaignBatch(campaignId: string, maxBatch = 
            EXISTS (SELECT 1 FROM lead_unsubscribes u WHERE LOWER(u.email) = LOWER(m.support_email)) AS is_unsubscribed,
            EXISTS (
              SELECT 1 FROM consent_records c
-             WHERE c.merchant_id = m.id AND c.consent_type IN ('marketing_email', 'email_marketing') AND c.accepted = true
+             WHERE c.merchant_id = m.id AND c.consent_type IN ('marketing_email', 'email_marketing') AND c.granted = true
            ) AS has_marketing_consent
     FROM merchants m
     WHERE m.support_email IS NOT NULL AND m.support_email <> ''

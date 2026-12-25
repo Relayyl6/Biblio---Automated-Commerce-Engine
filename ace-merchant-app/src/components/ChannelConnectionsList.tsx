@@ -597,7 +597,7 @@ export function ChannelConnectionsList({ initialOpenPairing = false, compact = f
               Email
             </Text>
             <Text style={{ color: c.textSecondary }} className="text-[13px] mt-0.5" numberOfLines={1}>
-              {emailConnected ? merchantConfig.support_email : 'Catch customer quotes & enquiries in your inbox'}
+              {emailConnected ? (emailChannel?.accountLabel || merchantConfig?.support_email || 'Connected') : 'Catch customer quotes & enquiries in your inbox'}
             </Text>
           </View>
           <View className="flex-row items-center mr-1.5">

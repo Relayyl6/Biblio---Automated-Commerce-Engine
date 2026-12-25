@@ -12,8 +12,8 @@ export interface CalendarEvent {
 
 // Load tokens from merchant_integrations table
 async function loadGoogleTokens(merchantId: string) {
-  const rows = await sql<{ access_token: string; refresh_token: string; token_expires_at: Date }[]>`
-    SELECT access_token, refresh_token, token_expires_at
+  const rows = await sql<{ access_token: string; refresh_token: string; expires_at: Date }[]>`
+    SELECT access_token, refresh_token, expires_at
     FROM merchant_integrations
     WHERE merchant_id = ${merchantId} AND provider = 'google_calendar'
   `;
@@ -55,12 +55,12 @@ export async function refreshGoogleTokens(merchantId: string): Promise<string | 
 
     const data = await response.json() as any;
     const newAccessToken = data.access_token;
-    const expiresIn = data.expires_in; // in seconds
+    const expiresIn = Number(data.expires_in) || 3600; // in seconds
     const expiresAt = new Date(Date.now() + expiresIn * 1000);
 
     await sql`
       UPDATE merchant_integrations
-      SET access_token = ${newAccessToken}, token_expires_at = ${expiresAt}
+      SET access_token = ${newAccessToken}, expires_at = ${expiresAt}
       WHERE merchant_id = ${merchantId} AND provider = 'google_calendar'
     `;
 

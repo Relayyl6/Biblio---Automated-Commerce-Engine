@@ -40,7 +40,13 @@ export async function storeRawWebhookInbox(
       ${status},
       ${input.signatureValid ? null : 'signature_verification_failed'}
     )
-    ON CONFLICT (provider, provider_event_id) DO NOTHING
+    ON CONFLICT (provider, provider_event_id) DO UPDATE
+      SET signature_valid = EXCLUDED.signature_valid,
+          raw_body = EXCLUDED.raw_body,
+          headers = EXCLUDED.headers,
+          status = EXCLUDED.status,
+          error_message = EXCLUDED.error_message
+      WHERE webhook_inbox.signature_valid = false AND EXCLUDED.signature_valid = true
     RETURNING id
   `;
 

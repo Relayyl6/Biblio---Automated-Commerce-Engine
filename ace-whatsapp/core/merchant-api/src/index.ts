@@ -496,16 +496,16 @@ app.get("/telemetry/dashboard", async (req, reply) => {
 
     // Calculate real AOCR
     const totalTraces = outcomeRows.reduce((acc, r) => acc + Number(r.count), 0);
-    const wonTraces = outcomeRows.filter(r => ['won', 'order_placed', 'paid', 'success'].includes(r.outcome.toLowerCase()))
+    const wonTraces = outcomeRows.filter(r => ['won', 'order_placed', 'paid', 'success'].includes(String(r.outcome || '').toLowerCase()))
                                  .reduce((acc, r) => acc + Number(r.count), 0);
     const aocrRate = totalTraces > 0 ? Math.round((wonTraces / totalTraces) * 100) : 100;
 
-    // Real autonomy debt
+    // Real autonomy debt (positive dropPct = fewer interventions than prior period)
     const curInterventions = Number(escalationRows[0]?.count ?? 0);
     const prevInterventions = Number(prevEscalationRows[0]?.count ?? 0);
-    const dropPct = prevInterventions > 0 
-      ? Math.max(0, Math.round(((curInterventions - prevInterventions) / prevInterventions) * 100))
-      : (curInterventions > 0 ? 100 : 0);
+    const dropPct = prevInterventions > 0
+      ? Math.max(0, Math.round(((prevInterventions - curInterventions) / prevInterventions) * 100))
+      : 0;
 
     const autonomy_debt = {
       interventions: curInterventions,
@@ -646,21 +646,41 @@ app.get("/merchants/:id/customers", async (req, reply) => {
   const { id } = req.params as { id: string };
   try {
     const rows = await sql`
+      WITH tx_agg AS (
+        SELECT
+          customer_id,
+          COUNT(*)::int AS total_orders,
+          COALESCE(SUM(amount), 0)::float AS ltv,
+          MAX(created_at) AS last_order_date
+        FROM transactions
+        WHERE merchant_id = ${id}::uuid
+        GROUP BY customer_id
+      ),
+      msg_agg AS (
+        SELECT
+          customer_id,
+          COUNT(*)::int AS message_count,
+          MAX(created_at) AS last_message_at,
+          MAX(content) FILTER (WHERE source = 'customer') AS last_customer_message
+        FROM conversation_messages
+        WHERE merchant_id = ${id}::uuid
+        GROUP BY customer_id
+      )
       SELECT
-        c.customer_id as phone,
-        MAX(c.created_at) as linked_at,
-        COUNT(DISTINCT t.id)::int as total_orders,
-        COALESCE(SUM(t.amount), 0)::float as ltv,
-        MAX(t.created_at) as last_order_date,
-        COUNT(DISTINCT cm.id)::int as message_count,
-        MAX(cm.created_at) as last_message_at,
-        MAX(cm.content) FILTER (WHERE cm.source = 'customer') as last_customer_message
+        c.customer_id AS phone,
+        MAX(c.created_at) AS linked_at,
+        COALESCE(MAX(t.total_orders), 0)::int AS total_orders,
+        COALESCE(MAX(t.ltv), 0)::float AS ltv,
+        MAX(t.last_order_date) AS last_order_date,
+        COALESCE(MAX(cm.message_count), 0)::int AS message_count,
+        MAX(cm.last_message_at) AS last_message_at,
+        MAX(cm.last_customer_message) AS last_customer_message
       FROM customer_merchant_links c
-      LEFT JOIN transactions t ON c.customer_id = t.customer_id AND c.merchant_id = t.merchant_id
-      LEFT JOIN conversation_messages cm ON c.customer_id = cm.customer_id AND c.merchant_id = cm.merchant_id
+      LEFT JOIN tx_agg t ON c.customer_id = t.customer_id
+      LEFT JOIN msg_agg cm ON c.customer_id = cm.customer_id
       WHERE c.merchant_id = ${id}::uuid
       GROUP BY c.customer_id
-      ORDER BY COALESCE(SUM(t.amount), 0) DESC, MAX(cm.created_at) DESC NULLS LAST
+      ORDER BY COALESCE(MAX(t.ltv), 0) DESC, MAX(cm.last_message_at) DESC NULLS LAST
       LIMIT 100
     `;
 
@@ -3938,12 +3958,12 @@ app.get("/merchants/:id/vendor-presence-status", async (req, reply) => {
 
 app.post("/merchants/:id/inbox/:cardId/execute", async (req, reply) => {
   const { id, cardId } = req.params as { id: string, cardId: string };
-  const { action } = (req.body || {}) as { action: 'approve' | 'reject' | 'snooze' };
+  const { action } = (req.body || {}) as { action: 'approve' | 'reject' | 'snooze' | 'unsnooze' };
 
-  if (!action || !['approve', 'reject', 'snooze'].includes(action)) {
+  if (!action || !['approve', 'reject', 'snooze', 'unsnooze'].includes(action)) {
     return reply.code(400).send({
       error: "Bad Request",
-      message: "action must be one of 'approve', 'reject', 'snooze'",
+      message: "action must be one of 'approve', 'reject', 'snooze', 'unsnooze'",
       code: "INVALID_ACTION"
     });
   }
@@ -3956,66 +3976,78 @@ app.post("/merchants/:id/inbox/:cardId/execute", async (req, reply) => {
     });
   }
 
-  if (cardId.startsWith('d_')) {
-    const dbId = cardId.replace('d_', '');
-    if (!isUuid(dbId)) {
-      return reply.code(400).send({
-        error: "Bad Request",
-        message: "Invalid cardId: dispatch draft ID must be a valid UUID",
-        code: "INVALID_UUID"
-      });
-    }
+  const dbIdRaw = cardId.slice(2);
+  if (!isUuid(dbIdRaw)) {
+    return reply.code(400).send({
+      error: "Bad Request",
+      message: "Invalid cardId: draft ID must be a valid UUID",
+      code: "INVALID_UUID"
+    });
   }
   
-  const targetStatus = action === 'approve' ? 'approved' : action === 'snooze' ? 'snoozed' : 'rejected';
+  const targetStatus =
+    action === 'approve' ? 'approved' :
+    action === 'snooze' ? 'snoozed' :
+    action === 'unsnooze' ? 'pending' :
+    'rejected';
 
   try {
     if (cardId.startsWith('w_')) {
-      const dbId = cardId.replace('w_', '');
+      const dbId = dbIdRaw;
       if (action === 'approve') {
         try {
           const { RetentionApprovalGate } = await import('../../retention-engine/src/gate.js');
           const retentionGate = new RetentionApprovalGate();
           await retentionGate.approveAndSend(dbId, id);
         } catch (_) {}
-        await sql`UPDATE winback_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid`;
+        const updated = await sql`UPDATE winback_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       } else if (action === 'reject') {
         try {
           const { RetentionApprovalGate } = await import('../../retention-engine/src/gate.js');
           const retentionGate = new RetentionApprovalGate();
           await retentionGate.reject(dbId, id);
         } catch (_) {}
-        await sql`UPDATE winback_drafts SET status = 'rejected', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid`;
+        const updated = await sql`UPDATE winback_drafts SET status = 'rejected', updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       } else {
-        await sql`UPDATE winback_drafts SET status = ${targetStatus}, updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid`;
+        const updated = await sql`UPDATE winback_drafts SET status = ${targetStatus}, updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       }
     } else if (cardId.startsWith('r_')) {
-      const dbId = cardId.replace('r_', '');
+      const dbId = dbIdRaw;
       if (action === 'approve') {
         try {
           const { ApprovalGate: SupplierGate } = await import('../../supplier-integration/src/gate.js');
           const supplierGate = new SupplierGate();
           await supplierGate.approveAndSend(dbId, id);
         } catch (_) {}
-        await sql`UPDATE restock_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid`;
+        const updated = await sql`UPDATE restock_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       } else if (action === 'reject') {
         try {
           const { ApprovalGate: SupplierGate } = await import('../../supplier-integration/src/gate.js');
           const supplierGate = new SupplierGate();
           await supplierGate.reject(dbId, id);
         } catch (_) {}
-        await sql`UPDATE restock_drafts SET status = 'rejected', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid`;
+        const updated = await sql`UPDATE restock_drafts SET status = 'rejected', updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       } else {
-        await sql`UPDATE restock_drafts SET status = ${targetStatus}, updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid`;
+        const updated = await sql`UPDATE restock_drafts SET status = ${targetStatus}, updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid RETURNING id`;
+        if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       }
     } else if (cardId.startsWith('d_')) {
-      const dbId = cardId.replace('d_', '');
-      await sql`UPDATE dispatch_drafts SET status = ${targetStatus}, updated_at = NOW() WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid`;
+      const dbId = dbIdRaw;
+      const updated = await sql<{ order_id: string | null }[]>`
+        UPDATE dispatch_drafts
+        SET status = ${targetStatus}, updated_at = NOW()
+        WHERE id = ${dbId}::uuid AND merchant_id = ${id}::uuid
+        RETURNING order_id
+      `;
+      if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
       
       if (action === 'approve') {
-        const orderRows = await sql`SELECT order_id FROM dispatch_drafts WHERE id = ${dbId}::uuid`;
-        const orderId = orderRows[0]?.order_id;
-        
+        const orderId = updated[0]?.order_id;
         if (orderId) {
           const payloadObj = {
             orderId,
@@ -4502,15 +4534,7 @@ app.post('/auth/merchant/login', { config: { rateLimit: { max: 5, timeWindow: '5
     await Promise.all([
       redis.set(`otp:email:${cleanEmail}`, hashOtpCode(cleanEmail, code), "EX", OTP_TTL_SECONDS),
       redis.del(`otp:attempts:email:${cleanEmail}`),
-      ...(cleanPhone
-        ? buildPhoneOtpKeys(cleanPhone).flatMap((k) => {
-            const idPart = k.replace(/^otp:phone:/, '');
-            return [
-              redis.set(k, hashOtpCode(idPart, code), "EX", OTP_TTL_SECONDS),
-              redis.del(`otp:attempts:phone:${idPart}`),
-            ];
-          })
-        : []),
+      // Security: never bind an email-dispatched OTP under phone keys (prevents cross-account phone takeover)
     ]);
 
     const emailResult = await dispatchConfirmationEmail(cleanEmail, code, app.log);
@@ -4754,8 +4778,10 @@ We will notify you the moment your WhatsApp store autopilot engine is ready for 
     });
     log?.info({ email: entry.email }, '[Waitlist-Email] Subscriber VIP pass delivered via Nodemailer');
   } catch (err: any) {
+    log?.warn({ err: err.message }, '[Waitlist-Email] Failed to deliver subscriber pass email');
+  }
 
-  // 3. SMS VIP Ticket & Access Confirmation via Africa's Talking
+  // 3. SMS VIP Ticket & Access Confirmation (runs regardless of email outcome)
   if (entry.phone) {
     try {
       const rawDigits = entry.phone.replace(/\D/g, "");
@@ -4792,8 +4818,6 @@ We will notify you the moment your WhatsApp store autopilot engine is ready for 
     } catch (smsErr: any) {
       log?.warn({ err: smsErr.message }, "[Waitlist-SMS] Africa's Talking SMS failed to send");
     }
-  }
-    log?.warn({ err: err.message }, '[Waitlist-Email] Failed to deliver subscriber pass email');
   }
 }
 
@@ -7630,23 +7654,25 @@ app.get("/public/unsubscribe", async (req, reply) => {
 });
 
 app.post("/auth/clerk/exchange", { config: { rateLimit: { max: 15, timeWindow: "5 minutes" } } }, async (req, reply) => {
-  const { clerkToken, email, phone } = (req.body || {}) as { clerkToken?: string; email?: string; phone?: string };
+  const { clerkToken } = (req.body || {}) as { clerkToken?: string };
   if (!clerkToken) return reply.code(400).send({ error: "clerkToken required" });
   const verified = await authEngine.verifyToken(clerkToken).catch(() => null);
   if (!verified?.sub) return reply.code(401).send({ error: "Invalid Clerk session token" });
 
-  const cleanEmail = email?.trim().toLowerCase() || "";
-  const cleanPhone = phone?.replace(/\D/g, "") || "";
+  // Security: NEVER trust unverified client-supplied email/phone for account lookup.
+  // Only accept Clerk's verified sub (or verified JWT email claim if present).
+  const verifiedEmail = typeof (verified as any).email === "string" ? String((verified as any).email).trim().toLowerCase() : "";
+  const clerkSub = String(verified.sub);
   let [merchant] = await sql<any[]>`
     SELECT id, name, subscription_tier FROM merchants
-    WHERE (${cleanEmail} <> '' AND LOWER(support_email) = ${cleanEmail})
-       OR (${cleanPhone} <> '' AND (phone_number_id = ${cleanPhone} OR contact_phone = ${cleanPhone}))
+    WHERE id::text = ${clerkSub}
+       OR (${verifiedEmail} <> '' AND LOWER(support_email) = ${verifiedEmail} AND email_verified = true)
     LIMIT 1
   `.catch(() => []);
 
   if (!merchant) {
     return reply.code(404).send({
-      error: "No Biblo merchant profile matched this Clerk identity yet",
+      error: "No verified Biblo merchant profile matched this Clerk identity yet",
       code: "MERCHANT_NOT_LINKED",
       clerkUserId: verified.sub,
     });

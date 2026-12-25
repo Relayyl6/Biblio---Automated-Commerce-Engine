@@ -1567,7 +1567,7 @@ async function checkAvailability(merchantId: string, dateStr: string, durationMi
     let durMins = durationMinutes || 30;
 
     if (!durationMinutes && serviceId) {
-      const srv = await sql<{duration_minutes: number}[]>`SELECT duration_minutes FROM services WHERE id = ${serviceId} LIMIT 1`;
+      const srv = await sql<{duration_minutes: number}[]>`SELECT duration_minutes FROM services WHERE id = ${serviceId} AND merchant_id = ${merchantId} LIMIT 1`;
       if (srv.length) durMins = srv[0].duration_minutes;
     }
 
@@ -1636,9 +1636,9 @@ async function bookAppointment(merchantId: string, customerId: string, serviceId
     const { redis } = await import("@ace/shared/clients");
     const crypto = await import("crypto");
     
-    // 1. Fetch service details
+    // 1. Fetch service details (strictly scoped to merchant)
     const srv = await sql<{name: string; duration_minutes: number; price: number}[]>`
-      SELECT name, duration_minutes, price FROM services WHERE id = ${serviceId} LIMIT 1
+      SELECT name, duration_minutes, price FROM services WHERE id = ${serviceId} AND merchant_id = ${merchantId} LIMIT 1
     `;
     if (!srv.length) return { ok: false, error: "Service not found." };
     const serviceName = srv[0].name;

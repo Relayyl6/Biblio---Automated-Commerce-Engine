@@ -414,10 +414,16 @@ export function CustomerLeadsView({
                   <Pressable
                     onPress={async () => {
                       if (!selectedLeadId) return;
-                      const res = await draftReplyMutation.mutateAsync({ leadId: selectedLeadId });
-                      if (res.drafts[0]) {
-                        setReplySubject(res.drafts[0].subject);
-                        setReplyBody(res.drafts[0].body);
+                      try {
+                        const res = await draftReplyMutation.mutateAsync({ leadId: selectedLeadId });
+                        if (Array.isArray(res?.drafts) && res.drafts[0]) {
+                          setReplySubject(res.drafts[0].subject);
+                          setReplyBody(res.drafts[0].body);
+                        } else {
+                          alert.info('No Drafts Returned', 'Try writing your reply directly or tap Draft again.');
+                        }
+                      } catch (e: any) {
+                        alert.error('Draft Failed', e?.response?.data?.error || e?.message || 'Could not draft a reply right now.');
                       }
                     }}
                     style={{ backgroundColor: c.accentSoft }}

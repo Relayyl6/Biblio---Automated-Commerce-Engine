@@ -98,8 +98,8 @@ export async function routeOtpDelivery(req: OtpDispatchRequest): Promise<OtpDisp
     }
   }
 
-  // 2. Email OTP (₦0 within free tier)
-  if (req.email && req.sendEmailFn && (req.preferredChannel === "email" || !req.phone)) {
+  // 2. Email OTP (₦0 within free tier) — prefer over paid SMS unless SMS explicitly requested
+  if (req.email && req.sendEmailFn && req.preferredChannel !== "sms") {
     const emailRes = await req.sendEmailFn(req.email, req.code);
     if (emailRes.sent) {
       return {

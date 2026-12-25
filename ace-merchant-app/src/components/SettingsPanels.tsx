@@ -538,7 +538,7 @@ export function LedgerWebhooksPanel({ onSave }: { onSave: () => void }) {
         helper="Exact name registered with your bank."
       />
 
-      <PanelSaveButton onPress={handleSave} isLoading={updateBankAccount.isPending} label="Save Provider & Bank Account" />
+      <PanelSaveButton onPress={handleSave} isLoading={updateBankAccount.isPending || updateConfig.isPending} label="Save Provider & Bank Account" />
     </ScrollView>
   );
 }
@@ -1325,6 +1325,8 @@ const UPGRADE_TARGETS: Record<MerchantTier, MerchantTier | null> = {
 /** Panel content for "Subscription & Features" — full entitlement matrix + passive upgrade CTA. */
 export function PlanPanel({ onSave }: { onSave: () => void }) {
   const c = useThemeColors();
+  const { colorScheme } = useColorScheme();
+  const isDark = colorScheme === 'dark';
   const alert = useAlert();
   const { data: featuresData, isLoading } = useMerchantFeatures();
   const updateTier = useUpdateSubscriptionTier();
@@ -1365,7 +1367,7 @@ export function PlanPanel({ onSave }: { onSave: () => void }) {
     <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
       {/* ── Current plan badge ── */}
       <View
-        style={{ backgroundColor: meta.softColor, borderColor: meta.color + '40' }}
+        style={{ backgroundColor: isDark ? `${meta.color}22` : meta.softColor, borderColor: meta.color + '45' }}
         className="flex-row items-center justify-between p-4 rounded-2xl border mb-5"
       >
         <View className="flex-row items-center">
@@ -1483,7 +1485,7 @@ export function VoiceCallSettingsPanel({ onSave }: { onSave: () => void }) {
 
   const [previewPurpose, setPreviewPurpose] = useState<'order_confirmation' | 'payment_reminder' | 'delivery_coordination'>('order_confirmation');
   const [previewScript, setPreviewScript] = useState<string>('');
-  const [testPhone, setTestPhone] = useState('09064982841');
+  const [testPhone, setTestPhone] = useState('');
   const [simulating, setSimulating] = useState(false);
 
   useEffect(() => {

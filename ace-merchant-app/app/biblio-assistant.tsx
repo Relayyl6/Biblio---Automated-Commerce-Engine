@@ -899,9 +899,14 @@ export default function BiblioAssistantScreen() {
   ) => {
     safeHaptics.impact();
     if (action === 'draft_for_me') {
-      setInputText(`Regarding your inquiry on "${draftText || 'item'}", it is available at YEMUEL Gadgets.`);
+      const storeLabel = currentConfig?.name || 'our store';
+      setInputText(`Regarding your inquiry on "${draftText || 'item'}", it is available at ${storeLabel}.`);
     }
-    await resolveQuarantineMutation.mutateAsync({ quarantineId, action, draftText });
+    try {
+      await resolveQuarantineMutation.mutateAsync({ quarantineId, action, draftText });
+    } catch (e: any) {
+      Alert.alert('Action Failed', e?.message || 'Could not update this chat right now.');
+    }
   };
 
   // Helper to parse product catalog message
@@ -1049,7 +1054,7 @@ export default function BiblioAssistantScreen() {
   const accNumRaw = bankDetails?.accountNumber || currentConfig.bank_account_number || '';
   const accNumStr = String(accNumRaw).trim();
   const accDisplay = accNumStr ? `•••• ${accNumStr.slice(-4)}` : 'Not linked';
-  const bankDisplay = bankName !== 'Bank' ? bankName : 'Palmpay';
+  const bankDisplay = bankName !== 'Bank' ? bankName : 'Bank not linked';
   const nameDisplay = bankDetails?.accountName ? ` • ${bankDetails.accountName}` : '';
 
   const formatSeconds = (sec: number) => {
