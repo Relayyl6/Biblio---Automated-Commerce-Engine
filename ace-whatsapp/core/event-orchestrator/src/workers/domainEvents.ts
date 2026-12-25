@@ -1,5 +1,5 @@
 import { logger } from "@ace/shared/logger.js";
-import { redis } from "@ace/shared/clients.js";
+import { redis, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients.js";
 import { handleWebhookFanning } from "../flows/webhookDispatcher.js";
 
 export async function setupDomainEventsWorker() {
@@ -14,7 +14,7 @@ export async function setupDomainEventsWorker() {
     // Pass every domain event to webhook dispatcher
     await handleWebhookFanning(eventName, payload);
     
-  }, { connection: { ...redis.options, maxRetriesPerRequest: null } });
+  }, { connection: { ...redis.options, maxRetriesPerRequest: null }, ...BULLMQ_LOW_CHURN_OPTS });
 
   worker.on("failed", (job: any, err: any) => logger.error(`[DomainEventsWorker] Job ${job?.id} failed:`, err));
   worker.on("error", (err: any) => logger.error(`[DomainEventsWorker] Redis error:`, err));

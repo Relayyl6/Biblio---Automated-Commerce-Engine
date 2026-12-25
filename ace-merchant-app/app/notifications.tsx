@@ -362,15 +362,26 @@ export default function NotificationsScreen() {
   const { data: merchantData } = useMerchantConfig();
   const updateConfigMutation = useUpdateMerchantConfig();
 
-  // Load existing notification preferences from merchant settings if present
+  // Load ALL persisted notification preferences from merchant settings
   useEffect(() => {
     if (merchantData?.notification_preferences) {
       const p = merchantData.notification_preferences;
+      if (typeof p.allEnabled === 'boolean') setAllEnabled(p.allEnabled);
       if (typeof p.pushEnabled === 'boolean') setPushEnabled(p.pushEnabled);
       if (typeof p.whatsappEnabled === 'boolean') setWhatsappEnabled(p.whatsappEnabled);
       if (p.emailFrequency) setEmailFrequency(p.emailFrequency);
+      if (typeof p.quietHoursEnabled === 'boolean') setQuietHoursEnabled(p.quietHoursEnabled);
+      if (typeof p.quietStart === 'string') setQuietStart(p.quietStart);
+      if (typeof p.quietEnd === 'string') setQuietEnd(p.quietEnd);
       if (typeof p.notifyOrders === 'boolean') setNotifyOrders(p.notifyOrders);
       if (typeof p.notifyPaymentFailures === 'boolean') setNotifyPaymentFailures(p.notifyPaymentFailures);
+      if (typeof p.notifyApprovals === 'boolean') setNotifyApprovals(p.notifyApprovals);
+      if (typeof p.notifyLowConfidence === 'boolean') setNotifyLowConfidence(p.notifyLowConfidence);
+      if (typeof p.notifyRestocks === 'boolean') setNotifyRestocks(p.notifyRestocks);
+      if (typeof p.notifyRestockConfirmed === 'boolean') setNotifyRestockConfirmed(p.notifyRestockConfirmed);
+      if (typeof p.notifyNewDevice === 'boolean') setNotifyNewDevice(p.notifyNewDevice);
+      if (typeof p.notifyPasswordChange === 'boolean') setNotifyPasswordChange(p.notifyPasswordChange);
+      if (typeof p.notifyMarketing === 'boolean') setNotifyMarketing(p.notifyMarketing);
     }
   }, [merchantData]);
 
@@ -378,13 +389,22 @@ export default function NotificationsScreen() {
   const syncSettings = (updatedPrefs: Record<string, any>) => {
     updateConfigMutation.mutate({
       notification_preferences: {
+        allEnabled,
         pushEnabled,
         whatsappEnabled,
         emailFrequency,
+        quietHoursEnabled,
+        quietStart,
+        quietEnd,
         notifyOrders,
         notifyPaymentFailures,
         notifyApprovals,
         notifyLowConfidence,
+        notifyRestocks,
+        notifyRestockConfirmed,
+        notifyNewDevice,
+        notifyPasswordChange,
+        notifyMarketing,
         ...updatedPrefs,
       },
     });
@@ -503,7 +523,7 @@ export default function NotificationsScreen() {
           </View>
           <Switch
             value={allEnabled}
-            onValueChange={setAllEnabled}
+            onValueChange={(v) => { setAllEnabled(v); syncSettings({ allEnabled: v }); }}
             trackColor={{ false: c.surfaceAlt, true: c.accentSoft }}
             thumbColor={allEnabled ? c.accent : c.textTertiary}
           />
@@ -516,7 +536,7 @@ export default function NotificationsScreen() {
             title="Push Notifications"
             subtitle="Receive alerts directly on your device."
             value={pushEnabled}
-            onValueChange={setPushEnabled}
+            onValueChange={(v) => { setPushEnabled(v); syncSettings({ pushEnabled: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -526,7 +546,7 @@ export default function NotificationsScreen() {
             title="WhatsApp Alerts"
             subtitle="Get urgent alerts on WhatsApp, same place your customers message you."
             value={whatsappEnabled}
-            onValueChange={setWhatsappEnabled}
+            onValueChange={(v) => { setWhatsappEnabled(v); syncSettings({ whatsappEnabled: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -543,7 +563,7 @@ export default function NotificationsScreen() {
                 </Text>
               </View>
             </View>
-            <SegmentedControl value={emailFrequency} onChange={setEmailFrequency} disabled={disabled} c={c} />
+            <SegmentedControl value={emailFrequency} onChange={(v) => { setEmailFrequency(v); syncSettings({ emailFrequency: v }); }} disabled={disabled} c={c} />
           </View>
 
           <Pressable
@@ -564,7 +584,7 @@ export default function NotificationsScreen() {
             title="Do Not Disturb"
             subtitle="Pause non-urgent alerts during these hours. Order and security alerts still come through."
             value={quietHoursEnabled}
-            onValueChange={setQuietHoursEnabled}
+            onValueChange={(v) => { setQuietHoursEnabled(v); syncSettings({ quietHoursEnabled: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -592,7 +612,7 @@ export default function NotificationsScreen() {
             title="New Orders"
             subtitle="Alert when a customer successfully pays."
             value={notifyOrders}
-            onValueChange={setNotifyOrders}
+            onValueChange={(v) => { setNotifyOrders(v); syncSettings({ notifyOrders: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -602,7 +622,7 @@ export default function NotificationsScreen() {
             title="Payment Failures"
             subtitle="Alert when a customer's payment doesn't go through."
             value={notifyPaymentFailures}
-            onValueChange={setNotifyPaymentFailures}
+            onValueChange={(v) => { setNotifyPaymentFailures(v); syncSettings({ notifyPaymentFailures: v }); }}
             disabled={disabled}
             last
             c={c}
@@ -617,7 +637,7 @@ export default function NotificationsScreen() {
             title="Inbox Approvals"
             subtitle="Alert when the AI drafts a response needing your review."
             value={notifyApprovals}
-            onValueChange={setNotifyApprovals}
+            onValueChange={(v) => { setNotifyApprovals(v); syncSettings({ notifyApprovals: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -626,7 +646,7 @@ export default function NotificationsScreen() {
             title="Low-Confidence Flags"
             subtitle="Alert when the AI isn't sure how to respond and needs you."
             value={notifyLowConfidence}
-            onValueChange={setNotifyLowConfidence}
+            onValueChange={(v) => { setNotifyLowConfidence(v); syncSettings({ notifyLowConfidence: v }); }}
             disabled={disabled}
             last
             c={c}
@@ -640,7 +660,7 @@ export default function NotificationsScreen() {
             title="Low Stock Warnings"
             subtitle="Alert when an item is nearing depletion."
             value={notifyRestocks}
-            onValueChange={setNotifyRestocks}
+            onValueChange={(v) => { setNotifyRestocks(v); syncSettings({ notifyRestocks: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -649,7 +669,7 @@ export default function NotificationsScreen() {
             title="Restock Confirmations"
             subtitle="Alert once a supplier restock has been logged."
             value={notifyRestockConfirmed}
-            onValueChange={setNotifyRestockConfirmed}
+            onValueChange={(v) => { setNotifyRestockConfirmed(v); syncSettings({ notifyRestockConfirmed: v }); }}
             disabled={disabled}
             last
             c={c}
@@ -663,7 +683,7 @@ export default function NotificationsScreen() {
             title="New Device Login"
             subtitle="Alert when your account is signed in from a new device."
             value={notifyNewDevice}
-            onValueChange={setNotifyNewDevice}
+            onValueChange={(v) => { setNotifyNewDevice(v); syncSettings({ notifyNewDevice: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -672,7 +692,7 @@ export default function NotificationsScreen() {
             title="Password Changes"
             subtitle="Alert whenever your password is changed."
             value={notifyPasswordChange}
-            onValueChange={setNotifyPasswordChange}
+            onValueChange={(v) => { setNotifyPasswordChange(v); syncSettings({ notifyPasswordChange: v }); }}
             disabled={disabled}
             last
             c={c}
@@ -686,7 +706,7 @@ export default function NotificationsScreen() {
             title="Marketing & Updates"
             subtitle="News about Biblo updates."
             value={notifyMarketing}
-            onValueChange={setNotifyMarketing}
+            onValueChange={(v) => { setNotifyMarketing(v); syncSettings({ notifyMarketing: v }); }}
             disabled={disabled}
             last
             c={c}

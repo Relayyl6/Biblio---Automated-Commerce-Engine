@@ -17,7 +17,7 @@ import Fastify from "fastify";
 import rawBody from "fastify-raw-body";
 import crypto from "node:crypto";
 import { Queue, Worker } from "bullmq";
-import { sql, redis, jsonb } from "@ace/shared/clients";
+import { sql, redis, jsonb, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients";
 import { ngnBoundaryToKoboInt } from "@ace/shared/money";
 import { SharedAuthEngine } from "@ace/shared/auth";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
@@ -179,7 +179,7 @@ function ensureWebhookWorker() {
         }
       }
     },
-    { connection: { ...redis.options, maxRetriesPerRequest: null } },
+    { connection: { ...redis.options, maxRetriesPerRequest: null }, ...BULLMQ_LOW_CHURN_OPTS },
   );
   worker.on("error", (err) => app.log.error({ err }, "payment-webhooks worker error"));
 }
@@ -363,9 +363,8 @@ async function handlePayment(payment: NormalizedPayment): Promise<void> {
   }
 
   if (!lock) {
-    app.log.error({ orderId: order.orderId }, "Payment lock acquisition failed after retries — deferring to manual reconciliation");
-    await recordUnmatchedTransaction(payment);
-    return;
+    app.log.warn({ orderId: order.orderId }, "Payment lock acquisition failed after retries — throwing retryable error for BullMQ backoff");
+    throw new Error(`PAYMENT_LOCK_BUSY:${order.orderId}`);
   }
 
   try {
@@ -681,8 +680,8 @@ async function handleUnderpayment(order: MatchedOrder, payment: NormalizedPaymen
   const rows = await sql`
     SELECT SUM(amount) as sum FROM transactions WHERE order_id = ${order.orderId} AND status != 'failed'
   `;
-  const totalPaid = parseInt(rows[0]?.sum ?? "0", 10);
-  const balance = order.total - totalPaid;
+  const totalPaid = Math.round(Number(rows[0]?.sum ?? 0) * 100) / 100;
+  const balance = Math.round((order.total - totalPaid) * 100) / 100;
 
   dataIntelligence.auditLog({
     service: "payment-verification",

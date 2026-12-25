@@ -188,10 +188,11 @@ Respond ONLY with valid, raw JSON with this exact schema:
         });
 
         const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
           {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
+            signal: AbortSignal.timeout(20000),
             body: JSON.stringify({
               contents: [
                 {
@@ -202,7 +203,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
                         mimeType:
                           mimeType.includes("mp4") || mimeType.includes("m4a")
                             ? "audio/mp4"
-                            : mimeType,
+                            : mimeType.split(";")[0].trim(),
                         data: cleanBase64,
                       },
                     },
@@ -248,7 +249,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
                 orderState: { status: "no_order" as const },
               };
 
-              const agentReply = await runBiblioAgentTurn(turn, "in_app", undefined, { sessionId });
+              const agentReply = await runBiblioAgentTurn(turn, "in_app", { sessionId });
 
               return {
                 ok: true,
@@ -373,7 +374,7 @@ export async function processImageMultimodal(
     process.env.GOOGLE_AI_API_KEY ||
     "";
 
-  const cleanBase64 = imageBase64.replace(/^data:image\/[a-z0-9]+;base64,/, "");
+  const cleanBase64 = imageBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "");
 
   // Tailor prompt specifically to the distinguishable attachment type
   let systemInstruction = "";
@@ -415,10 +416,11 @@ export async function processImageMultimodal(
         logger.info(`[MultimodalService] Analyzing ${attachmentType} image via ${model}...`);
 
         const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
           {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
+            signal: AbortSignal.timeout(20000),
             body: JSON.stringify({
               contents: [
                 {

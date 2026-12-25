@@ -19,18 +19,21 @@ export async function startLogisticsStreamConsumer() {
     });
   }
 
+  const streamRedis = redis.duplicate();
+  streamRedis.on("error", (err) => logger.warn({ err: err.message }, "Stream consumer Redis notice"));
+
   let groupReady = false;
   while (!groupReady) {
     try {
-      await redis.xgroup("CREATE", STREAM_NAME, CONSUMER_GROUP, "$", "MKSTREAM");
+      await streamRedis.xgroup("CREATE", STREAM_NAME, CONSUMER_GROUP, "$", "MKSTREAM");
       logger.info({ group: CONSUMER_GROUP }, "Consumer group created.");
       groupReady = true;
     } catch (err: any) {
       if (err.message && err.message.includes("BUSYGROUP")) {
         groupReady = true;
       } else {
-        logger.error({ err }, "Error creating group, retrying in 2s...");
-        await new Promise((r) => setTimeout(r, 2000));
+        logger.error({ err }, "Error creating group, retrying in 5s...");
+        await new Promise((r) => setTimeout(r, 5000));
       }
     }
   }
@@ -39,9 +42,9 @@ export async function startLogisticsStreamConsumer() {
   
   while (true) {
     try {
-      const results = await redis.xreadgroup(
+      const results = await streamRedis.xreadgroup(
         "GROUP", CONSUMER_GROUP, CONSUMER_NAME,
-        "BLOCK", 5000,
+        "BLOCK", 30000,
         "STREAMS", STREAM_NAME, ">"
       );
 
@@ -53,12 +56,15 @@ export async function startLogisticsStreamConsumer() {
           const payload = parseRedisFields(fields);
           
           await handlePaymentVerifiedEvent(payload);
-          await redis.xack(STREAM_NAME, CONSUMER_GROUP, messageId);
+          await streamRedis.xack(STREAM_NAME, CONSUMER_GROUP, messageId);
         }
+      } else {
+        // Brief pause prevents tight spin if provider returns immediately without blocking
+        await new Promise((r) => setTimeout(r, 5000));
       }
     } catch (err) {
       logger.error({ err }, "Error reading from stream");
-      await new Promise(resolve => setTimeout(resolve, 3000));
+      await new Promise(resolve => setTimeout(resolve, 10000));
     }
   }
 }

@@ -1,5 +1,5 @@
 import { Worker } from "bullmq";
-import { redis, sql } from "@ace/shared/clients.js";
+import { redis, sql, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients.js";
 import { DispatchRouter } from "./router.js";
 import { logger } from "@ace/shared/logger.js";
 import type { OrderPayload } from "./types.js";
@@ -101,7 +101,7 @@ export async function setupLogisticsWorker() {
     if (job.name === "dispatch_order" || job.name === "dispatch_rider_requested") {
       await handleDispatchOrderJob(job.data);
     }
-  }, { connection: { ...redis.options, maxRetriesPerRequest: null } });
+  }, { connection: { ...redis.options, maxRetriesPerRequest: null }, ...BULLMQ_LOW_CHURN_OPTS });
 
   worker.on("failed", (job, err) => logger.error(`[LogisticsWorker] Job ${job?.id} failed:`, err));
   worker.on("error", (err) => logger.error(`[LogisticsWorker] Redis error:`, err));

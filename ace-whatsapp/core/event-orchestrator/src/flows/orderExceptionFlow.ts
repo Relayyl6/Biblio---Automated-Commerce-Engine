@@ -1,6 +1,6 @@
 import { Queue, Worker } from 'bullmq';
 import { logger } from '@ace/shared/logger.js';
-import { redis, sql } from '@ace/shared/clients';
+import { redis, sql, BULLMQ_LOW_CHURN_OPTS } from '@ace/shared/clients';
 import type { OrderState } from '@ace/shared/types';
 import {
   runOrderSupervisorV2,
@@ -71,10 +71,14 @@ export function setupOrderActionExecutorWorker(): Worker {
     {
       connection: { ...redis.options, maxRetriesPerRequest: null },
       concurrency: 5,
+      ...BULLMQ_LOW_CHURN_OPTS,
     },
   );
   worker.on('failed', (job, err) =>
     logger.error(`[OrderActionExecutor] Job ${job?.id} failed:`, err),
+  );
+  worker.on('error', (err) =>
+    logger.error(`[OrderActionExecutor] Redis error:`, err),
   );
   return worker;
 }

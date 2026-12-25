@@ -41,6 +41,17 @@ export const sql = postgres(connectionString, {
  * Centralising the one unavoidable cast here keeps every insert site clean and
  * fully type-checked instead of sprinkling `as any` across services.
  */
+/**
+ * Low-churn BullMQ Worker options tailored for metered Redis providers (e.g. Upstash).
+ * Cuts idle Lua stalled-check & drain polling by ~10x with zero loss of durability.
+ */
+export const BULLMQ_LOW_CHURN_OPTS = {
+  stalledInterval: Number(process.env.BULLMQ_STALLED_INTERVAL_MS || 300_000), // 5 min (default 30s)
+  lockDuration: Number(process.env.BULLMQ_LOCK_DURATION_MS || 60_000),       // 60s (default 30s)
+  drainDelay: Number(process.env.BULLMQ_DRAIN_DELAY_SEC || 30),              // 30s (default 5s)
+  maxStalledCount: 1,
+};
+
 export function jsonb(value: unknown): ReturnType<typeof sql.json> {
   return sql.json(value as Parameters<typeof sql.json>[0]);
 }

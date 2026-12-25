@@ -28,7 +28,7 @@ import { logger } from "@ace/shared/logger.js";
 // closed, but we log the billable classification so the cost-monitoring work
 // has real data to build on.
 
-import { redis } from "@ace/shared/clients";
+import { redis, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients";
 import { Worker } from "bullmq";
 import type { OutboundMessage } from "@ace/shared/types";
 import { sendWhatsAppMessage } from "./whatsapp";
@@ -195,10 +195,12 @@ export function setupOutboundWorker() {
   };
 
   const w1 = new Worker("outbound_messages", handler, {
-    connection: { ...redis.options, maxRetriesPerRequest: null }
+    connection: { ...redis.options, maxRetriesPerRequest: null },
+    ...BULLMQ_LOW_CHURN_OPTS,
   });
   const w2 = new Worker("outbound-messages", handler, {
-    connection: { ...redis.options, maxRetriesPerRequest: null }
+    connection: { ...redis.options, maxRetriesPerRequest: null },
+    ...BULLMQ_LOW_CHURN_OPTS,
   });
 
   w1.on("error", (err) => logger.error("[outbound_messages] Worker error:", err));

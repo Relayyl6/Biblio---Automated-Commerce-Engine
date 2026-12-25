@@ -1,5 +1,5 @@
 import { logger } from "@ace/shared/logger.js";
-import { redis } from "@ace/shared/clients.js";
+import { redis, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients.js";
 import { Worker } from "bullmq";
 
 import { handlePaymentConfirmed } from "./flows/postPaymentFlow.js";
@@ -45,7 +45,7 @@ async function main() {
             await handleLoyaltyCheck(job.data.merchantId, job.data.customerId);
             break;
           case "escalation_sms":
-            await sendEscalationSms(job.data.toPhone, job.data.message);
+            await sendEscalationSms(job.data.toPhone, job.data.message, job.data.merchantId);
             break;
           case "dispatch_order":
             await handleDispatchOrderJob(job.data);
@@ -74,7 +74,8 @@ async function main() {
         throw err;
       }
   }, {
-    connection: { ...redis.options, maxRetriesPerRequest: null }
+    connection: { ...redis.options, maxRetriesPerRequest: null },
+    ...BULLMQ_LOW_CHURN_OPTS,
   });
 
   domainWorker.on("failed", (job, err) => logger.error(`[EventOrchestrator] Job ${job?.id} failed:`, err));

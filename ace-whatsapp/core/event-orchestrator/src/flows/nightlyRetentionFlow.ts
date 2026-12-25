@@ -1,5 +1,5 @@
 import { logger } from "@ace/shared/logger.js";
-import { redis } from "@ace/shared/clients.js";
+import { redis, BULLMQ_LOW_CHURN_OPTS } from "@ace/shared/clients.js";
 import { Queue } from "bullmq";
 import { ChurnAnalyzer, DiscountGenerator } from "../../../retention-engine/src/index.js";
 
@@ -31,7 +31,7 @@ export async function setupNightlyRetentionFlow() {
         }
       }
     }
-  }, { connection: { ...redis.options, maxRetriesPerRequest: null } });
+  }, { connection: { ...redis.options, maxRetriesPerRequest: null }, ...BULLMQ_LOW_CHURN_OPTS });
 
   worker.on("failed", (job: any, err: any) => logger.error("[NightlyRetentionFlow] Job failed", { jobId: job?.id, err }));
   worker.on("error", (err: any) => logger.error("[NightlyRetentionFlow] Redis error", { err }));

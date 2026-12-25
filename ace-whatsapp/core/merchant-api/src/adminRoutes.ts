@@ -502,13 +502,16 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
     if (!admin) return;
 
     const sessions = await sql<any[]>`
-      SELECT ws.merchant_id, m.name AS merchant_name, ws.connection_mode, ws.business_line_number,
-             ws.status, ws.last_heartbeat_at, ws.reconnect_count, ws.last_disconnect_reason,
-             ws.send_rate_per_min, ws.worker_id, ws.updated_at
+      SELECT ws.merchant_id, m.name AS merchant_name, ws.channel_type AS connection_mode, ws.phone_number AS business_line_number,
+             ws.state AS status, ws.last_heartbeat_at, ws.reconnect_count_1h AS reconnect_count, ws.last_disconnect_reason,
+             ws.owner_worker_id AS worker_id, ws.updated_at
       FROM whatsapp_sessions ws
       JOIN merchants m ON m.id = ws.merchant_id
       ORDER BY ws.updated_at DESC LIMIT 200
-    `.catch(() => []);
+    `.catch((err: any) => {
+      app.log.warn({ err: err?.message }, "admin connections/health query failed");
+      return [];
+    });
 
     const nowMs = Date.now();
     const counts = { connected: 0, degraded: 0, disconnected: 0, paused: 0, reconnecting: 0 };
@@ -531,7 +534,9 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
     if (!admin) return;
     const { merchantId } = req.params as { merchantId: string };
     const { action, reason } = (req.body || {}) as { action?: "pause" | "resume" | "force_reconnect"; reason?: string };
-    if (!action) return reply.code(400).send({ error: "action required" });
+    if (!action || !["pause", "resume", "force_reconnect"].includes(action)) {
+      return reply.code(400).send({ error: "action must be one of pause, resume, force_reconnect" });
+    }
 
     const auditId = await writeAdminAuditLog({
       adminId: admin.viaServiceKey ? null : admin.id,
@@ -541,9 +546,9 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
       reason: reason || "Admin fleet control",
       sourceIp: req.ip,
     });
-    const nextStatus = action === "pause" ? "paused" : action === "resume" ? "connecting" : "reconnecting";
+    const nextStatus = action === "pause" ? "paused" : "reconnecting";
     await sql`
-      UPDATE whatsapp_sessions SET status = ${nextStatus}, updated_at = NOW() WHERE merchant_id = ${merchantId}::uuid
+      UPDATE whatsapp_sessions SET state = ${nextStatus}, updated_at = NOW() WHERE merchant_id = ${merchantId}::uuid
     `;
     await finalizeAdminAuditLog(auditId, "success", { nextStatus });
     return reply.send({ ok: true, merchantId, status: nextStatus });
@@ -849,10 +854,13 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
   app.get("/admin-api/merchants", async (req, reply) => {
     const admin = await requireAdmin(req, reply, "merchants.view");
     if (!admin) return;
-    const { limit, offset } = { limit: Math.min(200, Number((req.query as any)?.limit || 50)), offset: Math.max(0, Number((req.query as any)?.offset || 0)) };
+    const rawLimit = Number((req.query as any)?.limit);
+    const rawOffset = Number((req.query as any)?.offset);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 50;
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
     const rows = await sql<any[]>`
       SELECT m.id, m.name, m.subscription_tier, m.agent_paused, m.city_area, m.preferred_language,
-             m.created_at, ws.status AS session_status,
+             m.created_at, ws.state AS session_status,
              COALESCE(l.cost_usd, 0)::float AS ai_cost_month_usd
       FROM merchants m
       LEFT JOIN whatsapp_sessions ws ON ws.merchant_id = m.id
@@ -893,7 +901,9 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
     if (!admin) return;
     const { merchantId } = req.params as { merchantId: string };
     const grantId = (req.query as any)?.grantId as string | undefined;
-    if (!grantId) return reply.code(403).send({ error: "Active 30-minute access grantId required" });
+    if (!grantId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(grantId)) {
+      return reply.code(403).send({ error: "Valid active 30-minute access grantId required" });
+    }
 
     const [grant] = await sql<any[]>`
       SELECT * FROM interaction_access_grants
@@ -903,7 +913,8 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
     if (!grant) return reply.code(403).send({ error: "Access grant expired or invalid" });
 
     const traces = await sql<any[]>`
-      SELECT id, customer_id, outcome, final_price, floor_price, message_count, created_at
+      SELECT session_id AS id, customer_id, outcome, final_price, authorized_floor AS floor_price,
+             COALESCE(jsonb_array_length(turns), 0)::int AS message_count, created_at
       FROM negotiation_traces WHERE merchant_id = ${merchantId}::uuid ORDER BY created_at DESC LIMIT 30
     `;
     const leadMsgs = await sql<any[]>`
@@ -1068,7 +1079,10 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
 
     if (resource === "merchants") {
       const data = await sql<any[]>`
-        SELECT id, name, subscription_tier, whatsapp_status, created_at FROM merchants ORDER BY created_at DESC LIMIT 1000
+        SELECT m.id, m.name, m.subscription_tier, ws.state AS whatsapp_status, m.created_at
+        FROM merchants m
+        LEFT JOIN whatsapp_sessions ws ON ws.merchant_id = m.id
+        ORDER BY m.created_at DESC LIMIT 1000
       `;
       headers = ["id", "name", "subscription_tier", "whatsapp_status", "created_at"];
       rows = data.map((r) => [r.id, r.name, r.subscription_tier, r.whatsapp_status, r.created_at]);

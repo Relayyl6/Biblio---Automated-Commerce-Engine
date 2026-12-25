@@ -1641,7 +1641,7 @@ app.get("/merchants/:id/sessions", async (req, reply) => {
   const lastRevokedAt = security.lastRevokedAt || null;
 
   const waRows = await sql<{ status: string; updated_at: any; phone_number: string | null }[]>`
-    SELECT status, updated_at, phone_number FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
+    SELECT state AS status, updated_at, phone_number FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
   `.catch(() => []);
 
   const ua = String(req.headers['user-agent'] || 'Biblio Mobile App').slice(0, 100);
@@ -2136,7 +2136,8 @@ app.put("/merchants/:id/pricing-rules", async (req, reply) => {
   if (!req.body || Object.keys(b).length === 0) {
     return reply.code(400).send({ error: "pricing rules body cannot be empty", code: "EMPTY_BODY" });
   }
-  const absoluteFloor = num(b.absoluteFloor) ?? num(b.absolute_floor) ?? (b.friendPricing ? 0 : 0);
+  const hasAbsoluteFloor = b.absoluteFloor !== undefined || b.absolute_floor !== undefined;
+  const absoluteFloor = hasAbsoluteFloor ? (num(b.absoluteFloor) ?? num(b.absolute_floor)) : 0;
   if (absoluteFloor === null || absoluteFloor < 0) {
     return reply.code(400).send({ error: "absoluteFloor (non-negative number) is required", code: "INVALID_FLOOR" });
   }
@@ -2165,7 +2166,7 @@ app.put("/merchants/:id/pricing-rules", async (req, reply) => {
     )
     on conflict (merchant_id) do update set
       base_price                  = CASE WHEN ${hasBasePrice} THEN excluded.base_price ELSE merchant_pricing_rules.base_price END,
-      absolute_floor              = excluded.absolute_floor,
+      absolute_floor              = CASE WHEN ${hasAbsoluteFloor} THEN excluded.absolute_floor ELSE merchant_pricing_rules.absolute_floor END,
       max_discount_by_tier        = CASE WHEN ${hasMaxDiscount} THEN excluded.max_discount_by_tier ELSE merchant_pricing_rules.max_discount_by_tier END,
       max_bundle_value_add_by_tier= CASE WHEN ${hasMaxBundle} THEN excluded.max_bundle_value_add_by_tier ELSE merchant_pricing_rules.max_bundle_value_add_by_tier END,
       future_credit_cap_by_tier   = CASE WHEN ${hasFutureCredit} THEN excluded.future_credit_cap_by_tier ELSE merchant_pricing_rules.future_credit_cap_by_tier END,
@@ -2447,6 +2448,7 @@ app.post("/vendors", async (req, reply) => {
   if (!merchantId || !isUuid(merchantId) || !personalNumber) {
     return reply.code(400).send({ error: "Valid UUID merchantId and personalNumber are required" });
   }
+  authEngine.assertMerchantAccess(req, merchantId);
 
   const mCheck = await sql`SELECT id FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1`;
   if (!mCheck[0]) return reply.code(404).send({ error: "merchant not found" });
@@ -4604,19 +4606,10 @@ app.post('/auth/merchant/email-otp', { config: { rateLimit: { max: 5, timeWindow
   // Always generate a fresh cryptographically secure OTP (never forward another user's phone OTP!)
   const code = generateSecureOtpCode();
 
-  // Store hashed OTP in Redis for 5 minutes (batched in parallel for low latency)
+  // Store hashed OTP in Redis bound strictly to email (never under phone keys — prevents cross-account takeover)
   await Promise.all([
     redis.set(`otp:email:${cleanEmail}`, hashOtpCode(cleanEmail, code), "EX", OTP_TTL_SECONDS),
     redis.del(`otp:attempts:email:${cleanEmail}`),
-    ...(cleanPhone
-      ? buildPhoneOtpKeys(cleanPhone).flatMap((k) => {
-          const idPart = k.replace(/^otp:phone:/, '');
-          return [
-            redis.set(k, hashOtpCode(idPart, code), "EX", OTP_TTL_SECONDS),
-            redis.del(`otp:attempts:phone:${idPart}`),
-          ];
-        })
-      : []),
   ]);
 
   const emailResult = await dispatchConfirmationEmail(cleanEmail, code, app.log);
@@ -4980,17 +4973,24 @@ app.get('/admin/waitlist', async (req, reply) => {
     return reply.send(csvHeader + csvRows);
   }
 
-  // Developer Private HTML Dashboard
+  // Developer Private HTML Dashboard (HTML-escaped to prevent stored XSS)
+  const escHtml = (v: unknown) =>
+    String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   const rowsHtml = waitlist.map((e: any) => `
     <tr style="border-bottom:1px solid #1f2937;">
-      <td style="padding:12px 16px;font-family:monospace;font-weight:bold;color:#10b981;">#${e.position}</td>
-      <td style="padding:12px 16px;font-weight:600;color:#ffffff;">${e.storeName || 'Lagos Social Store'}</td>
+      <td style="padding:12px 16px;font-family:monospace;font-weight:bold;color:#10b981;">#${escHtml(e.position)}</td>
+      <td style="padding:12px 16px;font-weight:600;color:#ffffff;">${escHtml(e.storeName || 'Lagos Social Store')}</td>
       <td style="padding:12px 16px;font-family:monospace;">
-        ${e.phone ? `<a href="https://wa.me/${e.phone.replace(/\D/g, '')}" target="_blank" style="color:#25d366;text-decoration:none;font-weight:bold;">${e.phone} ↗</a>` : '<span style="color:#6b7280;">None</span>'}
+        ${e.phone ? `<a href="https://wa.me/${encodeURIComponent(String(e.phone).replace(/\D/g, ''))}" target="_blank" style="color:#25d366;text-decoration:none;font-weight:bold;">${escHtml(e.phone)} ↗</a>` : '<span style="color:#6b7280;">None</span>'}
       </td>
-      <td style="padding:12px 16px;"><a href="mailto:${e.email}" style="color:#38bdf8;text-decoration:none;">${e.email}</a></td>
-      <td style="padding:12px 16px;color:#9ca3af;font-size:12px;">${new Date(e.createdAt).toLocaleDateString()}</td>
-      <td style="padding:12px 16px;font-family:monospace;color:#a78bfa;font-size:12px;">${e.referralCode}</td>
+      <td style="padding:12px 16px;"><a href="mailto:${encodeURIComponent(String(e.email || ''))}" style="color:#38bdf8;text-decoration:none;">${escHtml(e.email)}</a></td>
+      <td style="padding:12px 16px;color:#9ca3af;font-size:12px;">${escHtml(new Date(e.createdAt).toLocaleDateString())}</td>
+      <td style="padding:12px 16px;font-family:monospace;color:#a78bfa;font-size:12px;">${escHtml(e.referralCode)}</td>
     </tr>
   `).join('');
 
@@ -5077,8 +5077,8 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
   const cleanEmail = email ? String(email).toLowerCase().trim() : '';
   const candidateCode = String(code).trim();
 
-  // Check per-identifier attempt lockout + fetch all candidate OTP hashes & 30s retry idempotency in ONE roundtrip
-  const attemptKey = cleanPhone ? `otp:attempts:phone:${cleanPhone}` : `otp:attempts:email:${cleanEmail}`;
+  // Check per-identifier attempt lockout for BOTH phone and email (prevents bypassing email lockout via random fake phone)
+  const attemptKey = cleanEmail ? `otp:attempts:email:${cleanEmail}` : `otp:attempts:phone:${cleanPhone}`;
   const phoneKeys = cleanPhone ? buildPhoneOtpKeys(cleanPhone) : [];
   const emailKey = cleanEmail ? `otp:email:${cleanEmail}` : null;
   const idempId = cleanEmail || cleanPhone;
@@ -6368,7 +6368,11 @@ const topUpHandler = async (req: any, reply: any) => {
     }
   }
   const explicitTokens = Number(body.tokens);
-  const tokensToAdd = Number.isFinite(explicitTokens) && explicitTokens > 0 ? explicitTokens : Math.round(amountNaira * 10);
+  // Security: only admin callers may override token count; merchants strictly receive amountNaira * 10 from verified payment
+  const tokensToAdd =
+    isAdminCaller && Number.isFinite(explicitTokens) && explicitTokens > 0
+      ? Math.round(explicitTokens)
+      : Math.round(amountNaira * 10);
   try {
     await sql`
       INSERT INTO token_ledgers (merchant_id, balance_tokens, balance_naira, daily_cap, monthly_cap, spent_today, spent_month, burn_rate_7d)
@@ -6911,13 +6915,13 @@ app.get("/admin/orders/supervisor-metrics", async (req, reply) => {
       FROM order_agent_traces
     `,
     sql`
-      SELECT id, status, orders_checked, mismatches_found, started_at, completed_at
+      SELECT id, status, checked_count AS orders_checked, mismatch_count AS mismatches_found, started_at, completed_at
       FROM reconciliation_runs
       ORDER BY started_at DESC
       LIMIT 1
     `.catch(() => []),
     sql`
-      SELECT COUNT(*) AS cnt FROM reconciliation_mismatches WHERE resolved = false
+      SELECT COUNT(*) AS cnt FROM reconciliation_mismatches WHERE resolved_at IS NULL
     `.catch(() => [{ cnt: 0 }]),
   ]);
   const r = summaryRows[0] || {};
@@ -6985,16 +6989,18 @@ app.get("/admin/orders/:id/traces", async (req, reply) => {
       ORDER BY sequence_num ASC
     `.catch(() => []),
     sql`
-      SELECT id, journal_id, account_code, direction, amount_kobo, currency, description, idempotency_key, created_at
-      FROM ledger_postings
-      WHERE order_id = ${id}::uuid
-      ORDER BY created_at ASC
+      SELECT lp.id, lp.journal_id, lp.account_id, la.account_type AS account_code, lp.entry_type AS direction,
+             lp.amount_kobo, lp.currency, lp.description, lp.idempotency_key, lp.created_at
+      FROM ledger_postings lp
+      LEFT JOIN ledger_accounts la ON la.id = lp.account_id
+      WHERE lp.order_id = ${id}::uuid
+      ORDER BY lp.created_at ASC
     `.catch(() => []),
     sql`
-      SELECT id, step_name, step_index, status, compensation_status, payload, created_at
+      SELECT id, payment_status, inventory_status, status, current_step, compensation_stack, last_error, created_at
       FROM order_sagas
       WHERE order_id = ${id}::uuid
-      ORDER BY step_index ASC
+      ORDER BY created_at ASC
     `.catch(() => []),
     sql`
       SELECT id, run_id, mismatch_type, expected_kobo, actual_kobo, resolved, details, created_at
@@ -7086,8 +7092,8 @@ app.post("/admin/orders/:id/actions", async (req, reply) => {
 
     await sql`
       UPDATE reconciliation_mismatches
-      SET resolved = true
-      WHERE order_id = ${id}::uuid AND resolved = false
+      SET resolved_at = NOW()
+      WHERE order_id = ${id}::uuid AND resolved_at IS NULL
     `.catch(() => {});
 
     return reply.send({
@@ -7174,7 +7180,7 @@ app.get("/merchants/:id/channels", async (req, reply) => {
   if (!mRow) return reply.code(404).send({ error: "Merchant not found" });
 
   const [waSession] = await sql<any[]>`
-    SELECT status, connection_mode, business_line_number, last_heartbeat_at, last_disconnect_reason, updated_at
+    SELECT state AS status, channel_type AS connection_mode, phone_number AS business_line_number, last_heartbeat_at, last_disconnect_reason, updated_at
     FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
   `.catch(() => []);
 
@@ -7467,7 +7473,7 @@ app.get("/merchants/:id/widgets/summary", async (req, reply) => {
         AND COALESCE(quantity, stock, 0) <= 3
     `.catch(() => [{ count: 0 }]),
     sql<{ status: string }[]>`
-      SELECT status FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
+      SELECT state AS status FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
     `.catch(() => []),
     sql<{ session_status: string }[]>`
       SELECT session_status FROM vendors WHERE merchant_id = ${id}::uuid LIMIT 1

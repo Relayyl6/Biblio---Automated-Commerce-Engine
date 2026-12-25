@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Pressable, Switch, Linking, RefreshControl } from 'react-native';
+import { View, Text, ScrollView, Pressable, Switch, Share, RefreshControl } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useColorScheme } from 'nativewind';
 import {
@@ -21,7 +21,7 @@ import {
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { colors, shadows } from '../theme';
 import { ScreenHeader } from '../src/components/ScreenHeader';
-import { getActiveApiUrl, useVetoActions, useExecuteVetoAction, useVendorPresence, useUpdatePresence, useCoverMe } from '../src/api/client';
+import { api, useVetoActions, useExecuteVetoAction, useVendorPresence, useUpdatePresence, useCoverMe } from '../src/api/client';
 import { useAuthStore } from '../src/store/authStore';
 import { useAlert } from '../src/store/alertStore';
 import { LoadingScreen } from '../src/components/LoadingScreen';
@@ -91,15 +91,20 @@ export default function VetoPowerScreen() {
   const handleExportCSV = async () => {
     setExporting(true);
     try {
-      const exportUrl = `${getActiveApiUrl()}/merchants/${encodeURIComponent(merchantId || '')}/veto/export`;
-      const canOpen = await Linking.canOpenURL(exportUrl);
-      if (!canOpen) {
-        alert.error('Export Unavailable', 'No handler is available to open the CSV download link.');
+      const res = await api.get(`/merchants/${encodeURIComponent(merchantId || '')}/veto/export`, {
+        responseType: 'text',
+      });
+      const csvText = typeof res.data === 'string' ? res.data : JSON.stringify(res.data, null, 2);
+      if (!csvText || !csvText.trim()) {
+        alert.info('No Audit Records', 'There are no audit entries to export yet.');
         return;
       }
-      await Linking.openURL(exportUrl);
+      await Share.share({
+        title: 'Biblio Audit Log (CSV)',
+        message: csvText,
+      });
     } catch (e: any) {
-      alert.error('Export Failed', e?.message || 'Could not open audit CSV export.');
+      alert.error('Export Failed', e?.response?.data?.error || e?.message || 'Could not export audit CSV.');
     } finally {
       setExporting(false);
     }
