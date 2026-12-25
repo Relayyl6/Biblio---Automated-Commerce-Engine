@@ -29,7 +29,7 @@ export function SegmentedControl({
             className="flex-1 py-2 rounded-lg items-center active:opacity-80"
           >
             <Text
-              style={{ color: active ? (colorScheme === 'dark' ? '#090A0C' : '#FFFFFF') : c.textSecondary }}
+              style={{ color: active ? '#FFFFFF' : c.textSecondary }}
               className="text-xs font-bold"
             >
               {opt}

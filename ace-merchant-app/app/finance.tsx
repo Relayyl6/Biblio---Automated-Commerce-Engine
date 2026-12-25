@@ -1,18 +1,20 @@
 import { useState } from 'react';
 import { View, Text, ScrollView, Pressable, RefreshControl } from 'react-native';
-import { CreditCard, Receipt, Share2, AlertTriangle, RefreshCw } from 'lucide-react-native';
+import { useRouter } from 'expo-router';
+import { CreditCard, Receipt, Share2, AlertTriangle, RefreshCw, MessageCircle } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
 import { useFinanceData, useSendChatMessage } from '../src/api/client';
 import { useAlert } from '../src/store/alertStore';
 import { colors, radius, shadows, typography } from '../theme';
 import { ScreenHeader } from '../src/components/ScreenHeader';
-import { FinanceSkeleton } from '../src/components/PulsingSkeleton';
+import { FinanceSkeleton, InlineLoadingDots } from '../src/components/PulsingSkeleton';
 import { EmptyState } from '../src/components/EmptyState';
 import { StatusPill } from '../src/components/StatusPill';
 import { MarketReceipt } from '../src/components/MarketReceipt';
 import { safeHaptics } from '../src/utils/sanitizers';
 
 export default function FinanceScreen() {
+  const router = useRouter();
   const { data, isLoading, isError, error, refetch, isRefetching } = useFinanceData();
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
@@ -116,8 +118,9 @@ export default function FinanceScreen() {
 
       <ScrollView
         className="flex-1 px-4"
-        contentContainerStyle={{ paddingBottom: 100 }}
-        refreshControl={<RefreshControl refreshing={isRefetching} onRefresh={() => { refetch(); }} tintColor={c.accent} />}
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: 120 }}
+        refreshControl={<RefreshControl refreshing={isRefetching} onRefresh={() => { void refetch(); }} tintColor={c.accent} colors={[c.accent]} />}
       >
         {/* Error Banner with Retry */}
         {isError && (
@@ -128,7 +131,7 @@ export default function FinanceScreen() {
                 {(error as any)?.message || 'Failed to refresh ledger.'}
               </Text>
             </View>
-            <Pressable onPress={() => refetch()} className="px-3 py-1.5 rounded-full bg-red-500/10 active:opacity-70 flex-row items-center">
+            <Pressable onPress={() => { void refetch(); }} style={{ backgroundColor: c.surface, borderColor: c.alert }} className="px-3 py-1.5 rounded-full border active:opacity-70 flex-row items-center">
               <RefreshCw size={12} color={c.alert} />
               <Text style={{ color: c.alert }} className="text-xs font-bold ml-1">Retry</Text>
             </Pressable>
@@ -236,16 +239,32 @@ export default function FinanceScreen() {
                     <Text style={{ color: c.textSecondary }} className="text-xs mb-3 italic">
                       "{o.draft_message || 'Awaiting bank transfer confirmation'}"
                     </Text>
-                    <Pressable
-                      onPress={() => handleSendReminder(o)}
-                      disabled={sendingId === (o.id || o.name || 'reminder')}
-                      style={{ backgroundColor: c.accent, borderRadius: radius.pill, height: 42 }}
-                      className="items-center justify-center active:opacity-85"
-                    >
-                      <Text style={{ color: '#FFFFFF' }} className="font-bold text-xs">
-                        {sendingId === (o.id || o.name || 'reminder') ? 'Sending...' : `Send ₦${Number(o.total_amount || 0).toLocaleString()} reminder on WhatsApp`}
-                      </Text>
-                    </Pressable>
+                    <View className="flex-row items-center" style={{ gap: 8 }}>
+                      <Pressable
+                        onPress={() => handleSendReminder(o)}
+                        disabled={sendingId === (o.id || o.name || 'reminder')}
+                        style={{ backgroundColor: c.accent, borderRadius: radius.pill, height: 42 }}
+                        className="flex-1 items-center justify-center active:opacity-85"
+                      >
+                        {sendingId === (o.id || o.name || 'reminder') ? (
+                          <InlineLoadingDots color="#FFFFFF" />
+                        ) : (
+                          <Text style={{ color: '#FFFFFF' }} className="font-bold text-xs">
+                            Send ₦{Number(o.total_amount || 0).toLocaleString()} reminder
+                          </Text>
+                        )}
+                      </Pressable>
+                      {o?.customer_id && (
+                        <Pressable
+                          onPress={() => router.push(`/chat/${encodeURIComponent(String(o.customer_id))}` as any)}
+                          style={{ backgroundColor: c.surface, borderColor: c.border, borderRadius: radius.pill, height: 42, width: 42 }}
+                          className="border items-center justify-center active:opacity-80"
+                          accessibilityLabel="Open customer chat"
+                        >
+                          <MessageCircle size={16} color={c.accent} />
+                        </Pressable>
+                      )}
+                    </View>
                   </View>
                 ))
               )}

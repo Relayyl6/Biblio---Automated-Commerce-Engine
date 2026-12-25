@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
-import { View, Text, ScrollView, Pressable } from 'react-native';
+import { View, Text, ScrollView, Pressable, RefreshControl } from 'react-native';
 import { useRouter } from 'expo-router';
-import { User, Filter, MessageCircleOff, ChevronRight, Sparkles } from 'lucide-react-native';
+import { Filter, AlertTriangle, RefreshCw } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { useChats } from '../../src/api/client';
@@ -12,10 +12,12 @@ import { EmptyState } from '../../src/components/EmptyState';
 import { SearchSkeleton } from '../../src/components/PulsingSkeleton';
 import { StatusPill } from '../../src/components/StatusPill';
 import { BeanMascot } from '../../src/components/BeanMascot';
+import { Avatar } from '../../src/components/Avatar';
+import { safeHaptics } from '../../src/utils/sanitizers';
 
 export default function ChatsTabScreen() {
   const router = useRouter();
-  const { data: chats, isLoading, refetch, isRefetching } = useChats();
+  const { data: chats, isLoading, isError, refetch, isRefetching } = useChats();
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
@@ -26,6 +28,7 @@ export default function ChatsTabScreen() {
   const takeoverCount = useMemo(() => (Array.isArray(chats) ? chats : []).filter((ch: any) => ch?.isHumanOverride).length, [chats]);
 
   const cycleFilter = () => {
+    safeHaptics.impact();
     setActiveFilter(prev => {
       if (prev === 'all') return 'unread';
       if (prev === 'unread') return 'takeover';
@@ -99,30 +102,36 @@ export default function ChatsTabScreen() {
       </View>
 
       {/* Quick Filter Pills */}
-      <View className="px-4 mb-2.5 flex-row items-center gap-2">
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={{ maxHeight: 44 }}
+        className="mb-2.5"
+        contentContainerStyle={{ paddingHorizontal: 16, gap: 8, alignItems: 'center' }}
+      >
         <Pressable
-          onPress={() => setActiveFilter('all')}
+          onPress={() => { safeHaptics.impact(); setActiveFilter('all'); }}
           style={{
             backgroundColor: activeFilter === 'all' ? c.accent : c.surface,
             borderColor: activeFilter === 'all' ? c.accent : c.border,
           }}
-          className="px-3.5 py-1.5 rounded-full border flex-row items-center active:opacity-70"
+          className="px-3.5 py-2 rounded-full border flex-row items-center active:opacity-70"
         >
           <Text
             style={{ color: activeFilter === 'all' ? '#FFFFFF' : c.textSecondary }}
             className="text-xs font-bold"
           >
-            All ({(chats || []).length})
+            All ({Array.isArray(chats) ? chats.length : 0})
           </Text>
         </Pressable>
 
         <Pressable
-          onPress={() => setActiveFilter('unread')}
+          onPress={() => { safeHaptics.impact(); setActiveFilter('unread'); }}
           style={{
             backgroundColor: activeFilter === 'unread' ? c.accent : c.surface,
             borderColor: activeFilter === 'unread' ? c.accent : c.border,
           }}
-          className="px-3.5 py-1.5 rounded-full border flex-row items-center active:opacity-70"
+          className="px-3.5 py-2 rounded-full border flex-row items-center active:opacity-70"
         >
           <Text
             style={{ color: activeFilter === 'unread' ? '#FFFFFF' : c.textSecondary }}
@@ -133,12 +142,12 @@ export default function ChatsTabScreen() {
         </Pressable>
 
         <Pressable
-          onPress={() => setActiveFilter('takeover')}
+          onPress={() => { safeHaptics.impact(); setActiveFilter('takeover'); }}
           style={{
             backgroundColor: activeFilter === 'takeover' ? c.accent : c.surface,
             borderColor: activeFilter === 'takeover' ? c.accent : c.border,
           }}
-          className="px-3.5 py-1.5 rounded-full border flex-row items-center active:opacity-70"
+          className="px-3.5 py-2 rounded-full border flex-row items-center active:opacity-70"
         >
           <Text
             style={{ color: activeFilter === 'takeover' ? '#FFFFFF' : c.textSecondary }}
@@ -147,63 +156,107 @@ export default function ChatsTabScreen() {
             Manual ({takeoverCount})
           </Text>
         </Pressable>
-      </View>
+      </ScrollView>
 
       <ScrollView
         className="flex-1 px-4"
+        showsVerticalScrollIndicator={false}
         contentContainerStyle={{ paddingBottom: 120 }}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefetching}
+            onRefresh={() => { void refetch(); }}
+            tintColor={c.accent}
+            colors={[c.accent]}
+          />
+        }
       >
+        {isError && (
+          <View
+            style={{ backgroundColor: c.alertTint, borderColor: c.alert, borderRadius: radius.md }}
+            className="p-3.5 border mb-3 flex-row items-center justify-between"
+          >
+            <View className="flex-row items-center flex-1 mr-2">
+              <AlertTriangle size={16} color={c.alert} />
+              <Text style={{ color: c.alert }} className="text-xs font-semibold ml-2 flex-1">
+                Could not refresh WhatsApp chats right now.
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => { void refetch(); }}
+              style={{ backgroundColor: c.surface, borderColor: c.alert }}
+              className="px-3 py-1.5 rounded-full border flex-row items-center active:opacity-75"
+            >
+              <RefreshCw size={11} color={c.alert} />
+              <Text style={{ color: c.alert }} className="text-xs font-bold ml-1">Retry</Text>
+            </Pressable>
+          </View>
+        )}
+
         {filteredChats.length === 0 ? (
           <EmptyState
             beanState={query ? 'emptyBag' : 'allHandled'}
-            title={query ? 'No matching chats' : 'No chats waiting'}
-            subtitle={query ? `Nothing matched "${query}".` : "I'll show WhatsApp conversations here as soon as customers message your shop."}
+            title={query ? 'No matching chats' : activeFilter === 'unread' ? 'No unread chats' : activeFilter === 'takeover' ? 'No manual chats' : 'No chats waiting'}
+            subtitle={query ? `Nothing matched "${query}".` : activeFilter !== 'all' ? 'Try switching back to All conversations.' : "I'll show WhatsApp conversations here as soon as customers message your shop."}
           />
         ) : (
-          filteredChats.map((chat: any, i: number) => (
-            <Animated.View key={chat.id} entering={FadeInDown.delay(i * 40).springify()}>
-              <Pressable
-                onPress={() => router.push(`/chat/${encodeURIComponent(chat.id)}` as any)}
-                style={{
-                  backgroundColor: c.surface,
-                  borderColor: chat.unread ? c.accent : c.border,
-                  borderRadius: radius.md,
-                  ...shadows.sm,
-                }}
-                className="p-4 mb-3 border flex-row items-center active:opacity-80"
-              >
-                <View style={{ backgroundColor: c.accentSoft }} className="w-12 h-12 rounded-full items-center justify-center mr-4">
-                  <User size={24} color={c.accent} />
-                </View>
-                <View className="flex-1">
-                  <View className="flex-row justify-between items-center mb-1">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-base flex-1 mr-2" numberOfLines={1}>
-                      {chat.name}
-                    </Text>
-                    <Text style={{ color: c.textTertiary }} className="text-xs font-medium">
-                      {chat.time}
-                    </Text>
+          filteredChats.map((chat: any, i: number) => {
+            const hasUnread = Number(chat.unread) > 0;
+            const isManual = Boolean(chat.isHumanOverride);
+            return (
+              <Animated.View key={chat.id} entering={FadeInDown.delay(Math.min(i, 8) * 35).springify()}>
+                <Pressable
+                  onPress={() => {
+                    safeHaptics.impact();
+                    router.push(`/chat/${encodeURIComponent(chat.id)}` as any);
+                  }}
+                  style={{
+                    backgroundColor: c.surface,
+                    borderColor: hasUnread ? c.accent : isManual ? c.settled : c.border,
+                    borderRadius: radius.md,
+                    ...shadows.sm,
+                  }}
+                  className="p-4 mb-3 border flex-row items-center active:opacity-80"
+                >
+                  <View className="mr-3.5">
+                    <Avatar name={chat.name || 'Customer'} size={46} online={Boolean(chat.isOnline)} />
                   </View>
-                  <View className="flex-row items-center">
-                    <Text
-                      style={{ color: chat.unread ? c.textPrimary : c.textSecondary }}
-                      className={`text-sm flex-1 mr-2 ${chat.unread ? 'font-semibold' : ''}`}
-                      numberOfLines={1}
-                    >
-                      {chat.message}
-                    </Text>
-                    {chat.unread > 0 && (
-                      <View style={{ backgroundColor: c.accent }} className="min-w-[20px] h-5 px-1.5 rounded-full items-center justify-center">
-                        <Text style={{ color: '#FFFFFF' }} className="text-[10px] font-bold">
-                          {chat.unread}
-                        </Text>
-                      </View>
-                    )}
+                  <View className="flex-1">
+                    <View className="flex-row justify-between items-center mb-1">
+                      <Text style={{ color: c.textPrimary }} className="font-bold text-base flex-1 mr-2" numberOfLines={1}>
+                        {chat.name}
+                      </Text>
+                      <Text style={{ color: c.textTertiary }} className="text-xs font-medium">
+                        {chat.time}
+                      </Text>
+                    </View>
+                    <View className="flex-row items-center mb-1">
+                      <Text
+                        style={{ color: hasUnread ? c.textPrimary : c.textSecondary }}
+                        className={`text-sm flex-1 mr-2 ${hasUnread ? 'font-semibold' : ''}`}
+                        numberOfLines={1}
+                      >
+                        {chat.message}
+                      </Text>
+                      {hasUnread && (
+                        <View style={{ backgroundColor: c.accent }} className="min-w-[20px] h-5 px-1.5 rounded-full items-center justify-center">
+                          <Text style={{ color: '#FFFFFF' }} className="text-[10px] font-bold">
+                            {chat.unread}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                    <View className="flex-row items-center">
+                      <StatusPill
+                        label={isManual ? 'Manual reply' : 'Biblo AI'}
+                        tone={isManual ? 'settled' : 'neutral'}
+                      />
+                    </View>
                   </View>
-                </View>
-              </Pressable>
-            </Animated.View>
-          ))
+                </Pressable>
+              </Animated.View>
+            );
+          })
         )}
       </ScrollView>
     </View>

@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { View, Text, ScrollView, Pressable } from 'react-native';
+import React, { useState, useEffect, useMemo } from 'react';
+import { View, Text, ScrollView, Pressable, RefreshControl } from 'react-native';
 import { useColorScheme } from 'nativewind';
 import { useAlert } from '../src/store/alertStore';
 import {
@@ -34,7 +34,7 @@ import {
 } from '../src/api/client';
 import { InventorySkeleton } from '../src/components/PulsingSkeleton';
 import { InlineLoadingDots } from '../src/components/PulsingSkeleton';
-import { sanitizeCurrencyInput, sanitizeIntegerInput } from '../src/utils/sanitizers';
+import { sanitizeCurrencyInput, sanitizeIntegerInput, safeHaptics } from '../src/utils/sanitizers';
 
 interface ProductForm {
   sku: string;
@@ -65,13 +65,14 @@ export default function CRMScreen() {
   const alert = useAlert();
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [stockFilter, setStockFilter] = useState<'all' | 'in_stock' | 'low' | 'out'>('all');
   const [panelVisible, setPanelVisible] = useState(false);
   const [editingSku, setEditingSku] = useState<string | null>(null);
   const [form, setForm] = useState<ProductForm>(EMPTY_FORM);
   const [pendingDeleteSku, setPendingDeleteSku] = useState<string | null>(null);
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
 
-  const { data: inventory, isLoading } = useProducts();
+  const { data: inventory, isLoading, refetch, isRefetching } = useProducts();
   const addMutation = useAddProduct();
   const updateMutation = useUpdateProduct();
   const deleteMutation = useDeleteProduct();
@@ -210,13 +211,33 @@ export default function CRMScreen() {
     );
   }
 
-  const safeInventory = Array.isArray(inventory) ? inventory : [];
+  const safeInventory = useMemo(() => (Array.isArray(inventory) ? inventory : []), [inventory]);
+  const stockCounts = useMemo(() => {
+    let inStock = 0;
+    let low = 0;
+    let out = 0;
+    for (const item of safeInventory) {
+      const qty = Number(item?.stock ?? item?.quantity ?? 0);
+      if (qty <= 0) out += 1;
+      else if (qty <= 5) { low += 1; inStock += 1; }
+      else inStock += 1;
+    }
+    return { all: safeInventory.length, in_stock: inStock, low, out };
+  }, [safeInventory]);
+
   const q = searchQuery.toLowerCase();
-  const filteredInventory = safeInventory.filter((item: any) =>
-    String(item?.name || '').toLowerCase().includes(q) ||
-    String(item?.category || '').toLowerCase().includes(q) ||
-    String(item?.sku || '').toLowerCase().includes(q)
-  );
+  const filteredInventory = safeInventory.filter((item: any) => {
+    const matchesQuery =
+      String(item?.name || '').toLowerCase().includes(q) ||
+      String(item?.category || '').toLowerCase().includes(q) ||
+      String(item?.sku || '').toLowerCase().includes(q);
+    if (!matchesQuery) return false;
+    const qty = Number(item?.stock ?? item?.quantity ?? 0);
+    if (stockFilter === 'out') return qty <= 0;
+    if (stockFilter === 'low') return qty > 0 && qty <= 5;
+    if (stockFilter === 'in_stock') return qty > 0;
+    return true;
+  });
 
   return (
     <View style={{ backgroundColor: c.bg }} className="flex-1">
@@ -224,19 +245,80 @@ export default function CRMScreen() {
         title="Inventory & CRM"
         rightAction={
           <Pressable
-            onPress={openAddPanel}
+            onPress={() => { safeHaptics.impact(); openAddPanel(); }}
             style={{ backgroundColor: c.accent, ...shadows.sm }}
             className="w-10 h-10 rounded-full items-center justify-center active:opacity-80"
           >
-            <Plus size={20} color={isDark ? '#090A0C' : '#FFFFFF'} />
+            <Plus size={20} color="#FFFFFF" />
           </Pressable>
         }
       />
-      <View className="px-4 mb-2.5">
+      <View className="px-4 mb-2">
         <SearchBar value={searchQuery} onChangeText={setSearchQuery} placeholder="Search SKUs, categories, items..." variant="pill" />
       </View>
 
-      <ScrollView className="flex-1 pt-2" contentContainerStyle={{ paddingBottom: 100 }}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={{ maxHeight: 42 }}
+        className="mb-2"
+        contentContainerStyle={{ paddingHorizontal: 16, gap: 8, alignItems: 'center' }}
+      >
+        {([
+          { key: 'all', label: `All (${stockCounts.all})` },
+          { key: 'in_stock', label: `In Stock (${stockCounts.in_stock})` },
+          { key: 'low', label: `Low (${stockCounts.low})` },
+          { key: 'out', label: `Out (${stockCounts.out})` },
+        ] as const).map((pill) => {
+          const active = stockFilter === pill.key;
+          return (
+            <Pressable
+              key={pill.key}
+              onPress={() => { safeHaptics.impact(); setStockFilter(pill.key); }}
+              style={{
+                backgroundColor: active ? c.accent : c.surface,
+                borderColor: active ? c.accent : c.border,
+              }}
+              className="px-3.5 py-1.5 rounded-full border active:opacity-75"
+            >
+              <Text style={{ color: active ? '#FFFFFF' : c.textSecondary }} className="text-xs font-bold">
+                {pill.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      <ScrollView
+        className="flex-1 pt-1"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: 110 }}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefetching}
+            onRefresh={() => { void refetch(); }}
+            tintColor={c.accent}
+            colors={[c.accent]}
+          />
+        }
+      >
+        {syncFeedback && !panelVisible && (
+          <View
+            style={{
+              backgroundColor: syncFeedback.includes('Success') ? c.settledTint : c.alertTint,
+              borderColor: syncFeedback.includes('Success') ? c.settled : c.alert,
+            }}
+            className="mx-4 mb-3 p-3 rounded-xl border"
+          >
+            <Text
+              style={{ color: syncFeedback.includes('Success') ? c.settled : c.alert }}
+              className="text-xs font-semibold"
+            >
+              {syncFeedback}
+            </Text>
+          </View>
+        )}
+
         <View className="px-4 mb-4 flex-row justify-between items-center">
           <Text style={{ color: c.textSecondary }} className="text-sm font-bold uppercase tracking-wider">
             Catalog Details
@@ -252,10 +334,12 @@ export default function CRMScreen() {
               <Package size={28} color={c.accent} />
             </View>
             <Text style={{ color: c.textPrimary }} className="text-lg font-bold text-center mb-1">
-              Your Catalog is Empty
+              {stockFilter === 'all' && !searchQuery ? 'Your Catalog is Empty' : 'No Matching Products'}
             </Text>
             <Text style={{ color: c.textSecondary }} className="text-xs text-center mb-6 leading-relaxed px-4">
-              Add your products manually or connect your WhatsApp Business account to auto-import your entire store.
+              {stockFilter === 'all' && !searchQuery
+                ? 'Add your products manually or connect your WhatsApp Business account to auto-import your entire store.'
+                : 'Try clearing your search or switching back to All items.'}
             </Text>
 
             <View className="w-full flex-row" style={{ gap: 10 }}>
@@ -264,8 +348,8 @@ export default function CRMScreen() {
                 style={{ backgroundColor: c.accent }}
                 className="flex-1 py-3.5 rounded-2xl items-center justify-center flex-row active:opacity-80"
               >
-                <Plus size={16} color={isDark ? '#090A0C' : '#FFFFFF'} />
-                <Text style={{ color: isDark ? '#090A0C' : '#FFFFFF' }} className="font-bold text-xs ml-1.5">
+                <Plus size={16} color="#FFFFFF" />
+                <Text style={{ color: '#FFFFFF' }} className="font-bold text-xs ml-1.5">
                   Add Manually
                 </Text>
               </Pressable>
@@ -273,16 +357,16 @@ export default function CRMScreen() {
               <Pressable
                 onPress={isWhatsAppConnected ? handleSyncWhatsApp : () => router.push('/(tabs)/more')}
                 disabled={syncMutation.isPending}
-                style={{ backgroundColor: '#22C55E1A', borderColor: '#22C55E40' }}
+                style={{ backgroundColor: c.settledTint, borderColor: c.settled }}
                 className="flex-1 py-3.5 rounded-2xl border items-center justify-center flex-row active:opacity-80"
               >
                 {syncMutation.isPending ? (
-                  <InlineLoadingDots color="#22C55E" />
+                  <InlineLoadingDots color={c.settled} />
                 ) : (
                   <>
-                    <MessageCircle size={16} color="#22C55E" />
-                    <Text style={{ color: '#22C55E' }} className="font-bold text-xs ml-2">
-                      {isWhatsAppConnected ? 'Sync WhatsApp Catalog' : 'Link WhatsApp'}
+                    <MessageCircle size={16} color={c.settled} />
+                    <Text style={{ color: c.settled }} className="font-bold text-xs ml-2">
+                      {isWhatsAppConnected ? 'Sync WhatsApp' : 'Link WhatsApp'}
                     </Text>
                   </>
                 )}
@@ -297,9 +381,12 @@ export default function CRMScreen() {
             const tone = isOutOfStock ? 'danger' : isLowStock ? 'warning' : 'success';
             const label = isOutOfStock ? 'Out of Stock' : `${stock} in stock`;
             const isWhatsApp = item.source === 'whatsapp';
+            const retailPrice = Number(item.price || 0);
+            const floorPrice = Number(item.floor || retailPrice * 0.85 || 0);
+            const wiggleRoom = Math.max(0, retailPrice - floorPrice);
 
             return (
-              <Animated.View key={item.sku || item.id || index} entering={FadeInDown.delay(index * 40).springify()}>
+              <Animated.View key={item.sku || item.id || index} entering={FadeInDown.delay(Math.min(index, 8) * 35).springify()}>
                 <View style={{ backgroundColor: c.surface, borderColor: c.border, ...shadows.sm }} className="mx-4 mb-4 p-5 rounded-[24px] border">
                   <View className="flex-row justify-between items-start mb-2">
                     <View className="flex-1 pr-3">
@@ -308,9 +395,9 @@ export default function CRMScreen() {
                           {item.name}
                         </Text>
                         {isWhatsApp && (
-                          <View style={{ backgroundColor: '#22C55E1A' }} className="px-2 py-0.5 rounded-full flex-row items-center">
-                            <MessageCircle size={10} color="#22C55E" />
-                            <Text style={{ color: '#22C55E' }} className="text-[10px] font-bold ml-1">WA</Text>
+                          <View style={{ backgroundColor: c.settledTint }} className="px-2 py-0.5 rounded-full flex-row items-center">
+                            <MessageCircle size={10} color={c.settled} />
+                            <Text style={{ color: c.settled }} className="text-[10px] font-bold ml-1">WA</Text>
                           </View>
                         )}
                       </View>
@@ -323,25 +410,28 @@ export default function CRMScreen() {
                       <Pressable
                         onPress={() => openEditPanel(item)}
                         style={{ backgroundColor: c.surfaceAlt }}
-                        className="w-8 h-8 rounded-full items-center justify-center active:opacity-70 mr-2"
+                        className="w-9 h-9 rounded-full items-center justify-center active:opacity-70 mr-2"
                       >
                         <Edit2 size={14} color={c.textPrimary} />
                       </Pressable>
                       <Pressable
                         onPress={() => setPendingDeleteSku(item.sku || item.id)}
                         style={{ backgroundColor: c.dangerSoft }}
-                        className="w-8 h-8 rounded-full items-center justify-center active:opacity-70"
+                        className="w-9 h-9 rounded-full items-center justify-center active:opacity-70"
                       >
                         <Trash2 size={14} color={c.danger} />
                       </Pressable>
                     </View>
                   </View>
 
-                  <View className="flex-row items-center mb-4">
+                  <View className="flex-row items-center flex-wrap mb-4" style={{ gap: 8 }}>
                     <StatusPill label={label} tone={tone} />
+                    {wiggleRoom > 0 && (
+                      <StatusPill label={`Room ₦${wiggleRoom.toLocaleString()}`} tone="neutral" />
+                    )}
                     {isLowStock && !isOutOfStock && (
-                      <Text style={{ color: c.textTertiary }} className="text-xs font-medium ml-3">
-                        Predictive Restock Active
+                      <Text style={{ color: c.textTertiary }} className="text-xs font-medium">
+                        Restock Soon
                       </Text>
                     )}
                   </View>
@@ -352,7 +442,7 @@ export default function CRMScreen() {
                         Retail Price
                       </Text>
                       <Text style={{ color: c.textPrimary, fontVariant: ['tabular-nums'] }} className="text-base font-bold">
-                        ₦{Number(item.price || 0).toLocaleString()}
+                        ₦{retailPrice.toLocaleString()}
                       </Text>
                     </View>
                     <View className="items-end">
@@ -363,7 +453,7 @@ export default function CRMScreen() {
                         <TrendingDown size={12} color={c.danger} />
                       </View>
                       <Text style={{ color: c.textPrimary, fontVariant: ['tabular-nums'] }} className="text-base font-bold">
-                        ₦{Number(item.floor || item.price * 0.85 || 0).toLocaleString()}
+                        ₦{floorPrice.toLocaleString()}
                       </Text>
                     </View>
                   </View>
@@ -450,9 +540,9 @@ export default function CRMScreen() {
             className="py-3.5 rounded-2xl items-center justify-center active:opacity-80 mt-3 mb-6"
           >
             {addMutation.isPending || updateMutation.isPending ? (
-              <InlineLoadingDots color={isDark ? '#090A0C' : '#FFFFFF'} />
+              <InlineLoadingDots color="#FFFFFF" />
             ) : (
-              <Text style={{ color: isDark ? '#090A0C' : '#FFFFFF' }} className="font-bold text-sm">
+              <Text style={{ color: '#FFFFFF' }} className="font-bold text-sm">
                 {editingSku ? 'Save Changes' : 'Add to Catalog'}
               </Text>
             )}
@@ -461,11 +551,11 @@ export default function CRMScreen() {
           {/* Secondary / Optional WhatsApp Catalog Import */}
           {!editingSku && (
             <View
-              style={{ backgroundColor: '#22C55E10', borderColor: '#22C55E25' }}
+              style={{ backgroundColor: c.settledTint, borderColor: c.border }}
               className="p-4 rounded-2xl border mb-6"
             >
               <View className="flex-row items-center mb-1.5">
-                <MessageCircle size={16} color="#22C55E" />
+                <MessageCircle size={16} color={c.settled} />
                 <Text style={{ color: c.textPrimary }} className="font-bold text-xs ml-2">
                   Already have a WhatsApp Business Catalog?
                 </Text>
@@ -478,7 +568,7 @@ export default function CRMScreen() {
                 <Pressable
                   onPress={handleSyncWhatsApp}
                   disabled={syncMutation.isPending}
-                  style={{ backgroundColor: '#22C55E' }}
+                  style={{ backgroundColor: c.settled }}
                   className="flex-1 py-2 rounded-xl flex-row items-center justify-center active:opacity-80"
                 >
                   {syncMutation.isPending ? (
@@ -508,7 +598,7 @@ export default function CRMScreen() {
 
               {syncFeedback && (
                 <Text
-                  style={{ color: syncFeedback.includes('Success') ? '#22C55E' : '#EF4444' }}
+                  style={{ color: syncFeedback.includes('Success') ? c.settled : c.alert }}
                   className="text-xs mt-2 font-medium"
                 >
                   {syncFeedback}
@@ -525,8 +615,8 @@ export default function CRMScreen() {
         title="Remove Product"
         message="Choose whether to archive this product (hides from WhatsApp catalog while preserving past sales data) or permanently delete it."
         itemName={inventory?.find((i: any) => (i.sku || i.id) === pendingDeleteSku)?.name || pendingDeleteSku || undefined}
-        confirmLabel="🗑️ Permanently Delete"
-        softDeleteLabel="📦 Archive (Soft Delete)"
+        confirmLabel="Permanently Delete"
+        softDeleteLabel="Archive (Keep History)"
         onSoftDelete={handleSoftDelete}
         onConfirm={handleDelete}
         onCancel={() => setPendingDeleteSku(null)}

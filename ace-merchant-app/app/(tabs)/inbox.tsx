@@ -1,5 +1,16 @@
-import React, { useMemo, useState, useRef } from 'react';
-import { View, Text, StatusBar, ScrollView, Pressable, Modal, TextInput } from 'react-native';
+import React, { useMemo, useState, useRef, useEffect, useCallback } from 'react';
+import {
+  View,
+  Text,
+  StatusBar,
+  ScrollView,
+  Pressable,
+  Modal,
+  TextInput,
+  RefreshControl,
+  KeyboardAvoidingView,
+  Platform,
+} from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SwipeableDraftCard } from '../../src/components/SwipeableDraftCard';
 import { TinderCardStack } from '../../src/components/TinderCardStack';
@@ -85,17 +96,41 @@ export default function InboxScreen() {
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alert = useAlert();
 
-  const { data: leadsData, isLoading: leadsLoading, isError: leadsError, refetch: refetchLeads } = useUnifiedLeads(leadChannelFilter);
+  const { data: leadsData, isLoading: leadsLoading, isError: leadsError, refetch: refetchLeads, isRefetching: leadsRefetching } = useUnifiedLeads(leadChannelFilter);
   const leadsList: UnifiedLeadRecord[] = leadsData?.leads || [];
   const { data: threadData } = useLeadThread(selectedLeadId);
   const updateLeadMutation = useUpdateLead();
   const draftReplyMutation = useDraftLeadReply();
   const sendReplyMutation = useSendLeadReply();
 
-  const { data: rawCards = [], isLoading } = useInbox();
+  const { data: rawCards = [], isLoading, refetch: refetchInbox, isRefetching: inboxRefetching } = useInbox();
   const cards = useMemo(() => (Array.isArray(rawCards) ? rawCards : []), [rawCards]);
   const { mutate: executeAction } = useExecuteInboxAction();
   const seedMutation = useSeedInboxCards();
+
+  const pendingActionRef = useRef<{
+    cardId: string;
+    action: 'approve' | 'reject' | 'snooze' | 'unsnooze';
+    previousCards: any[];
+  } | null>(null);
+
+  const flushPendingAction = useCallback(() => {
+    const pending = pendingActionRef.current;
+    if (timeoutRef.current) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+    if (pending) {
+      pendingActionRef.current = null;
+      executeAction({ cardId: pending.cardId, action: pending.action as any });
+    }
+  }, [executeAction]);
+
+  useEffect(() => {
+    return () => {
+      flushPendingAction();
+    };
+  }, [flushPendingAction]);
 
   const counts = useMemo(() => {
     const safe = Array.isArray(cards) ? cards : [];
@@ -115,53 +150,59 @@ export default function InboxScreen() {
     return safe.filter((item: any) => item && item.status === 'snoozed');
   }, [cards, activeFilter]);
 
-  const removeCard = (id: string, actionStr: string) => {
-    queryClient.setQueryData(['inboxCards', merchantId], (oldData: any) =>
-      Array.isArray(oldData) ? oldData.filter((card) => card && card.id !== id) : []
-    );
-    showUndoToast(id, actionStr);
-  };
+  const schedulePendingAction = (
+    id: string,
+    action: 'approve' | 'reject' | 'snooze' | 'unsnooze',
+    actionLabel: string,
+    nextCards: any[]
+  ) => {
+    // Commit any prior pending card immediately so nothing is lost
+    flushPendingAction();
 
-  const showUndoToast = (id: string, actionStr: string) => {
-    setUndoToast({ visible: true, action: actionStr, cardId: id });
-    if (timeoutRef.current) clearTimeout(timeoutRef.current);
-    timeoutRef.current = setTimeout(() => setUndoToast((prev) => ({ ...prev, visible: false })), 4500);
+    const previousCards = Array.isArray(cards) ? [...cards] : [];
+    pendingActionRef.current = { cardId: id, action, previousCards };
+    queryClient.setQueryData(['inboxCards', merchantId], nextCards);
+    setUndoToast({ visible: true, action: actionLabel, cardId: id });
+    timeoutRef.current = setTimeout(() => {
+      flushPendingAction();
+      setUndoToast((prev) => ({ ...prev, visible: false }));
+    }, 4500);
   };
 
   const handleUndo = () => {
-    if (undoToast.cardId) {
-      queryClient.invalidateQueries({ queryKey: ['inboxCards', merchantId] });
+    if (timeoutRef.current) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+    const pending = pendingActionRef.current;
+    pendingActionRef.current = null;
+    if (pending) {
+      queryClient.setQueryData(['inboxCards', merchantId], pending.previousCards);
+      safeHaptics.impact();
     }
     setUndoToast({ visible: false, action: '', cardId: null });
-    if (timeoutRef.current) clearTimeout(timeoutRef.current);
   };
 
   const handleApprove = (id: string) => {
-    executeAction({ cardId: id, action: 'approve' });
-    removeCard(id, 'Approved');
+    const nextCards = cards.filter((card: any) => card && card.id !== id);
+    schedulePendingAction(id, 'approve', 'Approved', nextCards);
   };
 
   const handleReject = (id: string) => {
-    executeAction({ cardId: id, action: 'reject' });
-    removeCard(id, 'Rejected');
+    const nextCards = cards.filter((card: any) => card && card.id !== id);
+    schedulePendingAction(id, 'reject', 'Rejected', nextCards);
   };
 
   const handleSnooze = (id: string) => {
-    const target = cards.find((c: any) => c && c.id === id);
+    const target = cards.find((item: any) => item && item.id === id);
     const isAlreadySnoozed = target?.status === 'snoozed';
 
     if (isAlreadySnoozed) {
-      executeAction({ cardId: id, action: 'unsnooze' as any });
-      queryClient.setQueryData(['inboxCards', merchantId], (oldData: any) =>
-        Array.isArray(oldData) ? oldData.map((c) => (c && c.id === id ? { ...c, status: 'pending' } : c)) : []
-      );
-      showUndoToast(id, 'Restored to Active');
+      const nextCards = cards.map((item: any) => (item && item.id === id ? { ...item, status: 'pending' } : item));
+      schedulePendingAction(id, 'unsnooze', 'Restored to Active', nextCards);
     } else {
-      executeAction({ cardId: id, action: 'snooze' });
-      queryClient.setQueryData(['inboxCards', merchantId], (oldData: any) =>
-        Array.isArray(oldData) ? oldData.map((c) => (c && c.id === id ? { ...c, status: 'snoozed' } : c)) : []
-      );
-      showUndoToast(id, 'Snoozed');
+      const nextCards = cards.map((item: any) => (item && item.id === id ? { ...item, status: 'snoozed' } : item));
+      schedulePendingAction(id, 'snooze', 'Snoozed', nextCards);
     }
   };
 
@@ -181,45 +222,49 @@ export default function InboxScreen() {
               Inbox
             </Text>
             <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
-              Swipe right to approve • Swipe left to reject
+              {inboxMode === 'leads'
+                ? 'Unified email & WhatsApp buyer enquiries'
+                : 'Swipe right to approve • Swipe left to reject'}
             </Text>
           </View>
 
           {/* Mode & Action Pill Controls */}
           <View className="flex-row items-center">
-            {/* View Mode Toggle: Card vs Grid */}
-            <View
-              style={{ backgroundColor: c.surface, borderColor: c.border }}
-              className="flex-row items-center p-0.5 rounded-full border mr-2"
-            >
-              <Pressable
-                onPress={() => setViewMode('stack')}
-                style={{ backgroundColor: viewMode === 'stack' ? c.accent : 'transparent' }}
-                className="px-2.5 py-1 rounded-full flex-row items-center active:opacity-80"
+            {/* View Mode Toggle: Card vs Grid (only on Agent Drafts) */}
+            {inboxMode === 'actions' && (
+              <View
+                style={{ backgroundColor: c.surface, borderColor: c.border }}
+                className="flex-row items-center p-0.5 rounded-full border mr-2"
               >
-                <Layers size={13} color={viewMode === 'stack' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textTertiary} />
-                <Text
-                  style={{ color: viewMode === 'stack' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textTertiary }}
-                  className="text-[11px] font-bold ml-1"
+                <Pressable
+                  onPress={() => { safeHaptics.impact(); setViewMode('stack'); }}
+                  style={{ backgroundColor: viewMode === 'stack' ? c.accent : 'transparent' }}
+                  className="px-2.5 py-1 rounded-full flex-row items-center active:opacity-80"
                 >
-                  Cards
-                </Text>
-              </Pressable>
+                  <Layers size={13} color={viewMode === 'stack' ? '#FFFFFF' : c.textTertiary} />
+                  <Text
+                    style={{ color: viewMode === 'stack' ? '#FFFFFF' : c.textTertiary }}
+                    className="text-[11px] font-bold ml-1"
+                  >
+                    Cards
+                  </Text>
+                </Pressable>
 
-              <Pressable
-                onPress={() => setViewMode('list')}
-                style={{ backgroundColor: viewMode === 'list' ? c.accent : 'transparent' }}
-                className="px-2.5 py-1 rounded-full flex-row items-center active:opacity-80"
-              >
-                <LayoutGrid size={13} color={viewMode === 'list' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textTertiary} />
-                <Text
-                  style={{ color: viewMode === 'list' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textTertiary }}
-                  className="text-[11px] font-bold ml-1"
+                <Pressable
+                  onPress={() => { safeHaptics.impact(); setViewMode('list'); }}
+                  style={{ backgroundColor: viewMode === 'list' ? c.accent : 'transparent' }}
+                  className="px-2.5 py-1 rounded-full flex-row items-center active:opacity-80"
                 >
-                  Grid
-                </Text>
-              </Pressable>
-            </View>
+                  <LayoutGrid size={13} color={viewMode === 'list' ? '#FFFFFF' : c.textTertiary} />
+                  <Text
+                    style={{ color: viewMode === 'list' ? '#FFFFFF' : c.textTertiary }}
+                    className="text-[11px] font-bold ml-1"
+                  >
+                    Grid
+                  </Text>
+                </Pressable>
+              </View>
+            )}
 
             <Pressable
               onPress={() => router.push('/(tabs)/chats')}
@@ -329,6 +374,14 @@ export default function InboxScreen() {
               <ScrollView
                 showsVerticalScrollIndicator={false}
                 contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 96 }}
+                refreshControl={
+                  <RefreshControl
+                    refreshing={leadsRefetching}
+                    onRefresh={() => { void refetchLeads(); }}
+                    tintColor={c.accent}
+                    colors={[c.accent]}
+                  />
+                }
               >
                 {leadsList.map((lead) => {
                   const meta = LEAD_STATUS_META[lead.status] || LEAD_STATUS_META.new;
@@ -406,13 +459,13 @@ export default function InboxScreen() {
                   </Text>
                   <View
                     style={{
-                      backgroundColor: isActive ? (isDark ? '#090A0C' : '#FFFFFF') : c.surfaceAlt,
+                      backgroundColor: isActive ? c.accent : c.surfaceAlt,
                     }}
                     className="ml-1.5 px-1.5 py-0.5 rounded-full"
                   >
                     <Text
                       style={{
-                        color: isActive ? (isDark ? '#FFFFFF' : '#090A0C') : c.textTertiary,
+                        color: isActive ? '#FFFFFF' : c.textTertiary,
                       }}
                       className="text-[10px] font-bold"
                     >
@@ -443,6 +496,14 @@ export default function InboxScreen() {
               className="flex-1 px-4 pt-2"
               contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 88 }}
               showsVerticalScrollIndicator={false}
+              refreshControl={
+                <RefreshControl
+                  refreshing={inboxRefetching}
+                  onRefresh={() => { void refetchInbox(); }}
+                  tintColor={c.accent}
+                  colors={[c.accent]}
+                />
+              }
             >
               {visibleCards.map((card: any, i: number) => (
                 <Animated.View key={card.id} entering={FadeInDown.delay(i * 40).springify()}>
@@ -473,6 +534,14 @@ export default function InboxScreen() {
               paddingBottom: Math.max(insets.bottom, 16) + 88,
             }}
             showsVerticalScrollIndicator={false}
+            refreshControl={
+              <RefreshControl
+                refreshing={inboxRefetching}
+                onRefresh={() => { void refetchInbox(); }}
+                tintColor={c.accent}
+                colors={[c.accent]}
+              />
+            }
           >
             <View
               style={{ backgroundColor: c.surface, borderColor: c.border }}
@@ -498,8 +567,8 @@ export default function InboxScreen() {
                   style={{ backgroundColor: c.accent }}
                   className="py-3 px-4 rounded-xl items-center justify-center flex-row active:opacity-80"
                 >
-                  <MessageCircle size={15} color={isDark ? '#090A0C' : '#FFFFFF'} />
-                  <Text style={{ color: isDark ? '#090A0C' : '#FFFFFF' }} className="font-bold text-xs ml-2">
+                  <MessageCircle size={15} color="#FFFFFF" />
+                  <Text style={{ color: '#FFFFFF' }} className="font-bold text-xs ml-2">
                     Open Live Customer Chats →
                   </Text>
                 </Pressable>
@@ -528,7 +597,10 @@ export default function InboxScreen() {
           animationType="slide"
           onRequestClose={() => setSelectedLeadId(null)}
         >
-          <View style={{ flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.45)' }}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            style={{ flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.45)' }}
+          >
             <Pressable style={{ flex: 1 }} onPress={() => setSelectedLeadId(null)} />
             <View
               style={{
@@ -681,7 +753,7 @@ export default function InboxScreen() {
                 </View>
               </ScrollView>
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </Modal>
 
         {/* Figma Calm 3-Beat Confirmation Sheet (Decide -> Confirm -> Record) */}

@@ -189,7 +189,7 @@ export function CustomAlertModal({
       default:
         return {
           bg: c.accent,
-          text: isDark ? '#090A0C' : '#FFFFFF',
+          text: '#FFFFFF',
           border: 'transparent',
         };
     }

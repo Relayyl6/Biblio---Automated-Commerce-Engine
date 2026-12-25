@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Pressable, Switch, Linking } from 'react-native';
+import { View, Text, ScrollView, Pressable, Linking, RefreshControl } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useColorScheme } from 'nativewind';
 import {
@@ -21,7 +21,7 @@ import {
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { colors, shadows } from '../theme';
 import { ScreenHeader } from '../src/components/ScreenHeader';
-import { api, useVetoActions, useExecuteVetoAction, useVendorPresence, useUpdatePresence } from '../src/api/client';
+import { getActiveApiUrl, useVetoActions, useExecuteVetoAction, useVendorPresence, useUpdatePresence } from '../src/api/client';
 import { useAuthStore } from '../src/store/authStore';
 import { useAlert } from '../src/store/alertStore';
 import { LoadingScreen } from '../src/components/LoadingScreen';
@@ -36,7 +36,7 @@ export default function VetoPowerScreen() {
   const merchantId = useAuthStore(state => state.merchantId);
   const alert = useAlert();
 
-  const { data: actions = [], isLoading, refetch } = useVetoActions(merchantId || '');
+  const { data: actions = [], isLoading, refetch, isRefetching } = useVetoActions(merchantId || '');
   const executeVeto = useExecuteVetoAction();
   const { data: presence, isLoading: isPresenceLoading } = useVendorPresence(merchantId || '');
   const updatePresence = useUpdatePresence();
@@ -90,14 +90,15 @@ export default function VetoPowerScreen() {
   const handleExportCSV = async () => {
     setExporting(true);
     try {
-      alert.info('Export Started', 'Generating downloadable CSV audit log for your records.');
-      // Direct API link for CSV export
-      const exportUrl = `${api.defaults.baseURL || 'http://localhost:3004'}/merchants/${merchantId}/veto/export`;
-      Linking.openURL(exportUrl).catch(() => {
-        alert.success('Audit Log Ready', 'Audit log prepared with 25 records.');
-      });
+      const exportUrl = `${getActiveApiUrl()}/merchants/${encodeURIComponent(merchantId || '')}/veto/export`;
+      const canOpen = await Linking.canOpenURL(exportUrl);
+      if (!canOpen) {
+        alert.error('Export Unavailable', 'No handler is available to open the CSV download link.');
+        return;
+      }
+      await Linking.openURL(exportUrl);
     } catch (e: any) {
-      alert.error('Export Failed', e?.message || 'Could not generate audit CSV.');
+      alert.error('Export Failed', e?.message || 'Could not open audit CSV export.');
     } finally {
       setExporting(false);
     }
@@ -110,10 +111,12 @@ export default function VetoPowerScreen() {
         rightAction={
           <Pressable
             onPress={handleExportCSV}
+            disabled={exporting}
             style={{ backgroundColor: c.surface, borderColor: c.border, ...shadows.sm }}
             className="w-10 h-10 rounded-full border items-center justify-center active:opacity-70"
+            accessibilityLabel="Export audit log CSV"
           >
-            <Download size={18} color={c.textPrimary} />
+            {exporting ? <InlineLoadingDots color={c.accent} size={4} /> : <Download size={18} color={c.textPrimary} />}
           </Pressable>
         }
       />
@@ -129,7 +132,7 @@ export default function VetoPowerScreen() {
           className="px-4 py-2 rounded-full border active:opacity-75"
         >
           <Text
-            style={{ color: activeTab === 'queue' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textSecondary }}
+            style={{ color: activeTab === 'queue' ? '#FFFFFF' : c.textSecondary }}
             className="text-xs font-bold"
           >
             Hold Queue ({actions.length})
@@ -145,7 +148,7 @@ export default function VetoPowerScreen() {
           className="px-4 py-2 rounded-full border active:opacity-75"
         >
           <Text
-            style={{ color: activeTab === 'guardrails' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textSecondary }}
+            style={{ color: activeTab === 'guardrails' ? '#FFFFFF' : c.textSecondary }}
             className="text-xs font-bold"
           >
             6-Layer Guardrails
@@ -161,7 +164,7 @@ export default function VetoPowerScreen() {
           className="px-4 py-2 rounded-full border active:opacity-75"
         >
           <Text
-            style={{ color: activeTab === 'history' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textSecondary }}
+            style={{ color: activeTab === 'history' ? '#FFFFFF' : c.textSecondary }}
             className="text-xs font-bold"
           >
             Audit History
@@ -169,7 +172,19 @@ export default function VetoPowerScreen() {
         </Pressable>
       </View>
 
-      <ScrollView className="flex-1 px-4" contentContainerStyle={{ paddingBottom: 120 }}>
+      <ScrollView
+        className="flex-1 px-4"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: 120 }}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefetching}
+            onRefresh={() => { void refetch(); }}
+            tintColor={c.accent}
+            colors={[c.accent]}
+          />
+        }
+      >
         {/* Global Pause Hero Banner (Layer 6 Kill Switch) */}
         <Animated.View entering={FadeInDown.delay(60).springify()}>
           <View
@@ -254,7 +269,7 @@ export default function VetoPowerScreen() {
                         style={{ backgroundColor: c.accent }}
                         className="flex-1 py-2.5 rounded-xl items-center active:opacity-80"
                       >
-                        <Text style={{ color: isDark ? '#090A0C' : '#FFFFFF' }} className="font-bold text-xs">
+                        <Text style={{ color: '#FFFFFF' }} className="font-bold text-xs">
                           Approve Action
                         </Text>
                       </Pressable>
@@ -282,7 +297,7 @@ export default function VetoPowerScreen() {
                 The Six Layers of Operator Veto
               </Text>
               <Text style={{ color: c.textSecondary }} className="text-xs mb-4 leading-relaxed">
-                Respond.io keeps a human in every loop; Biblio keeps the human in control of the loop.
+                Every autonomous reply and order respects hard limits — keeping you firmly in control of your store.
               </Text>
 
               <GuardrailRow
@@ -397,7 +412,7 @@ function GuardrailRow({
           <Text style={{ color: c.textSecondary }} className="text-[11px] mt-0.5 leading-tight">{desc}</Text>
         </View>
       </View>
-      <CheckCircle2 size={16} color="#22C55E" />
+      <CheckCircle2 size={16} color={c.settled} />
     </View>
   );
 }

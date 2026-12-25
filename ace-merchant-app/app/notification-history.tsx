@@ -264,9 +264,9 @@ export default function NotificationHistoryScreen() {
 
                         <View className="flex-row items-center justify-between pt-2 border-t" style={{ borderColor: c.border }}>
                           <View className="flex-row items-center">
-                            <CheckCircle2 size={13} color={event.status === 'failed' ? c.danger : '#10B981'} />
+                            <CheckCircle2 size={13} color={event.status === 'failed' ? c.danger : c.settled} />
                             <Text
-                              style={{ color: event.status === 'failed' ? c.danger : '#10B981' }}
+                              style={{ color: event.status === 'failed' ? c.danger : c.settled }}
                               className="text-[11px] font-bold ml-1"
                             >
                               {event.status === 'delivered' ? 'Carrier Delivered' : event.status === 'failed' ? 'Delivery Issue' : 'Queued / In Flight'}

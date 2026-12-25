@@ -1,5 +1,15 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Pressable, TextInput, Modal, RefreshControl } from 'react-native';
+import {
+  View,
+  Text,
+  ScrollView,
+  Pressable,
+  TextInput,
+  Modal,
+  RefreshControl,
+  KeyboardAvoidingView,
+  Platform,
+} from 'react-native';
 import { useRouter } from 'expo-router';
 import { useColorScheme } from 'nativewind';
 import {
@@ -53,8 +63,8 @@ export default function TokensScreen({ isTab = false }: { isTab?: boolean }) {
 
   if (isLoading) return <LoadingScreen />;
 
-  const balanceTokens = tokenData?.balance_tokens ?? (isError ? 0 : 50000);
-  const balanceNaira = tokenData?.balance_naira ?? (isError ? 0 : 5000);
+  const balanceTokens = Number(tokenData?.balance_tokens ?? 0);
+  const balanceNaira = Number(tokenData?.balance_naira ?? 0);
   const dailyCap = tokenData?.daily_cap ?? 15000;
   const monthlyCap = tokenData?.monthly_cap ?? 100000;
   const spentToday = tokenData?.spent_today ?? 0;
@@ -247,8 +257,8 @@ export default function TokensScreen({ isTab = false }: { isTab?: boolean }) {
                 style={{ backgroundColor: c.accent }}
                 className="flex-1 py-3 rounded-2xl items-center flex-row justify-center active:opacity-85"
               >
-                <Zap size={16} color={isDark ? '#090A0C' : '#FFFFFF'} style={{ marginRight: 6 }} />
-                <Text style={{ color: isDark ? '#090A0C' : '#FFFFFF' }} className="font-bold text-sm">
+                <Zap size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
+                <Text style={{ color: '#FFFFFF' }} className="font-bold text-sm">
                   Top Up Compute
                 </Text>
               </Pressable>
@@ -293,7 +303,11 @@ export default function TokensScreen({ isTab = false }: { isTab?: boolean }) {
               <View
                 style={{
                   backgroundColor: monthlyPercentageUsed > 90 ? c.danger : monthlyPercentageUsed > 75 ? c.warning : c.accent,
-                  width: `${Math.min(100, Math.max(5, Number.isFinite(monthlyPercentageUsed) ? monthlyPercentageUsed : 0))}%`,
+                  width: `${
+                    Number.isFinite(monthlyPercentageUsed) && monthlyPercentageUsed > 0
+                      ? Math.min(100, Math.max(2, monthlyPercentageUsed))
+                      : 0
+                  }%`,
                   height: '100%',
                 }}
               />
@@ -349,8 +363,8 @@ export default function TokensScreen({ isTab = false }: { isTab?: boolean }) {
       </ScrollView>
 
       {/* Spend Caps Modal */}
-      <Modal visible={showCapsModal} animationType="slide" transparent>
-        <View className="flex-1 justify-end bg-black/60">
+      <Modal visible={showCapsModal} animationType="slide" transparent onRequestClose={() => setShowCapsModal(false)}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} className="flex-1 justify-end bg-black/60">
           <View style={{ backgroundColor: c.surface }} className="p-6 rounded-t-[32px]">
             <View className="flex-row justify-between items-center mb-4">
               <Text style={{ color: c.textPrimary }} className="text-lg font-bold">
@@ -398,20 +412,20 @@ export default function TokensScreen({ isTab = false }: { isTab?: boolean }) {
               className="py-3.5 rounded-2xl items-center"
             >
               {updateCapsMutation.isPending ? (
-                <InlineLoadingDots color={isDark ? '#090A0C' : '#FFFFFF'} />
+                <InlineLoadingDots color="#FFFFFF" />
               ) : (
-                <Text style={{ color: isDark ? '#090A0C' : '#FFFFFF' }} className="font-bold text-base">
+                <Text style={{ color: '#FFFFFF' }} className="font-bold text-base">
                   Save Spend Caps
                 </Text>
               )}
             </Pressable>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Top Up Modal */}
-      <Modal visible={showTopUpModal} animationType="slide" transparent>
-        <View className="flex-1 justify-end bg-black/60">
+      <Modal visible={showTopUpModal} animationType="slide" transparent onRequestClose={() => setShowTopUpModal(false)}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} className="flex-1 justify-end bg-black/60">
           <View style={{ backgroundColor: c.surface }} className="p-6 rounded-t-[32px]">
             <View className="flex-row justify-between items-center mb-4">
               <Text style={{ color: c.textPrimary }} className="text-lg font-bold">
@@ -433,7 +447,7 @@ export default function TokensScreen({ isTab = false }: { isTab?: boolean }) {
                   onPress={() => handleSelectTopUp(tier)}
                   disabled={topUpMutation.isPending}
                   style={{
-                    backgroundColor: tier.popular ? (isDark ? '#1E293B' : '#EFF6FF') : c.surfaceAlt,
+                    backgroundColor: tier.popular ? c.accentSoft : c.surfaceAlt,
                     borderColor: tier.popular ? c.accent : c.border,
                   }}
                   className="p-4 rounded-2xl border flex-row items-center justify-between active:opacity-75"
@@ -445,7 +459,7 @@ export default function TokensScreen({ isTab = false }: { isTab?: boolean }) {
                       </Text>
                       {tier.popular && (
                         <View style={{ backgroundColor: c.accent }} className="px-2 py-0.5 rounded-full ml-2">
-                          <Text style={{ color: isDark ? '#090A0C' : '#FFFFFF' }} className="text-[10px] font-bold">
+                          <Text style={{ color: '#FFFFFF' }} className="text-[10px] font-bold">
                             Popular
                           </Text>
                         </View>
@@ -476,13 +490,13 @@ export default function TokensScreen({ isTab = false }: { isTab?: boolean }) {
                 style={{ backgroundColor: c.accent }}
                 className="px-5 rounded-2xl items-center justify-center"
               >
-                <Text style={{ color: isDark ? '#090A0C' : '#FFFFFF' }} className="font-bold text-sm">
+                <Text style={{ color: '#FFFFFF' }} className="font-bold text-sm">
                   Add
                 </Text>
               </Pressable>
             </View>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );

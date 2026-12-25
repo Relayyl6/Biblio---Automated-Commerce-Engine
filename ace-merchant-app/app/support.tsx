@@ -700,7 +700,7 @@ export default function SupportScreen() {
                 Controller & Inquiries
               </Text>
               <Text style={{ color: c.textSecondary }} className="text-xs">
-                Data Controller: <Text className="font-bold text-white">{DATA_CONTROLLER}</Text>
+                Data Controller: <Text style={{ color: c.textPrimary }} className="font-bold">{DATA_CONTROLLER}</Text>
               </Text>
               <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
                 Privacy Email:{' '}
@@ -716,7 +716,7 @@ export default function SupportScreen() {
               className="py-3.5 rounded-2xl items-center justify-center active:opacity-80"
             >
               <Text
-                style={{ color: isDark ? '#090A0C' : '#FFFFFF' }}
+                style={{ color: '#FFFFFF' }}
                 className="font-bold text-sm"
               >
                 Close Article

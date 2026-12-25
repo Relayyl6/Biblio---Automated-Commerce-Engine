@@ -45,9 +45,9 @@ function PanelSaveButton({ onPress, label = 'Save changes', isLoading }: { onPre
   return (
     <Pressable onPress={onPress} disabled={isLoading} style={{ backgroundColor: c.accent }} className="py-3.5 rounded-xl items-center active:opacity-80 mt-2">
       {isLoading ? (
-        <InlineLoadingDots color={colorScheme === 'dark' ? '#090A0C' : '#FFFFFF'} />
+        <InlineLoadingDots color="#FFFFFF" />
       ) : (
-        <Text style={{ color: colorScheme === 'dark' ? '#090A0C' : '#FFFFFF' }} className="font-bold text-sm">
+        <Text style={{ color: '#FFFFFF' }} className="font-bold text-sm">
           {label}
         </Text>
       )}

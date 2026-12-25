@@ -151,9 +151,9 @@ export function ChatInputBar({
             className="ml-2.5 w-11 h-11 rounded-full items-center justify-center active:opacity-80"
           >
             {isSending ? (
-              <InlineLoadingDots color={isDark ? '#090A0C' : '#FFFFFF'} size={5} />
+              <InlineLoadingDots color="#FFFFFF" size={5} />
             ) : (
-              <Send size={18} color={canSend ? (isDark ? '#090A0C' : '#FFFFFF') : c.textTertiary} />
+              <Send size={18} color={canSend ? '#FFFFFF' : c.textTertiary} />
             )}
           </Pressable>
         )}

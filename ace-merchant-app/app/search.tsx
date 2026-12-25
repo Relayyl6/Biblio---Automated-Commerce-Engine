@@ -99,7 +99,12 @@ export default function SearchScreen() {
         </Animated.View>
       </View>
 
-      <ScrollView className="flex-1 px-4" keyboardShouldPersistTaps="handled">
+      <ScrollView
+        className="flex-1 px-4"
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: 120 }}
+      >
         {isLoading && hasQuery ? (
           <SearchSkeleton count={5} />
         ) : hasQuery ? (

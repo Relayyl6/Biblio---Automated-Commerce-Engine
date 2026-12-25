@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { View, Text, ScrollView, Pressable, StatusBar } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { View, Text, ScrollView, Pressable, StatusBar, RefreshControl } from 'react-native';
 import {
   Search,
   Activity,
@@ -38,13 +38,30 @@ import { MarketReceipt } from '../../src/components/MarketReceipt';
 import { safeHaptics } from '../../src/utils/sanitizers';
 
 export default function CommandCenterScreen() {
-  const { data, isLoading } = usePulseData();
-  const { data: products } = useProducts();
-  const { data: config } = useMerchantConfig();
+  const { data, isLoading, refetch: refetchPulse } = usePulseData();
+  const { data: products, refetch: refetchProducts } = useProducts();
+  const { data: config, refetch: refetchConfig } = useMerchantConfig();
   const updateConfigMutation = useUpdateMerchantConfig();
-  const { data: rawInbox } = useInbox();
-  const { data: rawChats } = useChats();
-  const { data: vendorStatus } = useVendorStatus();
+  const { data: rawInbox, refetch: refetchInbox } = useInbox();
+  const { data: rawChats, refetch: refetchChats } = useChats();
+  const { data: vendorStatus, refetch: refetchVendorStatus } = useVendorStatus();
+  const [refreshing, setRefreshing] = useState(false);
+
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await Promise.allSettled([
+        refetchPulse(),
+        refetchProducts(),
+        refetchConfig(),
+        refetchInbox(),
+        refetchChats(),
+        refetchVendorStatus(),
+      ]);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refetchPulse, refetchProducts, refetchConfig, refetchInbox, refetchChats, refetchVendorStatus]);
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colorScheme } = useColorScheme();
@@ -254,6 +271,16 @@ export default function CommandCenterScreen() {
       className="flex-1"
       contentContainerStyle={{ paddingBottom: 140 }}
       showsVerticalScrollIndicator={false}
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={() => {
+            void handleRefresh();
+          }}
+          tintColor={c.accent}
+          colors={[c.accent]}
+        />
+      }
     >
       {/* ── 1. Top Bar: "Your shop" + Live Pause/Resume Pill + Settings ── */}
       <View className="px-5 flex-row justify-between items-center mb-3">
