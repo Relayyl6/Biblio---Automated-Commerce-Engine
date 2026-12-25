@@ -2947,14 +2947,18 @@ app.get("/merchants/:merchantId/notification-history", async (req, reply) => {
 
     // 2. Query audit_logs for notification and delivery events
     const auditRows = await sql`
-      SELECT id, action, metadata, timestamp, 'audit' as source
+      SELECT id, action, metadata, created_at AS timestamp, 'audit' as source
       FROM audit_logs
       WHERE merchant_id = ${merchantId}
+        AND action NOT LIKE 'training:%'
         AND (service IN ('vendor-communique', 'status-poster', 'notifications', 'logistics-api', 'comms-router', 'ai-negotiator')
              OR action ILIKE '%notif%' OR action ILIKE '%escalat%' OR action ILIKE '%status%' OR action ILIKE '%sms%' OR action ILIKE '%order%')
-      ORDER BY timestamp DESC
+      ORDER BY created_at DESC
       LIMIT ${limit} OFFSET ${offset}
-    `.catch(() => []);
+    `.catch((err: any) => {
+      app.log.warn({ err: err?.message }, "notification-history: audit_logs query failed");
+      return [];
+    });
 
     // 3. Query status_log for WhatsApp broadcast events
     const statusRows = await sql`
@@ -3063,10 +3067,11 @@ app.get("/merchants/:merchantId/notification-history", async (req, reply) => {
       };
     });
 
-    // Merge, deduplicate by ID & semantic key, and sort descending
+    // Merge, deduplicate by ID & cross-source semantic key, and sort descending
+    const notifIds = new Set(formattedNotifs.map((n: any) => n.id));
     const rawAll = [...formattedNotifs, ...formattedAudit];
     const seenIds = new Set<string>();
-    const seenSemantic = new Set<string>();
+    const seenNotifSemantic = new Set<string>();
     const deduplicated = [];
 
     for (const evt of rawAll) {
@@ -3075,8 +3080,13 @@ app.get("/merchants/:merchantId/notification-history", async (req, reply) => {
 
       const timeBucket = Math.floor(new Date(evt.timestamp).getTime() / 15000); // 15s window
       const semanticKey = `${evt.channel}:${evt.title.toLowerCase().trim()}:${String(evt.body || '').trim().toLowerCase().slice(0, 140)}:${timeBucket}`;
-      if (seenSemantic.has(semanticKey)) continue;
-      seenSemantic.add(semanticKey);
+      if (notifIds.has(evt.id)) {
+        // Always keep distinct rows persisted in the dedicated notifications table
+        seenNotifSemantic.add(semanticKey);
+      } else if (seenNotifSemantic.has(semanticKey)) {
+        // Skip duplicate audit_logs echo when the dedicated notification row already exists
+        continue;
+      }
 
       deduplicated.push(evt);
     }

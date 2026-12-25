@@ -63,7 +63,7 @@ export async function logPushNotificationToHistory(
         metadata: { ...data, referenceId: rawOrderId || requestId },
       };
 
-      queryClient.setQueryData(['notificationHistory', merchantId], (old: any) => {
+      queryClient.setQueriesData({ queryKey: ['notificationHistory', merchantId] }, (old: any) => {
         if (!old || !Array.isArray(old.events)) return old;
         if (old.events.some((e: any) => e.id === optimisticEvent.id)) return old;
         return {

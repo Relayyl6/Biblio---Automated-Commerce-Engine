@@ -414,7 +414,7 @@ export default function NotificationsScreen() {
         trigger: null, // deliver immediately
       });
 
-      await logPushNotificationToHistory(merchantId, {
+      const saved = await logPushNotificationToHistory(merchantId, {
         requestId: identifier || orderIdRef,
         title,
         body,
@@ -424,9 +424,13 @@ export default function NotificationsScreen() {
         queryClient,
       });
 
-      alert.success('Push Notification Dispatched', 'Check your notification tray — this alert is now saved in your Notification History too.');
+      if (saved) {
+        alert.success('Push Notification Dispatched', 'Check your notification tray — this alert is now saved in your Alert History.');
+      } else {
+        alert.warning('Sent on Device Only', 'Push appeared on your phone, but we could not save it to Alert History right now. Check your connection and try again.');
+      }
     } catch (err: any) {
-      await logPushNotificationToHistory(merchantId, {
+      const saved = await logPushNotificationToHistory(merchantId, {
         requestId: orderIdRef,
         title,
         body,
@@ -435,7 +439,11 @@ export default function NotificationsScreen() {
         data: { type: 'order_verified', orderId: orderIdRef },
         queryClient,
       });
-      alert.info('Test Push Notification', '₦45,000 payment alert sent and saved to your Notification History.');
+      if (saved) {
+        alert.info('Saved to Alert History', 'Local push preview was unavailable, so the test alert was recorded in your Alert History.');
+      } else {
+        alert.error('Test Notification Failed', err?.message || 'Could not deliver or log the test alert right now.');
+      }
     }
   }
 
