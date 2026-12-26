@@ -8,6 +8,7 @@ import type { VendorConfig } from "./sessionManager.js";
 import { parseVendorSubmission, flushVendorBuffer, isVendorBuffering } from "./inventoryParser.js";
 import { resolveMessageContent, unwrapWAMessage } from "./mediaProcessor.js";
 import { isSourceCommand, handleSourceCommand } from "./sourceCommandHandler.js";
+import { ChatClassifier } from "../../merchant-api/src/services/ChatClassifier.js";
 
 function extractRawText(msg: WAMessage): string {
   const m = unwrapWAMessage(msg.message);
@@ -41,7 +42,7 @@ export async function classifyAndRoute(
 ): Promise<void> {
   const rawText = extractRawText(msg);
   const isFromMe = !!msg.key.fromMe;
-  const selfJid = msg.key.remoteJid || (vendor.business_line_number ? `${vendor.business_line_number}@s.whatsapp.net` : null);
+  const sockSelfPhone = sock.user?.id ? jidToPhone(sock.user.id) : "";
 
   const vendorPersonalPhone = normalisePhone(vendor.personal_number || "");
   const vendorBusinessPhone = normalisePhone(vendor.business_line_number || "");
@@ -57,40 +58,54 @@ export async function classifyAndRoute(
 
   if (isFromMe) {
     const receiverJid = msg.key.remoteJid;
-    const receiverPhone = receiverJid ? jidToPhone(receiverJid) : "";
-    const isSelfNote = isPhoneMatch(receiverPhone, vendorBusinessPhone) || receiverJid === selfJid;
-
-    if (isSelfNote) {
-      // Merchant's Note-to-Self ("Message yourself") is explicitly excluded from the agent loop.
-      // The merchant's personal notes remain private. The merchant interacts with the autonomous
-      // Biblio Agent directly through the Biblio WhatsApp Agent contact.
+    if (!receiverJid || receiverJid.endsWith('@g.us') || receiverJid === 'status@broadcast' || receiverJid.endsWith('@newsletter') || receiverJid.endsWith('@broadcast')) {
       return;
     }
 
-    // Human operator (vendor) replied via their linked WhatsApp device to a customer!
-    // We must pause the AI and log the message.
-    if (receiverJid && !receiverJid.endsWith('@g.us') && receiverJid !== 'status@broadcast' && !isSelfNote) {
-      const customerId = jidToPhone(receiverJid);
-      const merchantId = vendor.merchant_id;
-      const content = extractRawText(msg);
-      
-      sql`
-        INSERT INTO conversation_messages (merchant_id, customer_id, source, content)
-        VALUES (${merchantId}, ${customerId}, 'human_operator', ${content})
-      `.catch(e => logger.error("Log failed", e));
-      
-      const arcKey = `arc:${merchantId}:${customerId}`;
-      redis.get(arcKey).then(rawArc => {
-        if (rawArc) {
-          let arc = JSON.parse(rawArc);
-          if (arc.stage !== 'paused') {
-            arc.stage = 'paused';
-            redis.setex(arcKey, 60 * 60 * 24, JSON.stringify(arc));
-            logger.log(`[MessageClassifier] Paused AI for customer ${customerId} due to manual vendor reply.`);
-          }
-        }
-      }).catch(e => logger.error("Arc pause failed", e));
+    const resolvedReceiverJid = (await resolveSenderJid(msg, sock, vendor.id)) || receiverJid;
+    const customerId = jidToPhone(resolvedReceiverJid);
+    const isSelfNote =
+      isPhoneMatch(customerId, vendorBusinessPhone) ||
+      (sockSelfPhone ? isPhoneMatch(customerId, sockSelfPhone) : false);
+
+    if (isSelfNote) {
+      // Merchant's Note-to-Self ("Message yourself") is explicitly excluded from the agent loop.
+      return;
     }
+
+    // Human operator (vendor) replied via their linked WhatsApp device to a customer.
+    // Log message, mark vendor recently replied using the exact keys debounce.ts reads,
+    // clear last_inbound_time so the SLA timer resets, and pause the AI arc for 24h.
+    const merchantId = vendor.merchant_id;
+    const content = rawText || (hasImage ? '[Image]' : hasAudio ? '[Audio]' : '[Media]');
+
+    sql`
+      INSERT INTO conversation_messages (merchant_id, customer_id, source, content, metadata)
+      VALUES (
+        ${merchantId},
+        ${customerId},
+        'human_operator',
+        ${content},
+        ${JSON.stringify({ sourceJid: receiverJid, waMessageId: msg.key.id || undefined })}::jsonb
+      )
+    `.catch(e => logger.error("[MessageClassifier] Log failed", e));
+
+    await Promise.all([
+      redis.set(`presence:vendor:${merchantId}:chat:${customerId}`, "replied", "EX", 600).catch(() => {}),
+      redis.set(`presence:vendor:${merchantId}:last_manual_reply`, Date.now().toString(), "EX", 3600).catch(() => {}),
+      redis.del(`last_inbound_time:${merchantId}:${customerId}`).catch(() => {}),
+    ]);
+
+    redis.get(`arc:${merchantId}:${customerId}`).then(rawArc => {
+      if (rawArc) {
+        const arc = JSON.parse(rawArc);
+        if (arc.stage !== 'paused') {
+          arc.stage = 'paused';
+          redis.setex(`arc:${merchantId}:${customerId}`, 60 * 60 * 24, JSON.stringify(arc)).catch(() => {});
+          logger.log(`[MessageClassifier] Paused AI for customer ${customerId} due to manual vendor reply.`);
+        }
+      }
+    }).catch(e => logger.error("[MessageClassifier] Arc pause failed", e));
     return;
   }
 
@@ -191,20 +206,21 @@ async function routeToNegotiator(
     content,
   };
 
-  // Refresh the 24h service window key for compatibility with outbound.ts
-  // cost-classification logic. In Baileys mode all messages are free, but
-  // keeping this key means the classifyWindow() function still works correctly.
+  // Refresh the 24h service window key and record the first unanswered inbound timestamp (NX)
+  // so VendorPresence 'present' SLA fallback measures wait time from the customer's first unanswered msg.
   const windowKey = `conv:${fromPhone}:window`;
   const merchantWindowKey = `conv:${vendor.merchant_id}:${fromPhone}:window`;
+  const lastInboundKey = `last_inbound_time:${vendor.merchant_id}:${fromPhone}`;
   const windowExpiresAt = timestamp + 24 * 60 * 60 * 1000;
   await Promise.all([
     redis.set(windowKey, String(windowExpiresAt), "EX", 60 * 60 * 25),
     redis.set(merchantWindowKey, String(windowExpiresAt), "EX", 60 * 60 * 25),
-  ]).catch(err => logger.error("[MessageClassifier] Non-critical audit log failed", err));
+    redis.set(lastInboundKey, String(timestamp), "EX", 60 * 60 * 24, "NX"),
+  ]).catch(err => logger.error("[MessageClassifier] Non-critical Redis window update failed", err));
 
-  
-  // Log customer message to Expo Hub DB with WhatsApp pushName when present
+  // Always log customer DM to Expo Hub DB first so every message appears in the app regardless of classification
   const pushName = typeof msg.pushName === "string" && msg.pushName.trim() ? msg.pushName.trim() : undefined;
+  const displayContent = extractRawText(msg) || '[Media]';
   const msgMeta = {
     ...(pushName ? { pushName, customerName: pushName } : {}),
     sourceJid: msg.key.remoteJid || undefined,
@@ -212,8 +228,31 @@ async function routeToNegotiator(
   };
   sql`
     INSERT INTO conversation_messages (merchant_id, customer_id, source, content, metadata)
-    VALUES (${vendor.merchant_id}, ${fromPhone}, 'customer', ${extractRawText(msg) || '[Media]'}, ${JSON.stringify(msgMeta)}::jsonb)
-  `.catch(e => logger.error("Log failed", e));
+    VALUES (${vendor.merchant_id}, ${fromPhone}, 'customer', ${displayContent}, ${JSON.stringify(msgMeta)}::jsonb)
+  `.catch(e => logger.error("[MessageClassifier] Log failed", e));
+
+  // Classify business vs personal vs uncertain (quarantines uncertain threads for vendor review in-app)
+  const classification = await ChatClassifier.classifyChat(
+    vendor.merchant_id,
+    fromPhone,
+    displayContent,
+    fromPhone,
+    pushName
+  ).catch(err => {
+    logger.warn("[MessageClassifier] ChatClassifier error — skipping auto-reply safety block", { err: err?.message, fromPhone });
+    return null;
+  });
+
+  if (classification && !classification.canAutoReply) {
+    logger.info("[MessageClassifier] Chat logged in app; holding auto-reply per classification", {
+      merchantId: vendor.merchant_id,
+      fromPhone,
+      classification: classification.classification,
+      vendorOverride: classification.vendorOverride,
+      isSoftMode: classification.isSoftMode,
+    });
+    return;
+  }
 
   await enqueueInboundMessage(inbound);
 

@@ -155,6 +155,31 @@ export async function enqueueBiblioAgentMessage(msg: InboundMessage): Promise<vo
   );
 }
 
+function parsePhoneList(raw: any): string[] {
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+  return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
+}
+
+function matchesPhoneEntry(customerId: string, entry: string): boolean {
+  const clean = entry.trim();
+  if (clean.length < 4) return false;
+  if (customerId.includes(clean) || clean.includes(customerId)) return true;
+  if (customerId.endsWith("@lid") || clean.endsWith("@lid")) return false;
+  const custDigits = customerId.replace(/\D/g, "");
+  const entryDigits = clean.replace(/\D/g, "");
+  if (custDigits.length < 7 || entryDigits.length < 7) return false;
+  const custTail = custDigits.startsWith("234") ? custDigits.slice(3) : custDigits.startsWith("0") ? custDigits.slice(1) : custDigits;
+  const entryTail = entryDigits.startsWith("234") ? entryDigits.slice(3) : entryDigits.startsWith("0") ? entryDigits.slice(1) : entryDigits;
+  return custTail.length >= 7 && custTail === entryTail;
+}
+
 /**
  * Evaluates whether Biblio should take a conversation turn or yield to vendor presence / killswitches / settings.
  * Single source of truth evaluation: presence schedule, SLA, grace windows, Cover Me, Hands Off,
@@ -199,6 +224,9 @@ export async function shouldBiblioTakeTurn(
       if (vendor_override === 'personal' || vendor_override === 'ignore' || (!vendor_override && classification === 'personal')) {
         return { proceed: false, reason: "personal_contact_pre_authorized" };
       }
+      if (!vendor_override && classification === 'uncertain') {
+        return { proceed: false, reason: "awaiting_business_classification" };
+      }
     }
 
     // 4. Deny List & Allow List
@@ -215,18 +243,14 @@ export async function shouldBiblioTakeTurn(
 
     const m = merchantRows[0];
     if (m) {
-      let denyList: string[] = [];
-      if (typeof m.deny_list === 'string') {
-        try { denyList = JSON.parse(m.deny_list); } catch { denyList = []; }
-      } else if (Array.isArray(m.deny_list)) {
-        denyList = m.deny_list;
+      const denyList = parsePhoneList(m.deny_list);
+      if (denyList.some((entry) => matchesPhoneEntry(customerId, entry))) {
+        return { proceed: false, reason: "sender_in_deny_list" };
       }
 
-      if (denyList.some((denied) => {
-        const clean = typeof denied === 'string' ? denied.trim() : '';
-        return clean.length >= 4 && (customerId.includes(clean) || clean.includes(customerId));
-      })) {
-        return { proceed: false, reason: "sender_in_deny_list" };
+      const allowList = parsePhoneList(m.allow_list).filter((entry) => entry.trim().length >= 4);
+      if (allowList.length > 0 && !allowList.some((entry) => matchesPhoneEntry(customerId, entry))) {
+        return { proceed: false, reason: "sender_not_in_allow_list" };
       }
     }
 
@@ -285,12 +309,35 @@ export async function shouldBiblioTakeTurn(
       }
     }
 
-    // 8. Presence Schedule & SLA Window
+    // 8. Presence Schedule & SLA Window (Redis with Postgres fallback for unanswered customer msg)
     if (presence?.state === 'present') {
       const slaMinutes = presence?.sla_minutes ?? 10;
-      const lastInboundTimestamp = await redis.get(`last_inbound_time:${resolvedId}:${customerId}`).catch(() => null);
-      if (lastInboundTimestamp) {
-        const elapsedMinutes = (Date.now() - Number(lastInboundTimestamp)) / (60 * 1000);
+      let lastInboundMs = Number(
+        (await redis.get(`last_inbound_time:${resolvedId}:${customerId}`).catch(() => null)) || 0
+      );
+      if (!lastInboundMs || Number.isNaN(lastInboundMs)) {
+        const fallbackRows = await sql<{ first_unanswered: string | null }[]>`
+          SELECT MIN(created_at) AS first_unanswered
+          FROM conversation_messages
+          WHERE merchant_id = ${resolvedId}::uuid
+            AND customer_id = ${customerId}
+            AND source = 'customer'
+            AND created_at > COALESCE((
+              SELECT MAX(created_at) FROM conversation_messages
+              WHERE merchant_id = ${resolvedId}::uuid
+                AND customer_id = ${customerId}
+                AND source IN ('human_operator', 'ai_agent', 'ai', 'human')
+            ), '1970-01-01'::timestamptz)
+        `.catch(() => []);
+        const rawTs = fallbackRows[0]?.first_unanswered;
+        if (rawTs) {
+          const parsed = Date.parse(rawTs);
+          if (!Number.isNaN(parsed)) lastInboundMs = parsed;
+        }
+      }
+
+      if (lastInboundMs > 0) {
+        const elapsedMinutes = (Date.now() - lastInboundMs) / (60 * 1000);
         if (elapsedMinutes < slaMinutes) {
           return { proceed: false, reason: "vendor_within_sla_window" };
         }

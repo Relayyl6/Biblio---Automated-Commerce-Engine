@@ -1014,6 +1014,7 @@ export async function createSession(vendorId: string, isPairing = false): Promis
 
   // ── Inbound Message Handling & Deduplication ───────────────────────────────
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    logger.info({ vendorId, type, count: messages.length }, "[SessionManager] messages.upsert received");
     if (type !== "notify" && type !== "append") return;
 
     const MAX_APPEND_AGE_MS = 30 * 60 * 1000;
@@ -1038,16 +1039,6 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         if (!tsMs || Date.now() - tsMs > MAX_APPEND_AGE_MS) {
           continue;
         }
-      }
-
-      // Vendor manual reply detection
-      if (msg.key.fromMe) {
-        await redis.set(`presence:vendor:${vendorId}:chat:${remoteJid}`, "replied", "EX", 600).catch(() => {});
-        await redis.set(`presence:vendor:${vendorId}:last_manual_reply`, Date.now().toString()).catch(() => {});
-        logger.info(
-          { vendorId, remoteJid },
-          "[SessionManager] Vendor manually replied in chat — Biblio silenced for 10 mins."
-        );
       }
 
       // Cache message content for getMessage() retry handling

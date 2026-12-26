@@ -20,9 +20,10 @@ const isUuid = (val: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 
 export class ChatClassifier {
   private static COMMERCIAL_KEYWORDS = [
-    'price', 'how much', 'cost', 'available', 'order', 'stock', 'pay', 'account',
-    'bank', 'transfer', 'delivery', 'deliver', 'size', 'colour', 'color', 'ankara',
-    'buy', 'invoice', 'discount', 'last price', 'sef', 'catalog', 'catalogue'
+    'price', 'how much', 'cost', 'available', 'order', 'stock', 'in stock', 'pay', 'paid',
+    'account', 'bank', 'transfer', 'receipt', 'delivery', 'deliver', 'dispatch', 'pickup',
+    'size', 'colour', 'color', 'ankara', 'buy', 'invoice', 'discount', 'last price',
+    'sef', 'catalog', 'catalogue', 'amount', 'wholesale', 'send account', 'delivery fee'
   ];
 
   private static PERSONAL_KEYWORDS = [
@@ -37,7 +38,8 @@ export class ChatClassifier {
     merchantId: string,
     chatId: string,
     messageText: string,
-    senderPhone?: string
+    senderPhone?: string,
+    senderName?: string
   ): Promise<ClassificationResult> {
     if (!merchantId || !isUuid(merchantId)) {
       throw new Error(`Invalid merchantId format: "${merchantId}" is not a valid UUID`);
@@ -87,6 +89,7 @@ export class ChatClassifier {
 
     let classification: ChatClass = 'uncertain';
     let confidence = 0.5;
+    let preserveExisting = false;
     const reasons: string[] = [];
 
     if (commercialHits.length > 0 && personalHits.length === 0) {
@@ -101,27 +104,39 @@ export class ChatClassifier {
       classification = 'uncertain';
       confidence = 0.5;
       reasons.push(`Mixed commercial and personal markers detected.`);
+    } else if (
+      existing.length > 0 &&
+      (existing[0].classification === 'business' || existing[0].classification === 'personal')
+    ) {
+      // Neutral follow-ups (e.g. "ok", "yes", "thanks") must not downgrade an already-classified thread.
+      classification = existing[0].classification as ChatClass;
+      confidence = Number(existing[0].confidence ?? 0.65);
+      preserveExisting = true;
+      reasons.push(`Retained previous ${classification} classification on neutral follow-up.`);
     } else {
       classification = 'uncertain';
       confidence = 0.4;
       reasons.push('Insufficient signals for definitive classification.');
     }
 
-    // 3. Upsert classification record
-    await sql`
-      INSERT INTO chat_classifications (merchant_id, chat_id, customer_id, classification, confidence, reasons, updated_at)
-      VALUES (${merchantId}::uuid, ${chatId}, ${senderPhone || chatId}, ${classification}, ${confidence}, ${JSON.stringify(reasons)}::jsonb, NOW())
-      ON CONFLICT (merchant_id, chat_id) DO UPDATE SET
-        classification = EXCLUDED.classification,
-        confidence = EXCLUDED.confidence,
-        reasons = EXCLUDED.reasons,
-        updated_at = NOW()
-    `;
+    // 3. Upsert classification record (skip overwriting existing non-uncertain row on neutral follow-up)
+    if (!preserveExisting) {
+      await sql`
+        INSERT INTO chat_classifications (merchant_id, chat_id, customer_id, classification, confidence, reasons, updated_at)
+        VALUES (${merchantId}::uuid, ${chatId}, ${senderPhone || chatId}, ${classification}, ${confidence}, ${JSON.stringify(reasons)}::jsonb, NOW())
+        ON CONFLICT (merchant_id, chat_id) DO UPDATE SET
+          classification = EXCLUDED.classification,
+          confidence = EXCLUDED.confidence,
+          reasons = EXCLUDED.reasons,
+          updated_at = NOW()
+      `;
+    }
 
     // 4. If uncertain, add/refresh message in canonical short-TTL quarantine_chats table (24h, deduped per contact)
     if (classification === 'uncertain') {
       const rawPhone = senderPhone || chatId;
       const phoneHash = hashPhone(rawPhone);
+      const cleanName = typeof senderName === 'string' && senderName.trim() ? senderName.trim() : null;
       const existingQ = await sql<{ id: string }[]>`
         SELECT id FROM quarantine_chats
         WHERE merchant_id = ${merchantId}::uuid
@@ -134,6 +149,7 @@ export class ChatClassifier {
         await sql`
           UPDATE quarantine_chats
           SET trigger_message = ${safeMessageText},
+              sender_name = COALESCE(${cleanName}, sender_name),
               confidence_score = ${confidence},
               expires_at = NOW() + INTERVAL '24 hours',
               updated_at = NOW()
@@ -142,12 +158,13 @@ export class ChatClassifier {
       } else {
         await sql`
           INSERT INTO quarantine_chats (
-            id, merchant_id, contact_phone_hash, contact_raw_phone, trigger_message, confidence_score, intent_detected, status, expires_at, created_at, updated_at
+            id, merchant_id, contact_phone_hash, contact_raw_phone, sender_name, trigger_message, confidence_score, intent_detected, status, expires_at, created_at, updated_at
           ) VALUES (
             gen_random_uuid(),
             ${merchantId}::uuid,
             ${phoneHash},
             ${rawPhone},
+            ${cleanName},
             ${safeMessageText},
             ${confidence},
             ${classification},
