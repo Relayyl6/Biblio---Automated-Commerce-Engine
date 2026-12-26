@@ -23,8 +23,22 @@ export interface EmailSendResult {
   error?: string;
 }
 
+function escapeHtml(raw: string): string {
+  return String(raw)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function getUnsubscribeSecret(): string {
-  return process.env.IDENTITY_PEPPER || process.env.JWT_SECRET || "biblio-unsub-test-key";
+  const secret = process.env.IDENTITY_PEPPER || process.env.JWT_SECRET;
+  if (secret && secret.trim()) return secret.trim();
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("IDENTITY_PEPPER or JWT_SECRET is required for email unsubscribe signing in production");
+  }
+  return "biblio-unsub-dev-only-key";
 }
 
 export function buildUnsubscribeToken(email: string): string {
@@ -182,8 +196,8 @@ export async function sendAdminNewDeviceAlertEmail(params: {
   const html = `<p><strong>Biblo Admin Security Notice</strong></p>
     <p>A sign-in occurred from a previously unseen device/IP:</p>
     <ul>
-      <li>IP: <code>${params.ip || "unknown"}</code></li>
-      <li>User-Agent: <code>${params.userAgent || "unknown"}</code></li>
+      <li>IP: <code>${escapeHtml(params.ip || "unknown")}</code></li>
+      <li>User-Agent: <code>${escapeHtml(params.userAgent || "unknown")}</code></li>
       <li>Timestamp: ${new Date().toISOString()}</li>
     </ul>
     <p>If this wasn't you, revoke active admin sessions immediately.</p>`;
@@ -317,7 +331,7 @@ export async function dispatchEmailCampaignBatch(campaignId: string, maxBatch = 
       campaign.kind === "marketing"
         ? `${campaign.body_text}\n\n---\nUnsubscribe: ${unsubUrl}\nBiblio Technologies • Lagos, Nigeria`
         : campaign.body_text;
-    const html = `<div style="font-family:sans-serif;line-height:1.5">${bodyWithFooter.replace(/\n/g, "<br/>")}</div>`;
+    const html = `<div style="font-family:sans-serif;line-height:1.5">${escapeHtml(bodyWithFooter).replace(/\n/g, "<br/>")}</div>`;
 
     const res = await dispatchTransactionalOrCampaignEmail({
       to: r.email,

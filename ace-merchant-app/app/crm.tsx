@@ -758,7 +758,9 @@ export default function CRMScreen() {
             const label = isOutOfStock ? 'Out of Stock' : `${stock} in stock`;
             const isWhatsApp = item.source === 'whatsapp';
             const retailPrice = Number(item.price || 0);
-            const floorPrice = Number(item.floor || retailPrice * 0.85 || 0);
+            const floorPrice = item.floor !== undefined && item.floor !== null && item.floor !== ''
+              ? Number(item.floor)
+              : retailPrice * 0.85;
             const wiggleRoom = Math.max(0, retailPrice - floorPrice);
 
             return (

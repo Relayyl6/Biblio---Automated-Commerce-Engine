@@ -737,22 +737,22 @@ export async function refundEscrow(
           if (!refRes.ok) {
             const errText = await refRes.text();
             logger.warn(`[Escrow] Paystack refund call returned status ${refRes.status}: ${errText}`);
-            // Revert status to priorStatus
+            // Revert status to priorStatus (only if still in 'refunding')
             await sql`
               UPDATE escrow_accounts
               SET status = ${priorStatus}, updated_at = NOW()
-              WHERE id = ${escrow.id}
+              WHERE id = ${escrow.id} AND status = 'refunding'
             `;
             return { success: false, error: `Refund API rejected: ${errText}` };
           }
         }
       } catch (err: any) {
         logger.error(`[Escrow] Paystack refund API error for order ${orderId}:`, err);
-        // Revert status to priorStatus
+        // Revert status to priorStatus (fix: was checking 'releasing' instead of 'refunding'!)
         await sql`
           UPDATE escrow_accounts
           SET status = ${priorStatus}, updated_at = NOW()
-          WHERE id = ${escrow.id} AND status = 'releasing'
+          WHERE id = ${escrow.id} AND status = 'refunding'
         `;
         return { success: false, error: `Refund network error: ${err.message}` };
       }
@@ -762,7 +762,7 @@ export async function refundEscrow(
     await sql`
       UPDATE escrow_accounts
       SET status = 'refunded', updated_at = NOW()
-      WHERE id = ${escrow.id}
+      WHERE id = ${escrow.id} AND status = 'refunding'
     `;
 
     const refundKobo = ngnBoundaryToKoboInt(refundAmount);

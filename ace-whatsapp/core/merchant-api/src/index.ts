@@ -551,6 +551,7 @@ app.get("/telemetry/dashboard", async (req, reply) => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 800);
         const gwRes = await fetch(`${BAILEYS_GATEWAY_URL}/sessions/${vendorRow.id}`, {
+          headers: getBaileysInternalHeaders(),
           signal: controller.signal,
         });
         clearTimeout(timer);
@@ -2012,8 +2013,13 @@ app.post("/merchants/:id/billing/upgrade", async (req, reply) => {
     if (txCheck.length === 0) {
       return reply.code(402).send({ error: "Payment reference not confirmed", code: "PAYMENT_NOT_CONFIRMED" });
     }
-    const acquired = await redis.set(consumedKey, id, "EX", 86400 * 365, "NX").catch(() => null);
-    if (!acquired) {
+    const insertedIdem = await sql<{ key: string }[]>`
+      INSERT INTO idempotency_keys (key, scope, status, response_json)
+      VALUES (${consumedKey}, 'billing_upgrade', 'completed', ${jsonb({ merchantId: id, tier: targetTier })})
+      ON CONFLICT (key) DO NOTHING
+      RETURNING key
+    `;
+    if (insertedIdem.length === 0) {
       return reply.code(409).send({ error: "Payment reference already consumed", code: "PAYMENT_REF_REPLAY" });
     }
   }
@@ -2741,7 +2747,9 @@ app.get("/vendors/:vendorId/status", async (req, reply) => {
   let gatewayStatus: Record<string, unknown> = {};
   const activeVendorId = rows[0].id;
   try {
-    const res = await fetch(`${BAILEYS_GATEWAY_URL}/sessions/${activeVendorId}`);
+    const res = await fetch(`${BAILEYS_GATEWAY_URL}/sessions/${activeVendorId}`, {
+      headers: getBaileysInternalHeaders(),
+    });
     if (res.ok) gatewayStatus = await res.json() as Record<string, unknown>;
   } catch {
     // Gateway may not be running — return DB status only
@@ -2947,7 +2955,7 @@ app.post("/merchants/:merchantId/status-post-now", async (req, reply) => {
   try {
     const res = await fetch(`${BAILEYS_GATEWAY_URL}/status/${vendors[0].id}/post-now`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getBaileysInternalHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ sku })
     });
     const data = await res.json();
@@ -2966,7 +2974,8 @@ app.get("/vendors/:vendorId/status-log", async (req, reply) => {
   const rows = await sql`
     SELECT sl.sku, p.name AS product_name, sl.image_url, sl.caption, sl.posted_at
     FROM status_log sl
-    LEFT JOIN products p ON p.sku = sl.sku
+    JOIN vendors v ON v.id = sl.vendor_id
+    LEFT JOIN products p ON p.sku = sl.sku AND (p.merchant_id = v.merchant_id OR p.tenant_id = v.merchant_id)
     WHERE sl.vendor_id = ${vendorId}
     ORDER BY sl.posted_at DESC
     LIMIT ${limit} OFFSET ${offset}
@@ -2981,8 +2990,8 @@ app.get("/merchants/:merchantId/status-log", async (req, reply) => {
   const rows = await sql`
     SELECT sl.sku, p.name AS product_name, sl.image_url, sl.caption, sl.posted_at
     FROM status_log sl
-    LEFT JOIN products p ON p.sku = sl.sku
     JOIN vendors v ON v.id = sl.vendor_id
+    LEFT JOIN products p ON p.sku = sl.sku AND (p.merchant_id = v.merchant_id OR p.tenant_id = v.merchant_id)
     WHERE v.merchant_id = ${merchantId}::uuid OR v.id = ${merchantId}::uuid
     ORDER BY sl.posted_at DESC
     LIMIT ${limit} OFFSET ${offset}
@@ -3306,22 +3315,23 @@ app.get("/merchants/:merchantId/voice-queue", async (req, reply) => {
 });
 
 app.post("/merchants/:merchantId/voice-queue/:queueId/approve", async (req, reply) => {
-  const { queueId } = req.params as { queueId: string };
+  const { merchantId, queueId } = req.params as { merchantId: string; queueId: string };
   try {
     const { approvePendingVoiceCall } = await import("../../comms-router/src/voiceService.js");
-    const callRecord = await approvePendingVoiceCall(queueId);
+    const callRecord = await approvePendingVoiceCall(queueId, merchantId);
     return reply.send({ ok: true, message: "Voice call approved and dialed", call: callRecord });
   } catch (err: any) {
-    return reply.status(500).send({ error: err.message || "Approval failed" });
+    const code = String(err?.message || "").includes("unauthorized") ? 403 : 500;
+    return reply.status(code).send({ error: err.message || "Approval failed" });
   }
 });
 
 app.post("/merchants/:merchantId/voice-queue/:queueId/reject", async (req, reply) => {
-  const { queueId } = req.params as { queueId: string };
+  const { merchantId, queueId } = req.params as { merchantId: string; queueId: string };
   try {
     const { rejectPendingVoiceCall } = await import("../../comms-router/src/voiceService.js");
-    const success = rejectPendingVoiceCall(queueId);
-    return reply.send({ ok: success, message: "Voice call cancelled" });
+    const success = rejectPendingVoiceCall(queueId, merchantId);
+    return reply.send({ ok: success, message: success ? "Voice call cancelled" : "Voice call not found" });
   } catch (err: any) {
     return reply.status(500).send({ error: err.message || "Rejection failed" });
   }
@@ -3492,7 +3502,8 @@ app.get("/vendors/:vendorId/queue", async (req, reply) => {
   const rows = await sql`
     SELECT q.id, q.sku, p.name AS product_name, q.image_url, q.caption, q.queued_at, q.approved_at
     FROM status_post_queue q
-    LEFT JOIN products p ON p.sku = q.sku
+    JOIN vendors v ON v.id = q.vendor_id
+    LEFT JOIN products p ON p.sku = q.sku AND (p.merchant_id = v.merchant_id OR p.tenant_id = v.merchant_id)
     WHERE q.vendor_id = ${vendorId}
       AND q.posted_at IS NULL
     ORDER BY q.queued_at DESC
@@ -3774,17 +3785,17 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
   let aiDraftMessage = "";
   let isAiComposing = false;
   try {
-    const overrideKey = `human_override:${customerId}`;
+    const overrideKey = `human_override:${id}:${customerId}`;
     const chatPresenceKey = `presence:vendor:${id}:chat:${customerId}`;
     const globalPresenceKey = `presence:vendor:${id}:global`;
     const draftKey = `biblio:chat_draft:${id}:${customerId}`;
     const [overrideVal, chatPresenceVal, chatTtl, globalVal, globalTtl, draftVal] = await Promise.all([
-      redis.get(overrideKey),
-      redis.get(chatPresenceKey),
-      redis.ttl(chatPresenceKey),
-      redis.get(globalPresenceKey),
-      redis.ttl(globalPresenceKey),
-      redis.get(draftKey),
+      redis.get(overrideKey).catch(() => null),
+      redis.get(chatPresenceKey).catch(() => null),
+      redis.ttl(chatPresenceKey).catch(() => 0),
+      redis.get(globalPresenceKey).catch(() => null),
+      redis.ttl(globalPresenceKey).catch(() => 0),
+      redis.get(draftKey).catch(() => null),
     ]);
     isHumanOverride = !!overrideVal || !!chatPresenceVal || globalVal === "active";
     vendorChatActive = !!chatPresenceVal || globalVal === "active";
@@ -3838,12 +3849,17 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
 app.post("/merchants/:id/chats/:customerId/takeover", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
   try {
-    const overrideKey = `human_override:${customerId}`;
-    await redis.set(overrideKey, "1", "EX", 3600);
-    app.log.info(`[merchant-api] Human took over chat for customer ${customerId}. Lock set for 1h.`);
+    const overrideKey = `human_override:${id}:${customerId}`;
+    await redis.set(overrideKey, "1", "EX", 3600).catch(() => {});
+    await sql`
+      INSERT INTO chat_overrides (merchant_id, chat_id, hands_off, updated_at)
+      VALUES (${id}::uuid, ${customerId}, true, NOW())
+      ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = true, updated_at = NOW()
+    `.catch(() => {});
+    app.log.info(`[merchant-api] Human took over chat for merchant ${id} customer ${customerId}. Lock set for 1h.`);
     return reply.send({ ok: true, message: "Human override active." });
   } catch (e: any) {
-    app.log.error({ err: e, customerId }, "[merchant-api] Failed to persist human_override in Redis");
+    app.log.error({ err: e, customerId }, "[merchant-api] Failed to persist human_override");
     return reply.status(500).send({ ok: false, error: "Failed to set human override" });
   }
 });
@@ -3853,14 +3869,19 @@ app.post("/merchants/:id/chats/:customerId/release-takeover", async (req, reply)
   const { id, customerId } = req.params as { id: string; customerId: string };
   try {
     await Promise.all([
-      redis.del(`human_override:${customerId}`),
-      redis.del(`presence:vendor:${id}:chat:${customerId}`),
-      redis.del(`presence:vendor:${id}:global`),
+      redis.del(`human_override:${id}:${customerId}`).catch(() => {}),
+      redis.del(`presence:vendor:${id}:chat:${customerId}`).catch(() => {}),
+      redis.del(`presence:vendor:${id}:global`).catch(() => {}),
+      sql`
+        INSERT INTO chat_overrides (merchant_id, chat_id, hands_off, updated_at)
+        VALUES (${id}::uuid, ${customerId}, false, NOW())
+        ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = false, updated_at = NOW()
+      `.catch(() => {}),
     ]);
-    app.log.info(`[merchant-api] Human released takeover for customer ${customerId}. Biblo AI resumed.`);
+    app.log.info(`[merchant-api] Human released takeover for merchant ${id} customer ${customerId}. Biblo AI resumed.`);
     return reply.send({ ok: true, message: "Biblo AI autopilot resumed." });
   } catch (e: any) {
-    app.log.error({ err: e, customerId }, "[merchant-api] Failed to remove human_override from Redis");
+    app.log.error({ err: e, customerId }, "[merchant-api] Failed to remove human_override");
     return reply.status(500).send({ ok: false, error: "Failed to release human override" });
   }
 });
@@ -3870,14 +3891,19 @@ app.delete("/merchants/:id/chats/:customerId/takeover", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
   try {
     await Promise.all([
-      redis.del(`human_override:${customerId}`),
-      redis.del(`presence:vendor:${id}:chat:${customerId}`),
-      redis.del(`presence:vendor:${id}:global`),
+      redis.del(`human_override:${id}:${customerId}`).catch(() => {}),
+      redis.del(`presence:vendor:${id}:chat:${customerId}`).catch(() => {}),
+      redis.del(`presence:vendor:${id}:global`).catch(() => {}),
+      sql`
+        INSERT INTO chat_overrides (merchant_id, chat_id, hands_off, updated_at)
+        VALUES (${id}::uuid, ${customerId}, false, NOW())
+        ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = false, updated_at = NOW()
+      `.catch(() => {}),
     ]);
-    app.log.info(`[merchant-api] Human released takeover for customer ${customerId}. Biblo AI resumed.`);
+    app.log.info(`[merchant-api] Human released takeover for merchant ${id} customer ${customerId}. Biblo AI resumed.`);
     return reply.send({ ok: true, message: "Biblo AI autopilot resumed." });
   } catch (e: any) {
-    app.log.error({ err: e, customerId }, "[merchant-api] Failed to remove human_override from Redis");
+    app.log.error({ err: e, customerId }, "[merchant-api] Failed to remove human_override");
     return reply.status(500).send({ ok: false, error: "Failed to release human override" });
   }
 });
@@ -3895,8 +3921,8 @@ app.post("/merchants/:id/chats/:customerId/send", async (req, reply) => {
   // 1. Insert message into DB as human + refresh 5-minute vendor presence cooldown (EX 300)
   try {
     await Promise.all([
-      redis.set(`presence:vendor:${id}:chat:${customerId}`, "replied", "EX", 300),
-      redis.set(`presence:vendor:${id}:global`, "active", "EX", 300),
+      redis.set(`presence:vendor:${id}:chat:${customerId}`, "replied", "EX", 300).catch(() => {}),
+      redis.set(`presence:vendor:${id}:global`, "active", "EX", 300).catch(() => {}),
       sql`
         INSERT INTO conversation_messages (id, merchant_id, customer_id, source, content, metadata, created_at)
         VALUES (gen_random_uuid(), ${id}::uuid, ${customerId}, 'human', ${text}, ${jsonb({})}, now())
@@ -3925,15 +3951,15 @@ app.post("/merchants/:id/chats/:customerId/vendor-typing", async (req, reply) =>
   try {
     if (body.active === false) {
       await Promise.all([
-        redis.del(`presence:vendor:${id}:chat:${customerId}`),
-        redis.del(`presence:vendor:${id}:global`),
+        redis.del(`presence:vendor:${id}:chat:${customerId}`).catch(() => {}),
+        redis.del(`presence:vendor:${id}:global`).catch(() => {}),
       ]);
       return reply.send({ ok: true, vendorChatActive: false, timeoutSeconds: 0 });
     }
     await Promise.all([
-      redis.set(`presence:vendor:${id}:chat:${customerId}`, "typing", "EX", 300),
-      redis.set(`presence:vendor:${id}:global`, "active", "EX", 300),
-      redis.del(`biblio:chat_draft:${id}:${customerId}`),
+      redis.set(`presence:vendor:${id}:chat:${customerId}`, "typing", "EX", 300).catch(() => {}),
+      redis.set(`presence:vendor:${id}:global`, "active", "EX", 300).catch(() => {}),
+      redis.del(`biblio:chat_draft:${id}:${customerId}`).catch(() => {}),
     ]);
     return reply.send({ ok: true, vendorChatActive: true, timeoutSeconds: 300 });
   } catch (err: any) {
@@ -3948,15 +3974,15 @@ app.post("/merchants/:id/vendor-typing", async (req, reply) => {
   const body = (req.body || {}) as { active?: boolean; chatId?: string };
   try {
     if (body.active === false) {
-      await redis.del(`presence:vendor:${id}:global`);
+      await redis.del(`presence:vendor:${id}:global`).catch(() => {});
       if (body.chatId) {
-        await redis.del(`presence:vendor:${id}:chat:${body.chatId}`);
+        await redis.del(`presence:vendor:${id}:chat:${body.chatId}`).catch(() => {});
       }
       return reply.send({ ok: true, vendorChatActive: false, remainingSeconds: 0 });
     }
-    await redis.set(`presence:vendor:${id}:global`, "active", "EX", 300);
+    await redis.set(`presence:vendor:${id}:global`, "active", "EX", 300).catch(() => {});
     if (body.chatId) {
-      await redis.set(`presence:vendor:${id}:chat:${body.chatId}`, "typing", "EX", 300);
+      await redis.set(`presence:vendor:${id}:chat:${body.chatId}`, "typing", "EX", 300).catch(() => {});
     }
     return reply.send({ ok: true, vendorChatActive: true, remainingSeconds: 300 });
   } catch (err: any) {
@@ -3968,8 +3994,8 @@ app.get("/merchants/:id/vendor-presence-status", async (req, reply) => {
   const { id } = req.params as { id: string };
   try {
     const [val, ttl] = await Promise.all([
-      redis.get(`presence:vendor:${id}:global`),
-      redis.ttl(`presence:vendor:${id}:global`),
+      redis.get(`presence:vendor:${id}:global`).catch(() => null),
+      redis.ttl(`presence:vendor:${id}:global`).catch(() => 0),
     ]);
     const active = val === "active" && ttl > 0;
     return reply.send({
@@ -5152,11 +5178,13 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
   }
 
   let isMatch = false;
+  let matchedVia: 'phone' | 'email' | null = null;
   for (let i = 0; i < phoneKeys.length; i++) {
     const storedHash = pgEntries.get(phoneKeys[i])?.codeHash;
     const idPart = phoneKeys[i].replace(/^otp:phone:/, '');
     if (storedHash && verifyOtpHash(idPart, candidateCode, storedHash)) {
       isMatch = true;
+      matchedVia = 'phone';
       break;
     }
   }
@@ -5164,6 +5192,7 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
     const storedEmailHash = pgEntries.get(emailKey)?.codeHash;
     if (storedEmailHash && verifyOtpHash(cleanEmail, candidateCode, storedEmailHash)) {
       isMatch = true;
+      matchedVia = 'email';
     }
   }
 
@@ -5173,6 +5202,7 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
       await recordOtpFailure(attemptKey, OTP_TTL_SECONDS);
       return reply.code(401).send({ error: "Invalid OTP code. Please check and try again." });
     }
+    matchedVia = 'phone';
   }
 
   const keysToConsume: string[] = [attemptKey];
@@ -5189,22 +5219,9 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
   const phoneVariants = phone ? getPhoneVariants(String(phone)) : [];
   const canonicalPhone = phoneVariants.find((v) => v.startsWith('+')) || (cleanPhone ? `+${cleanPhone}` : '');
 
+  // SECURITY: Bind merchant lookup STRICTLY to the exact identifier whose OTP matched (prevents cross-identifier ATO)
   let rows: any[] = [];
-  if (phoneVariants.length > 0 && cleanEmail) {
-    rows = await sql`
-      SELECT id, name, owner_first_name, owner_last_name, dob_month, dob_day, dob_year, support_email
-      FROM merchants
-      WHERE phone_number_id = ANY(${phoneVariants})
-         OR contact_phone = ANY(${phoneVariants})
-         OR support_phone = ANY(${phoneVariants})
-         OR LOWER(support_email) = LOWER(${cleanEmail})
-      ORDER BY
-        CASE WHEN phone_number_id = ANY(${phoneVariants}) THEN 0 ELSE 1 END,
-        (owner_first_name IS NOT NULL) DESC,
-        created_at ASC
-      LIMIT 1
-    `;
-  } else if (phoneVariants.length > 0) {
+  if (matchedVia === 'phone' && phoneVariants.length > 0) {
     rows = await sql`
       SELECT id, name, owner_first_name, owner_last_name, dob_month, dob_day, dob_year, support_email
       FROM merchants
@@ -5214,7 +5231,7 @@ app.post('/auth/merchant/verify', { config: { rateLimit: { max: 8, timeWindow: '
       ORDER BY (owner_first_name IS NOT NULL) DESC, created_at ASC
       LIMIT 1
     `;
-  } else if (cleanEmail) {
+  } else if (matchedVia === 'email' && cleanEmail) {
     rows = await sql`
       SELECT id, name, owner_first_name, owner_last_name, dob_month, dob_day, dob_year, support_email
       FROM merchants
@@ -5941,11 +5958,13 @@ app.post('/merchants/:id/disputes/:disputeId/resolve', async (req, reply) => {
     const rows = await sql<{ order_id: string; refund_amount_ngn: number }[]>`
       UPDATE order_disputes
       SET status = ${newStatus}, resolved_at = now()
-      WHERE id = ${disputeId} AND merchant_id = ${id}
+      WHERE id = ${disputeId}
+        AND merchant_id = ${id}
+        AND status IN ('open', 'pending', 'under_review')
       RETURNING order_id, refund_amount_ngn
     `;
 
-    if (rows.length === 0) return reply.code(404).send({ error: "Dispute not found" });
+    if (rows.length === 0) return reply.code(409).send({ error: "Dispute not found or already resolved" });
     const { order_id, refund_amount_ngn } = rows[0];
 
     if (decision === "approve") {
@@ -6197,6 +6216,9 @@ app.get("/merchants/:id/evaluate-turn/:chatId", async (req, reply) => {
 });
 
 app.post("/merchants/:id/presence-simulation", async (req, reply) => {
+  if (process.env.NODE_ENV === "production") {
+    return reply.code(404).send({ error: "Not found" });
+  }
   const { id } = req.params as { id: string };
   const { chatId, typing, readReceiptAgoSec, inboundAgoSec } = req.body as any;
   try {
@@ -6451,8 +6473,13 @@ const topUpHandler = async (req: any, reply: any) => {
       return reply.code(402).send({ error: "Payment reference not verified for requested top-up amount", code: "PAYMENT_NOT_CONFIRMED" });
     }
     const consumedKey = `billing:tok_ref_consumed:${paymentRef}`;
-    const acquired = await redis.set(consumedKey, id, "EX", 86400 * 365, "NX").catch(() => null);
-    if (!acquired) {
+    const insertedIdem = await sql<{ key: string }[]>`
+      INSERT INTO idempotency_keys (key, scope, status, response_json)
+      VALUES (${consumedKey}, 'token_top_up', 'completed', ${jsonb({ merchantId: id, amountNaira })})
+      ON CONFLICT (key) DO NOTHING
+      RETURNING key
+    `;
+    if (insertedIdem.length === 0) {
       return reply.code(409).send({ error: "Payment reference already consumed", code: "PAYMENT_REF_REPLAY" });
     }
   }
@@ -6887,7 +6914,7 @@ app.post("/merchants/:id/send-welcome", async (request, reply) => {
       try {
         const resp = await fetch(`${BAILEYS_GATEWAY_URL}/messages/send`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getBaileysInternalHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             merchantId: id,
             to: targetPhone,
@@ -7367,7 +7394,11 @@ app.delete("/merchants/:id/channels/email", async (req, reply) => {
 // Live inbound forwarding email webhook (Brevo / Mailgun / Cloudflare Email Workers / generic JSON)
 app.post("/webhooks/email/inbound", async (req, reply) => {
   const configuredSecret = process.env.INBOUND_EMAIL_WEBHOOK_SECRET?.trim();
-  if (configuredSecret) {
+  if (!configuredSecret) {
+    if (process.env.NODE_ENV === "production") {
+      return reply.code(503).send({ error: "Inbound email webhook secret not configured" });
+    }
+  } else {
     const provided = String(req.headers["x-webhook-secret"] || req.headers["x-inbound-secret"] || "");
     if (!timingSafeSecretMatch(provided, configuredSecret)) {
       return reply.code(401).send({ error: "Invalid inbound email webhook secret" });

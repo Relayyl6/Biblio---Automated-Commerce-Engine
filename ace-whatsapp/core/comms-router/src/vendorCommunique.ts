@@ -249,24 +249,34 @@ export class VendorCommuniqueEngine {
 export const vendorCommunique = new VendorCommuniqueEngine();
 
 import { createWorker, type PgJob } from "@ace/shared/pgQueue.js";
-export const smsFallbackWorker = createWorker<{ merchantId: string, merchantPhone: string, text: string }>(
-  "sms-fallback",
-  async (job: PgJob<{ merchantId: string, merchantPhone: string, text: string }>) => {
-    const { merchantId, merchantPhone, text } = job.data;
-    const sessionKey = `communique:${merchantId}:active`;
-    let isActive = 0;
-    try {
-      isActive = await redis.exists(sessionKey);
-    } catch (err: any) {
-      logger.warn(`[VendorCommunique] Redis exists check unavailable (${err?.message}); skipping SMS fallback check`);
-      return;
-    }
-    
+export let smsFallbackWorker: ReturnType<typeof createWorker<{ merchantId: string; merchantPhone: string; text: string }>> | null = null;
+
+/**
+ * Explicitly starts the sms-fallback worker (called once by comms-router/src/debounce.ts)
+ * so importing vendorCommunique from other services does not spawn 4x duplicate workers.
+ */
+export function setupSmsFallbackWorker() {
+  if (smsFallbackWorker) return smsFallbackWorker;
+  smsFallbackWorker = createWorker<{ merchantId: string; merchantPhone: string; text: string }>(
+    "sms-fallback",
+    async (job: PgJob<{ merchantId: string; merchantPhone: string; text: string }>) => {
+      const { merchantId, merchantPhone, text } = job.data;
+      const sessionKey = `communique:${merchantId}:active`;
+      let isActive = 0;
+      try {
+        isActive = await redis.exists(sessionKey);
+      } catch (err: any) {
+        logger.warn(`[VendorCommunique] Redis exists check unavailable (${err?.message}); skipping SMS fallback check`);
+        return;
+      }
+
       if (isActive) {
-      logger.log(`[VendorCommunique] WhatsApp timeout reached for ${merchantId}. Dispatching SMS fallback.`);
-      await vendorCommunique.sendSms(merchantId, merchantPhone, text);
-    } else {
-      logger.log(`[VendorCommunique] Skipping SMS fallback for ${merchantId} — already resolved via WhatsApp.`);
+        logger.log(`[VendorCommunique] WhatsApp timeout reached for ${merchantId}. Dispatching SMS fallback.`);
+        await vendorCommunique.sendSms(merchantId, merchantPhone, text);
+      } else {
+        logger.log(`[VendorCommunique] Skipping SMS fallback for ${merchantId} — already resolved via WhatsApp.`);
+      }
     }
-  }
-);
+  );
+  return smsFallbackWorker;
+}

@@ -7,6 +7,7 @@ import Animated, {
   withRepeat,
   withSequence,
   withTiming,
+  cancelAnimation,
   Easing,
 } from 'react-native-reanimated';
 import { Trash2, Send, FileText } from 'lucide-react-native';
@@ -80,7 +81,8 @@ export function VoiceWaveformBar({
       -1,
       true
     );
-  }, []);
+    return () => cancelAnimation(dotOpacity);
+  }, [dotOpacity]);
 
   const dotStyle = useAnimatedStyle(() => ({
     opacity: dotOpacity.value,

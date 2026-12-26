@@ -399,11 +399,13 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
     const rows = await sql<{ order_id: string; refund_amount_ngn: number }[]>`
       UPDATE order_disputes
       SET status = ${newStatus}, resolved_at = now()
-      WHERE id = ${disputeId}::uuid AND merchant_id = ${merchantId}::uuid
+      WHERE id = ${disputeId}::uuid
+        AND merchant_id = ${merchantId}::uuid
+        AND status IN ('open', 'pending', 'under_review')
       RETURNING order_id, refund_amount_ngn
     `.catch(() => []);
 
-    if (rows.length === 0) return `Dispute #${disputeId} not found.`;
+    if (rows.length === 0) return `Dispute #${disputeId} not found or already resolved.`;
     const { order_id, refund_amount_ngn } = rows[0];
 
     if (decision === "approve") {
@@ -451,7 +453,10 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
     try {
       const { orderId, customerId, proofUrl } = args;
       if (!isValidUUID(orderId)) return `Invalid order ID: ${orderId}`;
-      const media = proofUrl || 'https://biblio.app/assets/proof-verified.png';
+      const media = typeof proofUrl === 'string' ? proofUrl.trim() : '';
+      if (!media || !/^https?:\/\//i.test(media)) {
+        return `A valid visual proof image URL (http/https) is required before sending confirmation to the customer.`;
+      }
       await sql`
         UPDATE orders
         SET state = jsonb_set(COALESCE(state, '{}'::jsonb), '{visualProofSent}', ${JSON.stringify(media)}::jsonb),
@@ -534,14 +539,21 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
         inventoryDeducted: true
       };
 
-      // 1. Update Order Status
-      await sql`
+      // 1. Atomic Order Status claim (prevents double inventory deduction on concurrent calls)
+      const claimed = await sql<{ id: string }[]>`
         UPDATE orders 
         SET status = 'shipped'::order_status, 
             state = ${jsonb(updatedState)},
             updated_at = NOW() 
         WHERE id = ${args.orderId}::uuid
+          AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid OR user_id = ${merchantId}::uuid)
+          AND status IS DISTINCT FROM 'shipped'::order_status
+          AND COALESCE((state->>'inventoryDeducted')::boolean, false) = false
+        RETURNING id
       `;
+      if (claimed.length === 0) {
+        return `Order #${args.orderId.slice(0, 8)} is already marked as shipped.`;
+      }
       
       // 2. Deduct Inventory from items in JSONB or top-level column
       const items = (Array.isArray(order.items) && order.items.length > 0)
@@ -702,11 +714,12 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
   },
   update_shipping_address: async (merchantId: string, args: any) => {
     if (!args.orderId || !isValidUUID(args.orderId)) return "Invalid order ID.";
+    if (!args.newAddress || !String(args.newAddress).trim()) return "New delivery address is required.";
     try {
       await sql`
         UPDATE orders
-        SET pickup_address = ${args.newAddress},
-            state = jsonb_set(COALESCE(state, '{}'::jsonb), '{shipping,destination}', ${JSON.stringify(args.newAddress)}::jsonb),
+        SET delivery_address = ${String(args.newAddress).trim()},
+            state = jsonb_set(COALESCE(state, '{}'::jsonb), '{shipping,destination}', ${JSON.stringify(String(args.newAddress).trim())}::jsonb),
             updated_at = NOW()
         WHERE id = ${args.orderId}::uuid AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid OR user_id = ${merchantId}::uuid)
       `;
@@ -768,30 +781,35 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
       const { KwikAdapter } = await import('../../../logistics-coordination/src/adapters/kwik.js');
       const kwik = new KwikAdapter();
       const weight = Number(args.weight ?? args.weightKg) || 1;
+      const merchantRows = await sql<{ business_name: string | null; contact_phone: string | null }[]>`
+        SELECT business_name, contact_phone FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
+      `.catch(() => []);
+      const merchantName = merchantRows[0]?.business_name || 'Merchant Store';
+      const merchantPhone = merchantRows[0]?.contact_phone || '';
       const quote = await kwik.quote({
         orderId: 'QUOTE',
         merchantId,
-        customerId: 'customer',
-        customerPhone: '08000000000',
+        customerId: args.customerId || 'customer',
+        customerPhone: args.customerPhone || '',
         totalWeightKg: weight,
         itemsDescription: 'Order Package',
-        declaredValue: 5000,
-        pickupAddress: { street: 'Ikeja', city: 'Lagos', state: 'Lagos', country: 'Nigeria', contactName: 'Merchant Store', contactPhone: '08000000000' },
-        dropoffAddress: { street: args.destination || 'Lagos Island', city: 'Lagos', state: 'Lagos', country: 'Nigeria', contactName: 'Customer', contactPhone: '08000000000' }
+        declaredValue: Math.max(0, Number(args.declaredValue) || 0),
+        pickupAddress: { street: args.pickupAddress || 'Lagos', city: args.pickupCity || 'Lagos', state: args.pickupState || 'Lagos', country: 'Nigeria', contactName: merchantName, contactPhone: merchantPhone },
+        dropoffAddress: { street: args.destination || 'Lagos Island', city: args.destinationCity || 'Lagos', state: args.destinationState || 'Lagos', country: 'Nigeria', contactName: 'Customer', contactPhone: args.customerPhone || '' }
       });
       return `Estimated delivery rate to ${args.destination || 'destination'}: ₦${quote.toLocaleString()} via express courier.`;
     } catch (e) {
-      return `Estimated delivery fee is ₦1,500.00 within standard delivery zones.`;
+      return `Unable to fetch live courier quote right now. Please configure courier credentials or quote the customer directly.`;
     }
   },
-  print_shipping_label: async (_merchantId: string, args: any) => {
-    return `Shipping airway bill generated for Order #${(args.orderId || '').slice(0, 8)}. Ready to print and affix to packaging.`;
+  print_shipping_label: async (_merchantId: string, _args: any) => {
+    return `Shipping label PDF generation is not yet connected to a live courier API. Generate the airway bill from your courier dashboard.`;
   },
-  split_order: async (_merchantId: string, args: any) => {
-    return `Order #${(args.orderId || '').slice(0, 8)} package split initiated for multi-destination fulfillment.`;
+  split_order: async (_merchantId: string, _args: any) => {
+    return `Automatic order splitting is not yet implemented. Please create a separate follow-up order manually.`;
   },
   merge_orders: async (_merchantId: string, _args: any) => {
-    return `Orders combined into single consolidated delivery parcel.`;
+    return `Automatic order merging is not yet implemented. Please consolidate items in a single order manually.`;
   },
   flag_fraudulent_order: async (merchantId: string, args: any) => {
     if (!args.orderId || !isValidUUID(args.orderId)) return "Invalid order ID.";
@@ -936,8 +954,8 @@ export const orderHandlers: Record<string, (merchantId: string, args: any) => Pr
       if (orders.length === 0) return { ok: false, error: 'Order not found' };
       const order = orders[0];
 
-      if (order.pickup_code && order.pickup_code.toUpperCase() !== args.pickupCode.trim().toUpperCase()) {
-        return { ok: false, error: `Invalid pickup code '${args.pickupCode}'. Customer must present the code received upon payment.` };
+      if (!order.pickup_code || String(order.pickup_code).trim().toUpperCase() !== args.pickupCode.trim().toUpperCase()) {
+        return { ok: false, error: `Invalid or missing pickup code '${args.pickupCode}'. Customer must present the code received upon payment.` };
       }
 
       const { transition } = await import('../../../state-machine/src/orderStateMachine.js');

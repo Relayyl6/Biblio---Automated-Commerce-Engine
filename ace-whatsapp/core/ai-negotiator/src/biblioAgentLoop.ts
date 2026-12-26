@@ -496,7 +496,7 @@ ADDRESSING & IDENTITY RULES:
       await sendCustomerMessage({
         toPhone: merchantPhone,
         text: cleanText
-      });
+      }, undefined, merchantId);
     }
     // Record outbound to transcript (including live step log in metadata)
     await sql`

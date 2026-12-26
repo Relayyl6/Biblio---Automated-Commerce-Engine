@@ -152,7 +152,7 @@ export class VendorPresenceService {
 
     // 1. Check hands-off override from Redis (killswitch & human_override) and Database
     const cachedHandsOff = await redis.get(`killswitch:chat:${merchantId}:${chatId}`).catch(() => null);
-    const cachedHumanOverride = await redis.get(`human_override:${chatId}`).catch(() => null);
+    const cachedHumanOverride = await redis.get(`human_override:${merchantId}:${chatId}`).catch(() => null);
     if (cachedHandsOff || cachedHumanOverride) {
       return { yield: true, reason: 'Chat is marked Hands-Off / Human Override active.' };
     }
@@ -204,10 +204,10 @@ export class VendorPresenceService {
     try {
       if (handsOff) {
         await redis.set(`killswitch:chat:${merchantId}:${chatId}`, "1");
-        await redis.set(`human_override:${chatId}`, "1", "EX", 3600);
+        await redis.set(`human_override:${merchantId}:${chatId}`, "1", "EX", 3600);
       } else {
         await redis.del(`killswitch:chat:${merchantId}:${chatId}`);
-        await redis.del(`human_override:${chatId}`);
+        await redis.del(`human_override:${merchantId}:${chatId}`);
       }
     } catch (_) {}
 

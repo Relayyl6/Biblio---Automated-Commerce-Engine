@@ -234,15 +234,25 @@ export class InventoryManagementService {
     }
 
     const p = product[0];
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      throw new Error('Quantity must be a positive number.');
+    }
+    if (!Number.isFinite(supplierQuoteTotal) || supplierQuoteTotal < 0) {
+      throw new Error('Supplier quote total must be a valid non-negative number.');
+    }
+    const clampedTargetMargin = Math.min(99, Math.max(0, Number(targetMarginPercent) || 0));
     const unitCost = supplierQuoteTotal / quantity;
     const currentRetail = Number(p.price);
     const totalRevenue = currentRetail * quantity;
+    if (totalRevenue <= 0) {
+      throw new Error('Product retail price must be greater than zero to calculate margin.');
+    }
     const projectedProfit = totalRevenue - supplierQuoteTotal;
     const grossMargin = (projectedProfit / totalRevenue) * 100;
-    const meetsRule = grossMargin >= targetMarginPercent;
+    const meetsRule = grossMargin >= clampedTargetMargin;
 
     // Minimum retail price required to achieve target margin
-    const minRequiredRetail = unitCost / (1 - targetMarginPercent / 100);
+    const minRequiredRetail = unitCost / (1 - clampedTargetMargin / 100);
 
     return {
       sku: p.sku,
@@ -505,6 +515,9 @@ export class InventoryManagementService {
     ttlMinutes?: number;
   }): Promise<{ success: boolean; reservationId: string; expiresAt: string }> {
     const { merchantId, sku, quantity, customerId, ttlMinutes = 15 } = params;
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      throw new Error('Reservation quantity must be a positive integer.');
+    }
 
     const lockKey = `inv_lock:${merchantId}:${sku}`;
     let acquiredRedisLock = false;
@@ -626,10 +639,13 @@ export class InventoryManagementService {
 
     let updatedRows: any[] = [];
     if (percentageDelta !== undefined) {
+      if (!Number.isFinite(percentageDelta) || percentageDelta <= -95 || percentageDelta > 500) {
+        throw new Error('Percentage delta must be between -95% and +500%.');
+      }
       const multiplier = 1 + percentageDelta / 100;
       updatedRows = await sql`
         UPDATE products
-        SET price = ROUND((price * ${multiplier})::numeric, -2),
+        SET price = GREATEST(100, ROUND((price * ${multiplier})::numeric, -2)),
             updated_at = now()
         WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
           AND deleted_at IS NULL
@@ -638,6 +654,9 @@ export class InventoryManagementService {
         RETURNING id
       `;
     } else if (fixedDelta !== undefined) {
+      if (!Number.isFinite(fixedDelta)) {
+        throw new Error('Fixed delta must be a finite number.');
+      }
       updatedRows = await sql`
         UPDATE products
         SET price = GREATEST(100, price + ${fixedDelta}),

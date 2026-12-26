@@ -209,7 +209,7 @@ export async function extractAndPersistMemories(params: {
     let saved = 0;
     const seenFacts = existing.map((e) => e.fact);
     for (const item of res.object.items) {
-      if (item.confidence < 0.82) continue;
+      if (!Number.isFinite(item.confidence) || item.confidence < 0.82 || item.confidence > 1) continue;
       const fact = item.fact.trim();
       if (fact.length < 10) continue;
       if (seenFacts.some((prev) => isNearDuplicate(prev, fact))) continue;

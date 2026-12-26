@@ -19,7 +19,7 @@ try {
 } catch (e) {
   // Graceful fallback for non-native web or Expo Go previews
 }
-import { View, Text, ScrollView, Switch, Pressable, Modal } from 'react-native';
+import { View, Text, ScrollView, Switch, Pressable, Modal, Linking } from 'react-native';
 import { useColorScheme } from 'nativewind';
 import { useRouter } from 'expo-router';
 import { useAlert } from '../src/store/alertStore';
@@ -471,8 +471,8 @@ export default function NotificationsScreen() {
     try {
       await getSafeNotifications().setBadgeCountAsync?.(0);
       alert.success('Badge Cleared', 'Your app icon unread badge count has been reset to zero.');
-    } catch (e) {
-      alert.success('Badge Cleared', 'Your app icon unread badge count has been reset.');
+    } catch (e: any) {
+      alert.error('Could Not Clear Badge', e?.message || 'Badge count reset is not supported on this device.');
     }
   }
 
@@ -494,7 +494,7 @@ export default function NotificationsScreen() {
               <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed mb-2">
                 Turn them on in your device settings to receive alerts from Biblo.
               </Text>
-              <Pressable onPress={() => alert.info('Device Settings', 'Open your phone Settings > Biblo to enable push notification permissions.')}>
+              <Pressable onPress={() => Linking.openSettings().catch(() => alert.info('Device Settings', 'Open your phone Settings > Biblo to enable push notification permissions.'))}>
                 <Text style={{ color: '#F59E0B' }} className="text-xs font-bold">
                   Open Settings
                 </Text>

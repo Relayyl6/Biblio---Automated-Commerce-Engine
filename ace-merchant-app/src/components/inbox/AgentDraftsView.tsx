@@ -421,7 +421,7 @@ export function AgentDraftsView() {
                 </Text>
               </Pressable>
 
-              {activeFilter === 'all' && (
+              {__DEV__ && activeFilter === 'all' && (
                 <Pressable
                   onPress={async () => {
                     safeHaptics.impact();

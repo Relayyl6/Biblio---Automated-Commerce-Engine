@@ -50,19 +50,6 @@ export async function resolveMerchantByForwardingAlias(recipient?: string | null
     LIMIT 1
   `.catch(() => []);
   if (rows[0]?.merchant_id) return rows[0].merchant_id;
-
-  // Fallback match by plus-address prefix (leads+<10-char-merchant-prefix>@...)
-  const plusMatch = clean.match(/^leads\+([a-z0-9]{8,16})@/i);
-  if (plusMatch?.[1]) {
-    const prefix = plusMatch[1].toLowerCase();
-    const prefixRows = await sql<{ id: string }[]>`
-      SELECT id::text AS id
-      FROM merchants
-      WHERE REPLACE(LOWER(id::text), '-', '') LIKE ${prefix + '%'}
-      LIMIT 1
-    `.catch(() => []);
-    if (prefixRows[0]?.id) return prefixRows[0].id;
-  }
   return null;
 }
 

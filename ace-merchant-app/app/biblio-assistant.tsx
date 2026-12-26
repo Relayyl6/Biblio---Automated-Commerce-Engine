@@ -615,21 +615,26 @@ export default function BiblioAssistantScreen() {
           setLiveAgentSteps([]);
           setOptimisticMessages((prev) => prev.filter((m) => m.id !== tempId));
         };
+        let alreadyFinished = false;
         setStreamingDraftText((prev) => {
-          // If polling already delivered the exact same draft and it already finished, schedule clean handoff now
           if (prev === fullReply && !typingTimerRef.current) {
-            setIsHoldingFinalReveal(true);
-            holdTimerRef.current = setTimeout(() => {
-              const cb = finalizeCallbackRef.current;
-              finalizeCallbackRef.current = null;
-              setIsHoldingFinalReveal(false);
-              setStreamingDraftText('');
-              setTypedDraftText('');
-              cb?.();
-            }, 900);
+            alreadyFinished = true;
           }
           return fullReply;
         });
+        // Schedule clean handoff outside the React state updater to avoid side effects in updaters
+        if (alreadyFinished) {
+          setIsHoldingFinalReveal(true);
+          if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+          holdTimerRef.current = setTimeout(() => {
+            const cb = finalizeCallbackRef.current;
+            finalizeCallbackRef.current = null;
+            setIsHoldingFinalReveal(false);
+            setStreamingDraftText('');
+            setTypedDraftText('');
+            cb?.();
+          }, 900);
+        }
         // Suggest contextual next prompt in low-opacity input ghost strip
         const lower = text.toLowerCase();
         if (lower.includes('search') || lower.includes('web') || lower.includes('price')) {
@@ -875,12 +880,16 @@ export default function BiblioAssistantScreen() {
   const handleInAppCameraCapture = async (captured: CapturedMediaResult) => {
     safeHaptics.impact();
     if (captured.note) {
-      // Direct send if merchant entered instant notes on review screen
-      await sendMessageMutation.mutateAsync({
-        text: captured.note,
-        imageBase64: `data:image/jpeg;base64,${captured.base64}`,
-        attachmentType: captured.type,
-      });
+      try {
+        await sendMessageMutation.mutateAsync({
+          text: captured.note,
+          imageBase64: `data:image/jpeg;base64,${captured.base64}`,
+          attachmentType: captured.type,
+          sessionId: activeSessionId,
+        });
+      } catch (e: any) {
+        Alert.alert('Could Not Send Photo', e?.message || 'Please check your connection and try again.');
+      }
     } else {
       // Attach to chat input preview bar for inspection & typing
       setAttachedMedia({
@@ -2700,8 +2709,12 @@ export default function BiblioAssistantScreen() {
               <Pressable
                 onPress={async () => {
                   if (!renamingSessionId || !renameTitleInput.trim()) return;
-                  await renameSessionMutation.mutateAsync({ sessionId: renamingSessionId, title: renameTitleInput.trim() });
-                  setRenamingSessionId(null);
+                  try {
+                    await renameSessionMutation.mutateAsync({ sessionId: renamingSessionId, title: renameTitleInput.trim() });
+                    setRenamingSessionId(null);
+                  } catch (e: any) {
+                    Alert.alert('Rename Failed', e?.message || 'Could not rename chat session.');
+                  }
                 }}
                 style={{ backgroundColor: c.accent }}
                 className="flex-1 py-2.5 rounded-xl items-center"
@@ -2768,8 +2781,12 @@ export default function BiblioAssistantScreen() {
                 onPress={async () => {
                   const fact = newMemoryFact.trim();
                   if (fact.length < 4) return;
-                  await addMemoryMutation.mutateAsync({ category: newMemoryCategory, fact });
-                  setNewMemoryFact('');
+                  try {
+                    await addMemoryMutation.mutateAsync({ category: newMemoryCategory, fact });
+                    setNewMemoryFact('');
+                  } catch (e: any) {
+                    Alert.alert('Save Failed', e?.message || 'Could not save memory.');
+                  }
                 }}
                 style={{ backgroundColor: c.accent }}
                 className="px-4 rounded-xl items-center justify-center"
@@ -2799,7 +2816,11 @@ export default function BiblioAssistantScreen() {
                       </Text>
                     </View>
                     <Pressable
-                      onPress={() => void deleteMemoryMutation.mutateAsync(mem.id)}
+                      onPress={() => {
+                        void deleteMemoryMutation.mutateAsync(mem.id).catch((e: any) => {
+                          Alert.alert('Delete Failed', e?.message || 'Could not remove memory.');
+                        });
+                      }}
                       className="p-1.5"
                       hitSlop={8}
                     >

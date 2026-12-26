@@ -157,37 +157,40 @@ export class FinanceSettlementService {
   }): Promise<PayoutRequestResult> {
     const { merchantId, amount, reason } = params;
 
-    // Check available balance
+    // Check available balance (strict finite numeric validation)
     const escrowDetails = await this.checkEscrowBalance(merchantId);
-    const requestedAmount = amount || escrowDetails.availableForPayout;
+    const requestedAmount = amount === undefined ? escrowDetails.availableForPayout : Number(amount);
 
-    if (requestedAmount <= 0) {
+    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
       throw new Error('No cleared funds currently available for payout.');
     }
     if (requestedAmount > escrowDetails.availableForPayout) {
       throw new Error(`Requested ₦${requestedAmount.toLocaleString()} exceeds cleared balance of ₦${escrowDetails.availableForPayout.toLocaleString()}. (Escrow funds release upon order delivery)`);
     }
 
-    // Fetch merchant bank details
+    // Fetch merchant bank details (never fabricate fake NUBANs!)
     const merchantRows = await sql`
       SELECT bank_details, bank_account_number FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
     `;
     const m = merchantRows[0];
     const bankDetails = m?.bank_details || {};
-    const accountNumber = m?.bank_account_number || bankDetails.account_number || '0123456789';
-    const bankName = bankDetails.bank_name || 'Verified Nigerian Bank';
+    const accountNumber = String(m?.bank_account_number || bankDetails.account_number || bankDetails.accountNumber || '').trim();
+    const bankName = String(bankDetails.bank_name || bankDetails.bankName || '').trim();
+    if (!accountNumber || !/^\d{10}$/.test(accountNumber) || !bankName) {
+      throw new Error('Please configure a valid 10-digit settlement bank account before requesting a payout.');
+    }
 
     const payoutId = `PAY-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-    // Record payout in database
+    // Record payout request durably as 'pending' (do not fabricate instant NIBSS settlement)
     await sql`
       INSERT INTO merchant_payout_requests (
         id, merchant_id, payout_id, amount, currency, account_number, bank_name, status, reason, created_at, updated_at
       ) VALUES (
         gen_random_uuid(), ${merchantId}::uuid, ${payoutId}, ${requestedAmount}, 'NGN',
-        ${accountNumber}, ${bankName}, 'processing', ${reason || 'Merchant requested payout'}, now(), now()
+        ${accountNumber}, ${bankName}, 'pending', ${reason || 'Merchant requested payout'}, now(), now()
       )
-    `.catch(() => {});
+    `;
 
     logger.info('[FinanceSettlementService] Created payout request', { payoutId, merchantId, requestedAmount });
 
@@ -197,8 +200,8 @@ export class FinanceSettlementService {
       currency: 'NGN',
       recipientAccount: accountNumber,
       recipientBank: bankName,
-      status: 'processing',
-      estimatedArrival: 'Under 15 minutes (NIBSS Instant Transfer)',
+      status: 'pending',
+      estimatedArrival: 'Pending settlement review / Paystack transfer execution',
     };
   }
 

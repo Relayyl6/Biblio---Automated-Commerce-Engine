@@ -643,18 +643,27 @@ ${breakdowns.slice(0, 5).join('\n')}`;
       const { email, amountInKobo, orderId, customerId } = args;
       if (!orderId) return { ok: false, error: "Order ID is required to generate payment link." };
 
-      // Validate or resolve amount
+      // Validate or resolve amount (strictly tenant-scoped order lookup)
       let kobo = Number(amountInKobo);
       if (!Number.isFinite(kobo) || kobo <= 0) {
         if (Number.isFinite(Number(args.amount)) && Number(args.amount) > 0) {
           kobo = Math.round(Number(args.amount) * 100);
         } else {
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(orderId))) {
+            return { ok: false, error: "Invalid orderId for payment link generation." };
+          }
           const ord = await sql<{ total_amount: number; state: any }[]>`
-            SELECT total_amount, state FROM orders WHERE id = ${orderId}::uuid LIMIT 1
-          `.catch(() => []);
+            SELECT total_amount, state FROM orders
+            WHERE id = ${orderId}::uuid
+              AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+            LIMIT 1
+          `;
           const amt = Number(ord[0]?.total_amount || ord[0]?.state?.total || 0);
           kobo = Math.round(amt * 100);
         }
+      }
+      if (!Number.isFinite(kobo) || kobo <= 0) {
+        return { ok: false, error: "Cannot generate payment link: order amount must be greater than zero." };
       }
 
       const nairaAmount = Math.round(kobo / 100);
@@ -690,14 +699,14 @@ ${breakdowns.slice(0, 5).join('\n')}`;
             };
           }
         } catch (apiErr) {
-          logger.warn("[create_payment_link] Paystack initialize failed, falling back to Providus virtual account", apiErr);
+          logger.warn("[create_payment_link] Paystack initialize failed, checking merchant settlement account", apiErr);
         }
       }
 
-      // Virtual Account / Direct settlement fallback
+      // Direct settlement fallback ONLY if merchant configured a real bank account (never fabricate NUBANs!)
       const mRows = await sql<{ bank_details: any; bank_account_number: string }[]>`
         SELECT bank_details, bank_account_number FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
-      `.catch(() => []);
+      `;
       const m = mRows[0];
       let bankObj: any = {};
       if (typeof m?.bank_details === "string") {
@@ -705,8 +714,14 @@ ${breakdowns.slice(0, 5).join('\n')}`;
       } else if (m?.bank_details && typeof m.bank_details === "object") {
         bankObj = m.bank_details;
       }
-      const bank = bankObj.bankName || "Providus Bank";
-      const acct = bankObj.accountNumber || m?.bank_account_number || "9901234567";
+      const bank = String(bankObj.bankName || bankObj.bank_name || "").trim();
+      const acct = String(bankObj.accountNumber || bankObj.account_number || m?.bank_account_number || "").trim();
+      if (!acct || !/^\d{10}$/.test(acct) || !bank) {
+        return {
+          ok: false,
+          error: "No live payment provider or verified settlement bank account is configured for this store.",
+        };
+      }
 
       return {
         ok: true,

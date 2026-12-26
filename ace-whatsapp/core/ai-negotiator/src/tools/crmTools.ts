@@ -465,7 +465,9 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
     const { customerId, note } = args;
     if (!customerId || !note) return "Customer ID and note content are required.";
     const noteEntry = JSON.stringify({ note, createdAt: new Date().toISOString() });
-    await redis.rpush(`customer_notes:${merchantId}:${customerId}`, noteEntry);
+    await redis.rpush(`customer_notes:${merchantId}:${customerId}`, noteEntry).catch(() => {
+      throw new Error("Notes storage temporarily unavailable.");
+    });
     return `Note added for customer ${customerId}: "${note}"`;
   },
 
@@ -512,8 +514,10 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
 
   schedule_follow_up: async (merchantId: string, args: any) => {
     const { customerId, days } = args;
-    const remindAt = new Date(Date.now() + (Number(days) || 3) * 86400000).toLocaleDateString();
-    await redis.hset(`reminders:${merchantId}`, customerId, JSON.stringify({ customerId, remindAt }));
+    if (!customerId) return "Customer ID is required.";
+    const remindDays = Math.max(1, Math.min(365, Math.round(Number(days) || 3)));
+    const remindAt = new Date(Date.now() + remindDays * 86400000).toLocaleDateString();
+    await redis.hset(`reminders:${merchantId}`, customerId, JSON.stringify({ customerId, remindAt })).catch(() => {});
     return `Follow-up reminder set for customer ${customerId} on ${remindAt}.`;
   },
 
@@ -550,11 +554,13 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
       }
 
       const { createQueue } = await import("@ace/shared/pgQueue.js");
-      const emailQueue = createQueue("outbound-emails");
+      // Route to outbound_messages (which outbound.ts actively drains for job.name === 'send_email')
+      const emailQueue = createQueue("outbound_messages");
       await emailQueue.add("send_email", {
         merchantId,
         customerId,
         toEmail: email,
+        to: email,
         subject,
         body,
         sentAt: new Date().toISOString()

@@ -63,10 +63,16 @@ async function sendStatusPost(
     product.sku
   );
 
-  // Post to WhatsApp Status (Stories)
-  // Baileys accepts either a Buffer or a { url } object for the image field
+  // Post to WhatsApp Status (Stories) — fetch & SSRF-validate external URLs to Buffer before passing to Baileys
+  let imagePayload: Buffer;
+  if (hasBuffer) {
+    imagePayload = product.imageBuffer!;
+  } else {
+    const { validateAndFetchExternalMedia } = await import("@ace/shared/security/safeUrl.js");
+    imagePayload = await validateAndFetchExternalMedia(product.image_url!);
+  }
   await sock.sendMessage("status@broadcast", {
-    image: hasBuffer ? product.imageBuffer! : { url: product.image_url! },
+    image: imagePayload,
     caption,
   });
 
@@ -369,8 +375,10 @@ export async function processApprovedQueue(): Promise<void> {
     if (!sock) continue;
 
     try {
+      const { validateAndFetchExternalMedia } = await import("@ace/shared/security/safeUrl.js");
+      const imageBuffer = await validateAndFetchExternalMedia(item.image_url);
       await sock.sendMessage("status@broadcast", {
-        image: { url: item.image_url },
+        image: imageBuffer,
         caption: item.caption,
       });
 

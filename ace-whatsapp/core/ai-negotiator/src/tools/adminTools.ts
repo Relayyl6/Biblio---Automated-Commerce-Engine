@@ -131,14 +131,19 @@ export const adminHandlers = {
       return ok ? `Win-back draft ${draftId} approved and queued for sending.` : `Failed to approve win-back draft ${draftId}.`;
     } else if (draftId.startsWith('d_')) {
       const cleanId = draftId.slice(2);
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId)) {
+        return `Invalid dispatch draft ID: ${draftId}`;
+      }
       const updated = await sql<{ order_id: string | null }[]>`
         UPDATE dispatch_drafts
         SET status = 'approved'
-        WHERE id = ${cleanId}::uuid AND merchant_id = ${merchantId}::uuid
+        WHERE id = ${cleanId}::uuid
+          AND merchant_id = ${merchantId}::uuid
+          AND status IN ('pending', 'pending_approval', 'draft')
         RETURNING order_id
       `;
       if (updated.length === 0) {
-        return `Dispatch draft ${draftId} not found or unauthorized.`;
+        return `Dispatch draft ${draftId} not found, already processed, or unauthorized.`;
       }
       const orderId = updated[0]?.order_id;
       if (orderId) {

@@ -236,6 +236,45 @@ async function boot() {
   // Start the Status posting cron
   startStatusCron();
 
+  // Drain queued status-posts jobs produced by marketingTools / inventoryParser
+  const { createWorker } = await import("@ace/shared/pgQueue.js");
+  const { getSession } = await import("./sessionManager.js");
+  const { postProductToStatus } = await import("./statusPoster.js");
+  const statusPostsWorker = createWorker("status-posts", async (job: any) => {
+    const d = job.data || {};
+    const merchantId = d.merchantId;
+    if (!merchantId) return;
+    const vRows = await sql<{ id: string }[]>`
+      SELECT id FROM vendors WHERE merchant_id = ${merchantId}::uuid AND session_status = 'connected' LIMIT 1
+    `.catch(() => []);
+    const vendorId = d.vendorId || vRows[0]?.id;
+    if (!vendorId) {
+      logger.warn({ merchantId }, "[status-posts] No connected vendor session found — skipping");
+      return;
+    }
+    const sock = getSession(vendorId);
+    if (!sock) {
+      throw new Error(`Baileys socket not ready for vendor ${vendorId}`);
+    }
+    const imageUrl = d.imageUrl || d.image_url;
+    if (!imageUrl) {
+      logger.warn({ jobId: job.id, merchantId }, "[status-posts] Missing imageUrl — skipping");
+      return;
+    }
+    await postProductToStatus(
+      sock,
+      {
+        sku: String(d.sku || `POST-${job.id}`),
+        product_name: String(d.caption || d.productName || d.title || "Featured Item"),
+        price: typeof d.price === "number" ? d.price : (Number(d.price) || null),
+        image_url: String(imageUrl),
+        business_phone: d.businessPhone || undefined,
+      },
+      vendorId
+    );
+  });
+  statusPostsWorker.on("error", (err) => logger.warn({ err: err.message }, "[status-posts] Worker notice"));
+
   // Start the management HTTP server
   const port = Number(process.env.BAILEYS_GATEWAY_PORT ?? 3005);
   await app.listen({ port, host: "0.0.0.0" });

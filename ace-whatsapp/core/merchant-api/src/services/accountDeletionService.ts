@@ -116,15 +116,19 @@ export class AccountDeletionService {
         whatsAppSessionDestroyed = true;
         return;
       }
-      await Promise.allSettled(
+      const internalHeaders: Record<string, string> = {};
+      const internalSecret = process.env.INTERNAL_SERVICE_SECRET?.trim();
+      if (internalSecret) internalHeaders["x-internal-secret"] = internalSecret;
+      const results = await Promise.allSettled(
         vendorIds.map((vid) =>
           fetch(`${BAILEYS_GATEWAY_URL}/sessions/${vid}/disconnect`, {
             method: "POST",
+            headers: internalHeaders,
             signal: AbortSignal.timeout(1500),
-          }).catch(() => null)
+          })
         )
       );
-      whatsAppSessionDestroyed = true;
+      whatsAppSessionDestroyed = results.every((r) => r.status === "fulfilled" && r.value.ok);
     })();
 
     const redisPurgeTask = (async () => {

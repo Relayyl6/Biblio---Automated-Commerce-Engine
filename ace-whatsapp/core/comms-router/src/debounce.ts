@@ -222,7 +222,10 @@ export async function shouldBiblioTakeTurn(
         denyList = m.deny_list;
       }
 
-      if (denyList.some((denied) => customerId.includes(denied) || denied.includes(customerId))) {
+      if (denyList.some((denied) => {
+        const clean = typeof denied === 'string' ? denied.trim() : '';
+        return clean.length >= 4 && (customerId.includes(clean) || clean.includes(customerId));
+      })) {
         return { proceed: false, reason: "sender_in_deny_list" };
       }
     }
@@ -255,7 +258,7 @@ export async function shouldBiblioTakeTurn(
 
     // 6. Live Barge-In (Layer 2 Veto: Vendor Typing or Recent Manual Reply — 5m window)
     const [humanOverride, vendorPresence, globalVendorPresence] = await Promise.all([
-      redis.get(`human_override:${customerId}`).catch(() => null),
+      redis.get(`human_override:${resolvedId}:${customerId}`).catch(() => null),
       redis.get(`presence:vendor:${resolvedId}:chat:${customerId}`).catch(() => null),
       redis.get(`presence:vendor:${resolvedId}:global`).catch(() => null),
     ]);
@@ -303,7 +306,18 @@ export async function shouldBiblioTakeTurn(
   }
 }
 
-export const biblioWorker = createWorker<{ customerId: string; merchantId: string }>(
+import { pathToFileURL } from "node:url";
+
+// Only spawn turn/biblio/sms-fallback workers when debounce.ts is run as its own entrypoint
+// (prevents 3x–4x duplicate polling workers when imported by baileys-gateway or event-orchestrator).
+const isDebounceMain =
+  Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+export let biblioWorker: ReturnType<typeof createWorker<{ customerId: string; merchantId: string }>> | null = null;
+export let turnWorker: ReturnType<typeof createWorker<{ customerId: string; merchantId: string }>> | null = null;
+
+function createBiblioWorkerInstance() {
+  return createWorker<{ customerId: string; merchantId: string }>(
   "biblio-agent-turns",
   async (job: PgJob<{ customerId: string; merchantId: string }>) => {
     const { customerId, merchantId } = job.data;
@@ -348,6 +362,7 @@ export const biblioWorker = createWorker<{ customerId: string; merchantId: strin
     }
   }
 );
+}
 
 /**
  * Called for every deduped inbound message.
@@ -375,7 +390,7 @@ export async function enqueueInboundMessage(msg: InboundMessage): Promise<void> 
     LIMIT 1
   `.catch(() => []) : [];
   if (sourceRows.length > 0) {
-    const handled = await handleSourceReply(msg, sourceRows[0]);
+    const handled = await handleSourceReply(msg, sourceRows[0], resolvedUuid);
     if (handled) return;
   }
   // ────────────────────────────────────────────────────────────────────────────
@@ -421,9 +436,10 @@ export async function enqueueInboundMessage(msg: InboundMessage): Promise<void> 
 }
 
 /**
- * Worker: fires once the debounce window closes for a specific (merchant, customer) pair.
+ * Worker factory: fires once the debounce window closes for a specific (merchant, customer) pair.
  */
-export const turnWorker = createWorker<{ customerId: string; merchantId: string }>(
+function createTurnWorkerInstance() {
+  return createWorker<{ customerId: string; merchantId: string }>(
   "conversation-turns",
   async (job: PgJob<{ customerId: string; merchantId: string }>) => {
     const { customerId, merchantId } = job.data;
@@ -501,6 +517,7 @@ export const turnWorker = createWorker<{ customerId: string; merchantId: string 
     }
   }
 );
+}
 
 async function loadOrderState(customerId: string, merchantId: string): Promise<OrderState> {
   const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(merchantId);
@@ -522,9 +539,24 @@ function logWorkerError(label: string, err: Error) {
     logger.warn(`[${label}] Worker notice: ${err.message}`);
   }
 }
-biblioWorker.on("error", (err) => logWorkerError("BiblioWorker", err));
-biblioWorker.on("failed", (job, err) => logger.error(`[BiblioWorker] Job ${job?.id} failed:`, err));
+export function setupDebounceWorkers() {
+  if (!biblioWorker) {
+    biblioWorker = createBiblioWorkerInstance();
+    biblioWorker.on("error", (err) => logWorkerError("BiblioWorker", err));
+    biblioWorker.on("failed", (job, err) => logger.error(`[BiblioWorker] Job ${job?.id} failed:`, err));
+  }
+  if (!turnWorker) {
+    turnWorker = createTurnWorkerInstance();
+    turnWorker.on("error", (err) => logWorkerError("TurnWorker", err));
+    turnWorker.on("failed", (job, err) => logger.error(`[TurnWorker] Job ${job?.id} failed:`, err));
+  }
+  void import("./vendorCommunique.js")
+    .then((m) => m.setupSmsFallbackWorker?.())
+    .catch((err) => logger.warn("[Debounce] Could not start smsFallbackWorker:", err));
+  return [biblioWorker, turnWorker];
+}
 
-turnWorker.on("error", (err) => logWorkerError("TurnWorker", err));
-turnWorker.on("failed", (job, err) => logger.error(`[TurnWorker] Job ${job?.id} failed:`, err));
+if (isDebounceMain) {
+  setupDebounceWorkers();
+}
 

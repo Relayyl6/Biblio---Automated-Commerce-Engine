@@ -17,7 +17,14 @@ export async function handleDispatchOrderJob(payload: any) {
     const o = orderRows[0];
     const merchantRows = await sql`SELECT contact_phone, physical_address FROM merchants WHERE id = ${payload.merchantId}::uuid LIMIT 1`.catch(() => []);
     const m = merchantRows[0];
-    const customerPhone = payload.customerPhone || o?.state?.customerPhone || m?.contact_phone || 'Customer';
+    const customerPhone = payload.customerPhone || o?.state?.customerPhone || o?.customer_phone || '';
+    if (!customerPhone) {
+      throw new Error(`Missing customer phone number for Order ${payload.orderId}`);
+    }
+    const pickupStreet = m?.physical_address?.street || m?.physical_address?.address || '';
+    if (!pickupStreet && !payload.pickupAddress) {
+      throw new Error(`Missing merchant pickup address for Merchant ${payload.merchantId}`);
+    }
     fullPayload = {
       orderId: payload.orderId,
       merchantId: payload.merchantId,
@@ -25,17 +32,17 @@ export async function handleDispatchOrderJob(payload: any) {
       customerPhone,
       totalWeightKg: payload.totalWeightKg || 1,
       itemsDescription: payload.itemsDescription || 'Order Package',
-      declaredValue: payload.declaredValue || Number(o?.total_amount || 5000),
+      declaredValue: payload.declaredValue || Number(o?.total_amount || 0),
       pickupAddress: payload.pickupAddress || {
-        street: m?.physical_address?.street || m?.physical_address?.address || '12 Broad Street',
-        city: m?.physical_address?.city || 'Ikeja',
+        street: pickupStreet,
+        city: m?.physical_address?.city || 'Lagos',
         state: m?.physical_address?.state || 'Lagos',
         country: 'Nigeria',
         contactName: 'Merchant Store',
-        contactPhone: m?.contact_phone || '08000000000'
+        contactPhone: m?.contact_phone || ''
       },
       dropoffAddress: payload.dropoffAddress || {
-        street: o?.state?.shipping?.destination?.street || o?.pickup_address || 'Lagos Island',
+        street: o?.state?.shipping?.destination?.street || o?.delivery_address || o?.pickup_address || '',
         city: 'Lagos',
         state: 'Lagos',
         country: 'Nigeria',

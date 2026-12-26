@@ -215,7 +215,7 @@ export default function InAppCameraModal({
   };
 
   const handleConfirm = () => {
-    if (!capturedPhoto) return;
+    if (!capturedPhoto || !capturedPhoto.base64) return;
     safeHaptics.impact();
 
     onCapture({
@@ -231,10 +231,10 @@ export default function InAppCameraModal({
   const handleRequestPermission = async () => {
     safeHaptics.impact();
     if (permission && !permission.granted && !permission.canAskAgain) {
-      await Linking.openSettings();
+      await Linking.openSettings().catch(() => {});
       return;
     }
-    await requestPermission();
+    await requestPermission().catch(() => {});
   };
 
   if (!visible) return null;

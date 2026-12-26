@@ -388,8 +388,7 @@ export default function ChatDetailScreen() {
               <Pressable
                 onPress={() => {
                   setShowOptionsModal(false);
-                  const safeSnippet = (customerId || 'order').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
-                  setReplyText(`Please proceed to complete payment here: https://pay.biblo.ai/order/${safeSnippet}`);
+                  router.push('/finance');
                 }}
                 style={{ backgroundColor: c.surfaceAlt }}
                 className="flex-row items-center p-3.5 rounded-2xl active:opacity-70"
@@ -397,10 +396,10 @@ export default function ChatDetailScreen() {
                 <CreditCard size={18} color={c.success} style={{ marginRight: 12 }} />
                 <View className="flex-1">
                   <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
-                    Insert Payment Link Draft
+                    Open Orders & Payments
                   </Text>
                   <Text style={{ color: c.textSecondary }} className="text-xs">
-                    Pre-fill input with verified payment checkout link
+                    Generate verified Paystack checkout links from an order
                   </Text>
                 </View>
               </Pressable>

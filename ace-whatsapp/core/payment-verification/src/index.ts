@@ -217,8 +217,10 @@ app.post(
       secret = OPAY_SECRET;
       providerHint = "opay";
     } else if (req.headers["x-auth-signature"]) {
+      const provId = process.env.PROVIDUS_CLIENT_ID?.trim() || "";
+      const provSecret = process.env.PROVIDUS_CLIENT_SECRET?.trim() || "";
       signature = req.headers["x-auth-signature"] as string;
-      secret = `${process.env.PROVIDUS_CLIENT_ID || ""}:${process.env.PROVIDUS_CLIENT_SECRET || ""}`;
+      secret = provId && provSecret ? `${provId}:${provSecret}` : "";
       providerHint = "providus";
     }
 
@@ -470,7 +472,7 @@ async function handlePayment(payment: NormalizedPayment): Promise<void> {
             amount_kobo = COALESCE(amount_kobo, ${paidKobo}),
             updated_at = now()
         where id = ${order.orderId}
-          and (state->>'status' != 'payment_verified' and state->>'status' != 'paid')
+          and state->>'status' = 'awaiting_payment'
         returning id
       `;
       if (updatedRows.length === 0) return;
@@ -957,7 +959,12 @@ async function processLogisticsWebhookBody(b: Record<string, any>) {
 const INTERNAL_SERVICE_SECRET = process.env.INTERNAL_SERVICE_SECRET || "";
 const authEngine = new SharedAuthEngine();
 
-async function verifyEscrowCaller(req: any, reply: any, targetOrderId?: string): Promise<boolean> {
+async function verifyEscrowCaller(
+  req: any,
+  reply: any,
+  targetOrderId?: string,
+  options?: { requireAdminOrInternal?: boolean }
+): Promise<boolean> {
   const internalHeader = req.headers["x-internal-secret"] as string | undefined;
   if (INTERNAL_SERVICE_SECRET && internalHeader) {
     const a = Buffer.from(INTERNAL_SERVICE_SECRET, "utf8");
@@ -977,6 +984,10 @@ async function verifyEscrowCaller(req: any, reply: any, targetOrderId?: string):
 
   try {
     const user = await authEngine.verifyToken(authHeader.slice(7));
+    if (options?.requireAdminOrInternal && user.role !== "admin") {
+      reply.code(403).send({ error: "Forbidden: Dispute resolution requires admin or internal service authorization" });
+      return false;
+    }
     if (targetOrderId) {
       const escRows = await sql<{ merchant_id: string }[]>`
         SELECT merchant_id FROM escrow_accounts WHERE order_id = ${targetOrderId}::uuid LIMIT 1
@@ -1016,7 +1027,8 @@ app.post("/escrow/resolve-dispute", async (req, reply) => {
     splitOptions?: { merchantAmountNgn: number; customerAmountNgn: number };
   };
   if (!orderId || !resolution) return reply.code(400).send({ error: "Missing orderId or resolution" });
-  if (!(await verifyEscrowCaller(req, reply, orderId))) return;
+  // SECURITY: Merchants cannot unilaterally self-resolve disputes and bypass delivery verification
+  if (!(await verifyEscrowCaller(req, reply, orderId, { requireAdminOrInternal: true }))) return;
   const result = await resolveDispute(orderId, resolution, splitOptions);
   return reply.code(result.success ? 200 : 400).send(result);
 });

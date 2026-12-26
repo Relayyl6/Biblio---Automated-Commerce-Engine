@@ -29,11 +29,19 @@ export class RetentionApprovalGate {
         return false;
       }
 
-      await sql`
-        UPDATE winback_drafts 
-        SET status = 'sent', updated_at = NOW() 
-        WHERE id = ${draftId} AND merchant_id = ${merchantId}::uuid
+      // Atomic claim prevents concurrent double-send of winback messages
+      const claimed = await sql`
+        UPDATE winback_drafts
+        SET status = 'sent', updated_at = NOW()
+        WHERE id = ${draftId}
+          AND merchant_id = ${merchantId}::uuid
+          AND status IN ('pending_approval', 'pending', 'draft', 'snoozed')
+        RETURNING id
       `;
+      if (claimed.length === 0) {
+        logger.warn('Winback draft already claimed or status changed', { draftId });
+        return false;
+      }
 
       const targetPhone = draft.customer_id;
       if (targetPhone) {

@@ -210,6 +210,7 @@ async function sendWithRetry(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
     });
   } catch (err: any) {
     if (attempt < MAX_RETRIES) {
@@ -217,8 +218,8 @@ async function sendWithRetry(
       await new Promise((r) => setTimeout(r, backoffMs));
       return sendWithRetry(url, body, accessToken, attempt + 1);
     }
-    logger.warn("[whatsapp] Failed to reach Meta Graph API:", err.message);
-    return; // Don't crash the caller, just log
+    logger.warn("[whatsapp] Failed to reach Meta Graph API after retries:", err.message);
+    throw err;
   }
 
   if (res.ok) return;

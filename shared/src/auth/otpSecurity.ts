@@ -137,12 +137,9 @@ export function verifyAppAttestationToken(params: {
     }
   }
 
-  // Opaque native Play Integrity JWS / Apple App Attest CBOR blob (min length guard when secret-less check)
-  if (rawToken.length >= 24) {
-    return { ok: true, verified: true };
+  // Never treat unverified opaque strings as cryptographically verified
+  if (mustEnforce) {
+    return { ok: false, verified: false, reason: "Play Integrity / App Attest token could not be cryptographically verified" };
   }
-
-  return mustEnforce
-    ? { ok: false, verified: false, reason: "Invalid Play Integrity / App Attest payload" }
-    : { ok: true, verified: false };
+  return { ok: true, verified: false };
 }

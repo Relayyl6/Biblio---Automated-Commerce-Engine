@@ -117,29 +117,28 @@ export async function sendViaBaileys(
     let sentMsg: any = null;
 
     if (msg.mediaUrl) {
+      const { validateAndFetchExternalMedia } = await import("@ace/shared/security/safeUrl.js");
+      const mediaBuffer = await validateAndFetchExternalMedia(msg.mediaUrl);
       const lowerUrl = msg.mediaUrl.toLowerCase();
 
       if (lowerUrl.endsWith(".pdf") || lowerUrl.endsWith(".docx") || lowerUrl.endsWith(".doc")) {
-        // Document message
         const fileName = lowerUrl.split("/").pop()?.split("?")[0] || "document.pdf";
         const mimeType = lowerUrl.endsWith(".pdf") ? "application/pdf" : "application/octet-stream";
         sentMsg = await sock.sendMessage(recipientJid, {
-          document: { url: msg.mediaUrl },
+          document: mediaBuffer,
           fileName,
           mimetype: mimeType,
           caption: textContent || undefined,
         });
       } else if (lowerUrl.endsWith(".ogg") || lowerUrl.endsWith(".opus") || lowerUrl.endsWith(".mp3") || lowerUrl.endsWith(".m4a")) {
-        // Audio message
         sentMsg = await sock.sendMessage(recipientJid, {
-          audio: { url: msg.mediaUrl },
+          audio: mediaBuffer,
           mimetype: lowerUrl.endsWith(".mp3") ? "audio/mpeg" : "audio/ogg; codecs=opus",
           ptt: false,
         });
       } else {
-        // Image message with optional caption
         sentMsg = await sock.sendMessage(recipientJid, {
-          image: { url: msg.mediaUrl },
+          image: mediaBuffer,
           caption: textContent || undefined,
         });
       }

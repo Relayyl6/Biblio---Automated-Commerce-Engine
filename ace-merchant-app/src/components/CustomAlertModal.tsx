@@ -145,11 +145,29 @@ export function CustomAlertModal({
 
   const handleActionPress = async (action: AlertAction) => {
     safeHaptics.impact();
-    if (action.autoClose !== false) {
+    const shouldClose = action.autoClose !== false;
+    // Clear modal state via onClose only for cancel actions; for non-cancel actions
+    // clear modal without double-firing cancel callback when the store already wraps it.
+    if (shouldClose && action.variant === 'cancel') {
+      onClose();
+      if (action.onPress) {
+        try {
+          await action.onPress();
+        } catch (err) {
+          console.warn('[CustomAlertModal] action error:', err);
+        }
+      }
+      return;
+    }
+    if (shouldClose) {
       onClose();
     }
     if (action.onPress) {
-      await action.onPress();
+      try {
+        await action.onPress();
+      } catch (err) {
+        console.warn('[CustomAlertModal] action error:', err);
+      }
     }
   };
 
@@ -211,8 +229,8 @@ export function CustomAlertModal({
         )}
 
         <Animated.View
-          entering={ZoomIn.duration(3).springify().damping(100)}
-          exiting={ZoomOut.duration(2).springify().damping(100)}
+          entering={ZoomIn.duration(220).springify().damping(18)}
+          exiting={ZoomOut.duration(160)}
           style={{
             backgroundColor: c.surface,
             borderColor: c.border,

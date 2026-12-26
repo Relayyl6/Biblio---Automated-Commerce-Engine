@@ -444,7 +444,9 @@ export default function LoginScreen() {
             ? {
                 name: firstProdName.trim(),
                 price: Number(firstProdPrice.replace(/\D/g, '')),
-                stock: Number(firstProdStock) || 10,
+                stock: firstProdStock.trim() !== '' && Number.isFinite(Number(firstProdStock))
+                  ? Math.max(0, Math.round(Number(firstProdStock)))
+                  : 10,
               }
             : undefined,
         },
@@ -1821,10 +1823,11 @@ export default function LoginScreen() {
                   setTestingServer(true);
                   setServerCheckStatus('Checking /health...');
                   try {
-                    const saved = await setCustomApiUrl(serverUrlInput);
-                    const res = await testBackendHealth(saved);
+                    const candidate = serverUrlInput.trim();
+                    const res = await testBackendHealth(candidate);
                     setServerCheckStatus(`${res.detail} · ${res.url}`);
                     if (res.ok) {
+                      await setCustomApiUrl(res.url);
                       setTimeout(() => setServerModalOpen(false), 700);
                     }
                   } finally {

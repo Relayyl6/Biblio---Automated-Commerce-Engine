@@ -92,7 +92,7 @@ const groqTools: Groq.Chat.ChatCompletionTool[] = toolDefinitions.map((t) => ({
 
 export async function runNegotiatorTurn(turn: ConversationTurn): Promise<void> {
   // Check if human merchant has actively taken over this conversation (1h manual override OR 5m vendor-chat typing/reply cooldown)
-  const isHumanOverride = await redis.get(`human_override:${turn.customerId}`).catch(() => null);
+  const isHumanOverride = await redis.get(`human_override:${turn.merchantId}:${turn.customerId}`).catch(() => null);
   if (isHumanOverride) {
     logger.info(`[negotiator] Human override active for customer ${turn.customerId} — suppressing autonomous AI turn`);
     return;

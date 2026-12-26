@@ -650,7 +650,6 @@ export const settingsHandlers: Record<string, (merchantId: string, args: any) =>
         bank_account_number  = COALESCE(${cleanAcct || null}, bank_account_number),
         payout_frequency     = COALESCE(${payoutFrequency || null}, payout_frequency),
         fee_padding_model    = COALESCE(${validFeeModel}, fee_padding_model),
-        platform_fee_percent = COALESCE(${validFeePct}, platform_fee_percent),
         updated_at           = now()
       WHERE id = ${merchantId}::uuid
     `;
@@ -663,7 +662,6 @@ export const settingsHandlers: Record<string, (merchantId: string, args: any) =>
         business_type        = COALESCE(${businessType || null}, business_type),
         payout_frequency     = COALESCE(${payoutFrequency || null}, payout_frequency),
         fee_padding_model    = COALESCE(${validFeeModel}, fee_padding_model),
-        platform_fee_percent = COALESCE(${validFeePct}, platform_fee_percent),
         updated_at           = now()
       WHERE merchant_id = ${merchantId}::uuid
     `.catch(() => {});
@@ -692,26 +690,20 @@ export const settingsHandlers: Record<string, (merchantId: string, args: any) =>
     if (model !== 'customer_padded' && model !== 'vendor_absorbed') {
       return "Invalid fee model. Choose 'customer_padded' or 'vendor_absorbed'.";
     }
-    let validPct: number | null = null;
+    // SECURITY: platform_fee_percent is platform-controlled (admin-only); merchant AI tools may NOT alter it.
     if (args.platformFeePercent !== undefined) {
-      const n = Number(args.platformFeePercent);
-      if (!Number.isFinite(n) || n < 0 || n > 25) {
-        return "Platform fee percentage must be between 0 and 25.";
-      }
-      validPct = n;
+      logger.warn('[settingsTools] Blocked merchant AI attempt to modify platform_fee_percent', { merchantId, attempted: args.platformFeePercent });
     }
 
     await sql`
       UPDATE merchants SET
         fee_padding_model = ${model},
-        platform_fee_percent = COALESCE(${validPct}, platform_fee_percent),
         updated_at = now()
       WHERE id = ${merchantId}::uuid
     `;
     await sql`
       UPDATE vendors SET
         fee_padding_model = ${model},
-        platform_fee_percent = COALESCE(${validPct}, platform_fee_percent),
         updated_at = now()
       WHERE merchant_id = ${merchantId}::uuid
     `.catch(() => {});
@@ -720,12 +712,12 @@ export const settingsHandlers: Record<string, (merchantId: string, args: any) =>
       service: 'biblio-assistant',
       merchantId,
       action: 'fee_padding_updated',
-      metadata: { model, platformFeePercent: validPct },
+      metadata: { model },
     }).catch(() => {});
 
     const desc = model === "customer_padded"
       ? "Zero-Deduction Fee Padding enabled. Customers are invoiced for product + 2% VAN fee + Biblio platform fee. You receive 100% of your sales price."
       : "Vendor Absorption mode enabled. Fees will be deducted from your net payout.";
-    return `Fee policy updated to '${model}'${validPct !== null ? ` (${validPct}%)` : ''}: ${desc}`;
+    return `Fee policy updated to '${model}': ${desc}`;
   },
 };

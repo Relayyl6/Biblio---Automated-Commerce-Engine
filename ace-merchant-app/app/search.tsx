@@ -42,9 +42,6 @@ export default function SearchScreen() {
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedQuery(query);
-      if (query.trim().length >= 2) {
-        addRecentSearch(query.trim());
-      }
     }, 300);
     return () => clearTimeout(timer);
   }, [query]);

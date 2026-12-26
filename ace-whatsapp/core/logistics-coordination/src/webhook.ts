@@ -95,7 +95,9 @@ export async function processLogisticsUpdate(
   const insertedIdem = await sql<{ key: string }[]>`
     INSERT INTO idempotency_keys (key, scope, status, response_json)
     VALUES (${idemKey}, 'logistics_webhook', 'pending', ${jsonb({ provider, status: update.status })})
-    ON CONFLICT (key) DO NOTHING
+    ON CONFLICT (key) DO UPDATE
+      SET status = 'pending', updated_at = NOW()
+      WHERE idempotency_keys.status = 'failed'
     RETURNING key
   `;
   if (insertedIdem.length === 0) {
@@ -122,7 +124,7 @@ export async function processLogisticsUpdate(
 
   const { merchant_id, customer_id, order_id, status_text } = orderRows[0];
   try {
-    if (update.status === 'delivered' && status_text === 'out_for_delivery') {
+    if (update.status === 'delivered' && ['out_for_delivery', 'rider_assigned', 'shipped'].includes(status_text)) {
       await applyOrderTransition({
         orderId: order_id,
         actor: `logistics_webhook:${provider}`,
@@ -131,7 +133,7 @@ export async function processLogisticsUpdate(
       });
       await markEscrowDelivered(order_id);
       await notifyCustomerOfDelivery(merchant_id, customer_id, update.trackingNumber);
-    } else if (update.status === 'failed' && status_text === 'out_for_delivery') {
+    } else if (update.status === 'failed' && ['out_for_delivery', 'rider_assigned'].includes(status_text)) {
       await applyOrderTransition({
         orderId: order_id,
         actor: `logistics_webhook:${provider}`,

@@ -6,6 +6,7 @@ import Animated, {
   withRepeat,
   withSequence,
   withTiming,
+  cancelAnimation,
   useReducedMotion,
   interpolate,
   Easing,
@@ -33,6 +34,7 @@ export function useSharedSkeletonOpacity(): SharedValue<number> {
       -1,
       false,
     );
+    return () => cancelAnimation(progress);
   }, [progress, reducedMotion]);
 
   return progress;
@@ -74,6 +76,7 @@ export function PulsingSkeletonItem({
       -1,
       false,
     );
+    return () => cancelAnimation(fallbackProgress);
   }, [fallbackProgress, reducedMotion, sharedOpacity]);
 
   // Diagonal shimmer translation + subtle hue pulse

@@ -388,27 +388,13 @@ export default function SupportScreen() {
         <SectionHeader label="Direct Channels" c={c} />
         <View style={{ backgroundColor: c.surface, borderColor: c.border }} className="rounded-3xl border mb-6">
           <ContactRow
-            icon={<MessageCircle size={20} color="#22C55E" />}
-            iconBg="#22C55E1A"
-            title="WhatsApp Desk"
-            subtitle="Autonomous copilot & team support"
-            onPress={() => Linking.openURL(SUPPORT_WHATSAPP)}
-            c={c}
-          />
-          <ContactRow
             icon={<Mail size={20} color={c.textPrimary} />}
             iconBg={c.surfaceAlt}
             title="Privacy & Support Email"
             subtitle={SUPPORT_EMAIL}
-            onPress={() => Linking.openURL(`mailto:${SUPPORT_EMAIL}`)}
-            c={c}
-          />
-          <ContactRow
-            icon={<PhoneCall size={20} color={c.accent} />}
-            iconBg={c.accentSoft}
-            title="Telephone"
-            subtitle={`${SUPPORT_PHONE_DISPLAY} · Mon-Fri, 9am - 5pm WAT`}
-            onPress={() => Linking.openURL(SUPPORT_PHONE_TEL)}
+            onPress={() => {
+              Linking.openURL(`mailto:${SUPPORT_EMAIL}`).catch(() => {});
+            }}
             last
             c={c}
           />

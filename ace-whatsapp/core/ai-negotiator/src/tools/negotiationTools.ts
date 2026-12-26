@@ -358,8 +358,18 @@ export const negotiationHandlers: Record<string, (merchantId: string, args: any)
   disable_discount_code: async (merchantId: string, args: any) => {
     try {
       if (!args.code) return "Promo code name is required.";
-      await redis.hdel(`discounts:${merchantId}`, args.code.toUpperCase().trim());
-      return `Promo code '${args.code.toUpperCase().trim()}' disabled.`;
+      const code = String(args.code).toUpperCase().trim();
+      const updated = await sql<{ id: string }[]>`
+        UPDATE discount_codes
+        SET active = false, updated_at = now()
+        WHERE merchant_id = ${merchantId}::uuid AND UPPER(code) = ${code}
+        RETURNING id
+      `.catch(() => []);
+      await redis.hdel(`discounts:${merchantId}`, code).catch(() => {});
+      if (updated.length === 0) {
+        return `Promo code '${code}' not found for your store.`;
+      }
+      return `Promo code '${code}' disabled.`;
     } catch (e) {
       return "Failed to disable discount code.";
     }

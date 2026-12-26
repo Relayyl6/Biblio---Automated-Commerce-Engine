@@ -65,6 +65,9 @@ async function main() {
           case "order.needs_review":
             logger.warn(`[EventOrchestrator] Order flagged for needs_review: ${job.data?.orderId}`);
             break;
+          case "anomaly_detected":
+            logger.warn(`[EventOrchestrator] DataIntelligence anomaly detected`, job.data);
+            break;
           default:
             logger.warn(`[EventOrchestrator] Unhandled domain event: ${job.name}`);
         }
@@ -83,12 +86,34 @@ async function main() {
   const watchTaskWorker = await setupWatchTaskSchedulerFlow();
   const outboundWorkers = setupOutboundWorker();
   const orderActionExecutorWorker = setupOrderActionExecutorWorker();
+  // Drain delayed appointment reminders queued by tools.ts bookAppointment()
+  const appointmentReminderWorker = createWorker("appointment-reminders", async (job) => {
+    const { merchantId, customerId, startTime, serviceName } = job.data || {};
+    if (!customerId || !merchantId) return;
+    const { sql } = await import("@ace/shared/clients.js");
+    const cust = await sql<{ phone: string | null }[]>`
+      SELECT phone FROM customers WHERE id::text = ${String(customerId)} LIMIT 1
+    `.catch(() => []);
+    const toPhone = cust[0]?.phone || (String(customerId).match(/^\+?\d{7,15}$/) ? String(customerId) : "");
+    if (!toPhone) return;
+    const formatted = startTime
+      ? new Date(startTime).toLocaleString("en-GB", { timeZone: "Africa/Lagos", dateStyle: "medium", timeStyle: "short" })
+      : "shortly";
+    await sendCustomerMessage(
+      { toPhone, text: `⏰ Reminder: Your appointment for *${serviceName || "your service"}* starts at *${formatted}*. See you soon!` },
+      undefined,
+      merchantId,
+    );
+  });
+  appointmentReminderWorker.on("error", (err) => logger.warn("[AppointmentReminders] Worker notice:", err.message));
+
   const allWorkers = [
     domainWorker,
     retentionWorker,
     logisticsWorker,
     watchTaskWorker,
     orderActionExecutorWorker,
+    appointmentReminderWorker,
     ...outboundWorkers,
   ];
   await setupOutboxRelay();

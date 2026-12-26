@@ -189,9 +189,9 @@ export class OrderFulfillmentService {
       };
     }
 
-    // Verify against Paystack / Moniepoint webhook deposits in DB
-    const ledgerMatch = await sql`
-      SELECT id, amount, status FROM payments
+    // Verify against Paystack / Moniepoint webhook deposits in DB (must match amount & not be reused on another order)
+    const ledgerMatch = await sql<{ id: string; amount: number; status: string; order_id: string | null }[]>`
+      SELECT id, amount, status, order_id FROM payments
       WHERE (merchant_id = ${merchantId}::uuid)
         AND (reference = ${extractedReference} OR external_reference = ${extractedReference})
         AND status IN ('success', 'paid')
@@ -201,11 +201,27 @@ export class OrderFulfillmentService {
     let isVerified = false;
     let confidence = 0.0;
 
-    // SECURITY: NEVER mark an order paid/escrow_locked based on self-attested customer text/amount alone.
-    // Verification requires an authoritative match against confirmed webhook deposits in DB.
+    // SECURITY: NEVER mark an order paid/escrow_locked based on self-attested customer text/amount alone,
+    // and never accept an underpaid or already-bound payment reference from a different order.
     if (ledgerMatch.length > 0) {
-      isVerified = true;
-      confidence = 1.0;
+      const pmt = ledgerMatch[0];
+      const matchesOrder = !orderId || !pmt.order_id || String(pmt.order_id) === String(orderId);
+      let amountOk = true;
+      if (orderId && matchesOrder) {
+        const ordRows = await sql<{ total_amount: number }[]>`
+          SELECT total_amount FROM orders
+          WHERE id = ${orderId}::uuid
+            AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+          LIMIT 1
+        `.catch(() => []);
+        if (ordRows[0]) {
+          amountOk = Number(pmt.amount || 0) >= Number(ordRows[0].total_amount || 0) - 0.01;
+        }
+      }
+      if (matchesOrder && amountOk) {
+        isVerified = true;
+        confidence = 1.0;
+      }
     }
 
     // Log receipt verification attempt

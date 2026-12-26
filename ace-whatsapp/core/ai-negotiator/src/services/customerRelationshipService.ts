@@ -134,7 +134,11 @@ export class CustomerRelationshipService {
         COALESCE(SUM(o.total_amount), 0) as total_spent,
         MAX(o.created_at) as last_order_at
       FROM orders o
-      LEFT JOIN customers c ON c.id::text = o.customer_id OR c.phone = o.customer_phone
+      LEFT JOIN customer_merchant_links cml
+        ON cml.merchant_id = ${merchantId}::uuid AND cml.customer_id = o.customer_id
+      LEFT JOIN customers c
+        ON (c.id::text = o.customer_id OR c.phone = o.customer_phone)
+        AND cml.customer_id IS NOT NULL
       WHERE (o.merchant_id = ${merchantId}::uuid OR o.tenant_id = ${merchantId}::uuid)
         AND o.payment_status IN ('paid', 'escrow_locked', 'settled')
       GROUP BY o.customer_id, c.phone, o.customer_phone, c.name
@@ -295,9 +299,9 @@ export class CustomerRelationshipService {
     `.catch(() => {});
 
     if (blocked) {
-      await redis.set(`blocked_customer:${merchantId}:${customerId}`, '1', 'EX', 86400 * 30);
+      await redis.set(`blocked_customer:${merchantId}:${customerId}`, '1', 'EX', 86400 * 30).catch(() => {});
     } else {
-      await redis.del(`blocked_customer:${merchantId}:${customerId}`);
+      await redis.del(`blocked_customer:${merchantId}:${customerId}`).catch(() => {});
     }
 
     logger.info(`[CustomerRelationshipService] Customer ${customerId} block status set to ${blocked}`);

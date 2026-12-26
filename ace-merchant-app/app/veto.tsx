@@ -272,14 +272,16 @@ export default function VetoPowerScreen() {
 
         {activeTab === 'queue' && (
           <View>
-            {actions.length === 0 ? (
+            {(() => {
+              const pendingActions = actions.filter((a: any) => !a.resolved && (a.status === 'pending' || a.status === 'held' || !a.status));
+              return pendingActions.length === 0 ? (
               <EmptyState
                 beanState="gotIt"
                 title="All handled"
                 subtitle="Every reply and price stayed within your rules. Anything I hold for your call will show up here."
               />
             ) : (
-              actions.map((item, idx) => (
+              pendingActions.map((item, idx) => (
                 <Animated.View key={item.id || idx} entering={FadeInDown.delay(idx * 40).springify()}>
                   <View style={{ backgroundColor: c.surface, borderColor: c.border, ...shadows.sm }} className="p-5 rounded-[24px] border mb-3">
                     <View className="flex-row justify-between items-center mb-2">
@@ -325,7 +327,8 @@ export default function VetoPowerScreen() {
                   </View>
                 </Animated.View>
               ))
-            )}
+            );
+            })()}
           </View>
         )}
 
@@ -391,17 +394,19 @@ export default function VetoPowerScreen() {
               <Text style={{ color: c.textPrimary }} className="text-base font-bold mb-3">
                 Audit Trail (Immutable Ledger)
               </Text>
-              {actions.length === 0 ? (
+              {(() => {
+                const resolvedActions = actions.filter((a: any) => a.resolved || ['approved', 'rejected', 'blocked', 'vetoed'].includes(String(a.status || '').toLowerCase()));
+                return resolvedActions.length === 0 ? (
                 <Text style={{ color: c.textSecondary }} className="text-xs py-4 text-center">
                   No veto interventions logged yet.
                 </Text>
               ) : (
-                actions.map((item, idx) => (
+                resolvedActions.map((item, idx) => (
                   <View
                     key={idx}
                     style={{
                       borderBottomColor: c.border,
-                      borderBottomWidth: idx === actions.length - 1 ? 0 : 1,
+                      borderBottomWidth: idx === resolvedActions.length - 1 ? 0 : 1,
                     }}
                     className="py-3 flex-row justify-between items-center"
                   >
@@ -418,7 +423,8 @@ export default function VetoPowerScreen() {
                     </Text>
                   </View>
                 ))
-              )}
+              );
+              })()}
             </View>
           </View>
         )}

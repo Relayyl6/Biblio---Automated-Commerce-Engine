@@ -232,6 +232,20 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
         ? await consumeAdminRecoveryCode(admin.id, parsed.data.recoveryCode)
         : false;
       if (!totpOk && !recoveryOk) {
+        const nextFails = Number(admin.failed_attempts || 0) + 1;
+        const lockMinutes = nextFails >= 5 ? 15 : 0;
+        await sql`
+          UPDATE admin_users
+          SET failed_attempts = ${nextFails},
+              locked_until = ${lockMinutes > 0 ? sql`NOW() + (${lockMinutes} * INTERVAL '1 minute')` : admin.locked_until}
+          WHERE id = ${admin.id}::uuid
+        `;
+        await writeAdminAuditLog({
+          adminId: admin.id,
+          adminEmail: email,
+          action: "admin.login_2fa_failed",
+          sourceIp: req.ip,
+        });
         return reply.code(401).send({
           error: "Authenticator 2FA or single-use recovery code required",
           code: "TOTP_REQUIRED",
@@ -985,11 +999,18 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
     if (!parsed.success) return reply.code(400).send({ error: "Invalid campaign payload" });
 
     const approvalThreshold = await getPlatformSetting<number>("email.approval_threshold_recipients", 200);
-    const needsApproval = parsed.data.recipientCount > approvalThreshold;
+    // SECURITY: Always compute eligible recipient count server-side (never trust client-supplied recipientCount)
+    const countRows = await sql<{ cnt: string }[]>`
+      SELECT COUNT(*)::text AS cnt FROM merchants
+      WHERE support_email IS NOT NULL AND support_email <> ''
+    `;
+    const serverRecipientCount = Number(countRows[0]?.cnt ?? 0);
+    const effectiveRecipientCount = Math.max(serverRecipientCount, parsed.data.recipientCount);
+    const needsApproval = effectiveRecipientCount > approvalThreshold;
     const [campaign] = await sql<any[]>`
       INSERT INTO email_campaigns (kind, subject, body_text, recipient_count, status, created_by_admin)
       VALUES (
-        ${parsed.data.kind}, ${parsed.data.subject}, ${parsed.data.bodyText}, ${parsed.data.recipientCount},
+        ${parsed.data.kind}, ${parsed.data.subject}, ${parsed.data.bodyText}, ${effectiveRecipientCount},
         ${needsApproval ? "pending_approval" : "scheduled"},
         ${admin.viaServiceKey ? null : admin.id}::uuid
       )
@@ -999,7 +1020,7 @@ export function registerAdminPortalRoutes(app: FastifyInstance) {
     if (needsApproval && !admin.viaServiceKey) {
       await sql`
         INSERT INTO admin_maker_checker_requests (action_type, requester_admin_id, target_ref, payload, reason)
-        VALUES ('mass_email', ${admin.id}::uuid, ${campaign.id}, ${jsonb({ recipientCount: parsed.data.recipientCount, kind: parsed.data.kind })}, 'Campaign exceeds 200-recipient approval threshold')
+        VALUES ('mass_email', ${admin.id}::uuid, ${campaign.id}, ${jsonb({ recipientCount: effectiveRecipientCount, kind: parsed.data.kind })}, 'Campaign exceeds approval threshold')
       `;
     }
     return reply.send({ ok: true, campaign, requiresSecondApproval: needsApproval });

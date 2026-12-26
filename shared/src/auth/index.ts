@@ -132,7 +132,7 @@ export class SharedAuthEngine {
         path.startsWith('/admin-api/') ||
         path.startsWith('/legal/') ||
         path === '/oauth/google/callback' ||
-        path.startsWith('/media/') ||
+        (path.startsWith('/media/') && !path.startsWith('/media/documents/')) ||
         path === '/webhooks/email/inbound' ||
         path === '/voice/callback';
 
@@ -177,7 +177,7 @@ export class SharedAuthEngine {
    */
   public assertMerchantAccess(request: any, targetMerchantId: string): void {
     if (request.role === 'admin') return;
-    if (request.merchantId && targetMerchantId && request.merchantId !== targetMerchantId) {
+    if (!request.merchantId || !targetMerchantId || request.merchantId !== targetMerchantId) {
       const err: any = new Error("Forbidden: unauthorized access to another merchant's resource");
       err.statusCode = 403;
       err.code = 'FORBIDDEN';

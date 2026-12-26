@@ -979,8 +979,8 @@ export async function createSession(vendorId: string, isPairing = false): Promis
           vendorPresence.lastKnownPresence === "recording")
       ) {
         const chatJid = id;
-        await redis.set(`presence:vendor:${vendorId}:chat:${chatJid}`, "typing", "EX", 35);
-        await redis.set(`presence:vendor:${vendorId}:global`, "active", "EX", 300);
+        await redis.set(`presence:vendor:${vendorId}:chat:${chatJid}`, "typing", "EX", 35).catch(() => {});
+        await redis.set(`presence:vendor:${vendorId}:global`, "active", "EX", 300).catch(() => {});
 
         logger.info(
           { vendorId, chatJid, presence: vendorPresence.lastKnownPresence },
@@ -1137,11 +1137,11 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
     merchantToVendor.delete(vendor.merchant_id);
   }
 
-  await redis.del(`baileys:creds:${effectiveVendorId}`);
-  await redis.del(`baileys:last_error:${effectiveVendorId}`);
-  const keys = await redis.keys(`baileys:keys:${effectiveVendorId}:*`);
+  await redis.del(`baileys:creds:${effectiveVendorId}`).catch(() => {});
+  await redis.del(`baileys:last_error:${effectiveVendorId}`).catch(() => {});
+  const keys = await redis.keys(`baileys:keys:${effectiveVendorId}:*`).catch(() => []);
   if (keys.length > 0) {
-    await redis.del(...keys);
+    await redis.del(...keys).catch(() => {});
   }
 
   pairingActiveUntil.set(effectiveVendorId, Date.now() + 120_000);
@@ -1175,7 +1175,7 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
     logger.info({ vendorId: effectiveVendorId, phone: normalised }, "Requesting pairing code from WhatsApp servers");
     const code = await sock.requestPairingCode(normalised);
     statusMessages.set(effectiveVendorId, "Code ready — enter it on WhatsApp Linked Devices");
-    logger.info({ vendorId: effectiveVendorId, code }, "Pairing code issued successfully");
+    logger.info({ vendorId: effectiveVendorId, codeIssued: true }, "Pairing code issued successfully");
     return {
       code,
       qr: lastQrCode.get(effectiveVendorId) ?? null,
@@ -1257,7 +1257,7 @@ export async function getSessionStatus(vendorId: string) {
   const isPairing = (pairingActiveUntil.get(vendorId) ?? 0) > Date.now();
   let lastError = lastSessionError.get(vendorId);
   if (!lastError) {
-    lastError = (await redis.get(`baileys:last_error:${vendorId}`)) ?? undefined;
+    lastError = (await redis.get(`baileys:last_error:${vendorId}`).catch(() => null)) ?? undefined;
   }
   const rows = await sql<{ session_status: string; last_error: string | null }[]>`
     SELECT session_status, last_error FROM vendors WHERE id = ${vendorId}::uuid OR merchant_id = ${vendorId}::uuid LIMIT 1

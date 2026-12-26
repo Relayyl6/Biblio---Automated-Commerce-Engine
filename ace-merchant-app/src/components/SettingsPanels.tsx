@@ -222,9 +222,8 @@ export function DispatchApiKeysPanel({ onSave }: { onSave: () => void }) {
           max,
         },
       });
-      await AsyncStorage.setItem('dispatch_key_gokada', gokada);
-      await AsyncStorage.setItem('dispatch_key_kwik', kwik);
-      await AsyncStorage.setItem('dispatch_key_max', max);
+      // Do not persist plaintext third-party API secrets in unencrypted AsyncStorage
+      await AsyncStorage.multiRemove(['dispatch_key_gokada', 'dispatch_key_kwik', 'dispatch_key_max']).catch(() => {});
       alert.success('Keys Saved', 'Logistics rider dispatch credentials stored securely and synced with Biblio backend.');
       onSave();
     } catch (err: any) {
@@ -954,11 +953,14 @@ export function DeveloperApiKeysPanel({ onSave }: { onSave: () => void }) {
           africasTalking,
         },
       });
-      await AsyncStorage.setItem('dev_key_groq', groq);
-      await AsyncStorage.setItem('dev_key_twilio_sid', twilioSid);
-      await AsyncStorage.setItem('dev_key_twilio_auth', twilioAuth);
-      await AsyncStorage.setItem('dev_key_paystack', paystack);
-      await AsyncStorage.setItem('dev_key_africas_talking', africasTalking);
+      // Do not persist plaintext API secrets in unencrypted AsyncStorage
+      await AsyncStorage.multiRemove([
+        'dev_key_groq',
+        'dev_key_twilio_sid',
+        'dev_key_twilio_auth',
+        'dev_key_paystack',
+        'dev_key_africas_talking',
+      ]).catch(() => {});
       alert.success('Developer Keys Saved', 'Custom API provider overrides successfully synced to Biblio backend.');
       onSave();
     } catch (e: any) {

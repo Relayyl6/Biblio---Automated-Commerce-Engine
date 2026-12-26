@@ -238,8 +238,10 @@ export default function SettingsScreen() {
   };
 
   const saveNumericBoundaries = async () => {
-    const valNgn = Math.max(1000, Number(maxAutoValue) || 50000);
-    const valPct = Math.max(0, Math.min(40, Number(maxDiscount) || 8));
+    const parsedNgn = Number(maxAutoValue);
+    const valNgn = maxAutoValue.trim() !== '' && Number.isFinite(parsedNgn) ? Math.max(1000, parsedNgn) : 50000;
+    const parsedPct = Number(maxDiscount);
+    const valPct = maxDiscount.trim() !== '' && Number.isFinite(parsedPct) ? Math.max(0, Math.min(40, parsedPct)) : 8;
     await persistSetting(
       {
         maxAutoOrderValueNgn: valNgn,
@@ -844,11 +846,15 @@ export default function SettingsScreen() {
               <View className="flex-row gap-2.5 mb-3">
                 <Pressable
                   onPress={async () => {
-                    const saved = await setCustomApiUrl(customServerUrl);
-                    await syncAndroidOverlayContext({ apiUrl: saved, merchantId, authToken: token }).catch(() => {});
-                    const res = await testBackendHealth(saved);
-                    if (res.ok) showSavedToast(`Connected to ${saved}`);
-                    else alert.error('Server Unreachable', res.detail);
+                    const candidate = customServerUrl.trim();
+                    const res = await testBackendHealth(candidate);
+                    if (res.ok) {
+                      const saved = await setCustomApiUrl(res.url);
+                      await syncAndroidOverlayContext({ apiUrl: saved, merchantId, authToken: token }).catch(() => {});
+                      showSavedToast(`Connected to ${saved}`);
+                    } else {
+                      alert.error('Server Unreachable', `${res.detail}. Previous server URL kept.`);
+                    }
                   }}
                   style={{ backgroundColor: c.accent }}
                   className="flex-1 h-11 rounded-xl items-center justify-center active:opacity-85"
