@@ -1,6 +1,6 @@
 import React from 'react';
 import { View, Text, Pressable } from 'react-native';
-import { Check, CheckCheck, Clock, AlertCircle, Sparkles, User } from 'lucide-react-native';
+import { Check, CheckCheck, Clock, AlertCircle, Sparkles } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
 import Animated, { FadeIn } from 'react-native-reanimated';
 import { colors } from '../../theme';
@@ -86,7 +86,7 @@ export function MessageBubble({
   const isSending = status === 'sending';
   const isFailed = status === 'failed';
 
-  let bubbleBg = c.accent; // Human / Merchant: crisp Biblio cobalt
+  let bubbleBg = c.accent; // Human / Merchant: clean Biblio cobalt
   let bubbleTextColor = '#FFFFFF';
   let borderColor = 'transparent';
   let quoteBg = 'rgba(255,255,255,0.16)';
@@ -96,26 +96,27 @@ export function MessageBubble({
   if (isDraft) {
     bubbleBg = c.accentTint;
     bubbleTextColor = c.textPrimary;
-    borderColor = c.accent;
+    borderColor = isDark ? 'rgba(106,157,255,0.45)' : 'rgba(27,85,226,0.32)';
     quoteBg = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(27,85,226,0.07)';
     quoteBorder = c.accent;
     quoteTextColor = c.textSecondary;
   } else if (isCustomer) {
     bubbleBg = c.surface;
     bubbleTextColor = c.textPrimary;
-    borderColor = c.border;
+    borderColor = 'transparent';
     quoteBg = c.surfaceAlt;
     quoteBorder = c.accent;
     quoteTextColor = c.textSecondary;
   } else if (isAI) {
     bubbleBg = c.accentTint;
     bubbleTextColor = isDark ? '#E9F0FD' : '#163075';
-    borderColor = isDark ? 'rgba(106,157,255,0.28)' : 'rgba(27,85,226,0.18)';
+    borderColor = 'transparent';
     quoteBg = isDark ? 'rgba(255,255,255,0.07)' : 'rgba(27,85,226,0.08)';
     quoteBorder = c.accent;
     quoteTextColor = isDark ? '#C8DBFF' : '#25448F';
   }
 
+  const showBorder = isDraft || isFailed || isHighlighted;
   if (isFailed) {
     borderColor = c.danger;
   } else if (isHighlighted) {
@@ -131,51 +132,46 @@ export function MessageBubble({
   };
 
   const footerLabel = isDraft
-    ? 'Biblo AI is drafting...'
+    ? 'Drafting...'
     : isSending
     ? 'Sending...'
     : isFailed
-    ? `${time ? `${time} · ` : ''}Failed to send`
-    : isCustomer
-    ? time
-    : `${time ? `${time} · ` : ''}${isAI ? 'Biblo AI' : 'You'}`;
+    ? `${time ? `${time} · ` : ''}Not sent`
+    : time;
 
   return (
     <Animated.View
-      entering={FadeIn.delay(Math.min(index * 12, 84)).duration(140)}
+      entering={FadeIn.delay(Math.min(index * 10, 70)).duration(130)}
       style={{
         alignSelf: isCustomer ? 'flex-start' : 'flex-end',
         maxWidth: '82%',
-        opacity: isDraft ? 0.85 : isSending ? 0.78 : 1,
+        opacity: isDraft ? 0.88 : isSending ? 0.78 : 1,
       }}
-      className="mb-3"
+      className="mb-2.5"
     >
-      {/* Outgoing sender micro-tag */}
+      {/* Subtle outgoing sender label */}
       {!isCustomer && (
         <View
-          className="flex-row items-center justify-end mb-1 mr-1"
+          className="flex-row items-center justify-end mb-0.5 mr-1"
           style={{ gap: 4 }}
         >
           {isAI ? (
             <>
               <Sparkles size={10} color={c.accent} />
               <Text
-                style={{ color: c.accent }}
-                className="text-[10px] font-bold uppercase tracking-wider"
+                style={{ color: c.textTertiary }}
+                className="text-[11px] font-medium"
               >
-                {isDraft ? 'Biblo AI Draft' : 'Biblo AI'}
+                {isDraft ? 'Biblo draft' : 'Biblo'}
               </Text>
             </>
           ) : (
-            <>
-              <User size={10} color={c.textTertiary} />
-              <Text
-                style={{ color: c.textTertiary }}
-                className="text-[10px] font-bold uppercase tracking-wider"
-              >
-                You
-              </Text>
-            </>
+            <Text
+              style={{ color: c.textTertiary }}
+              className="text-[11px] font-medium"
+            >
+              You
+            </Text>
           )}
         </View>
       )}
@@ -187,11 +183,11 @@ export function MessageBubble({
         style={({ pressed }) => ({
           backgroundColor: bubbleBg,
           borderColor,
-          borderWidth: isHighlighted || isFailed ? 1.5 : 1,
+          borderWidth: showBorder ? (isFailed || isHighlighted ? 1.5 : 1) : 0,
           borderStyle: isDraft ? 'dashed' : 'solid',
           borderRadius: 18,
-          borderTopLeftRadius: isCustomer ? 5 : 18,
-          borderTopRightRadius: isCustomer ? 18 : 5,
+          borderTopLeftRadius: isCustomer ? 6 : 18,
+          borderTopRightRadius: isCustomer ? 18 : 6,
           opacity: pressed ? 0.86 : 1,
         })}
         className="px-3.5 py-2.5"
@@ -201,7 +197,7 @@ export function MessageBubble({
             style={{
               backgroundColor: quoteBg,
               borderLeftColor: quoteBorder,
-              borderLeftWidth: 3,
+              borderLeftWidth: 2.5,
             }}
             className="px-2.5 py-1.5 rounded-lg mb-2"
           >
@@ -226,22 +222,17 @@ export function MessageBubble({
 
       {/* Timestamp & status row */}
       <View
-        className={`flex-row items-center mt-1 mx-1 ${isCustomer ? 'justify-start' : 'justify-end'}`}
+        className={`flex-row items-center mt-0.5 mx-1 ${isCustomer ? 'justify-start' : 'justify-end'}`}
         style={{ gap: 4 }}
       >
-        {!isCustomer && !isDraft && isHuman && (
+        {footerLabel ? (
           <Text
             style={{ color: isFailed ? c.danger : c.textTertiary }}
-            className="text-[10px] font-medium"
+            className={`text-[10px] ${isFailed ? 'font-medium' : ''}`}
           >
             {footerLabel}
           </Text>
-        )}
-        {(isCustomer || isAI || isDraft) && (
-          <Text style={{ color: c.textTertiary }} className="text-[10px]">
-            {footerLabel}
-          </Text>
-        )}
+        ) : null}
         {!isCustomer && !isDraft && (
           <StatusIcon status={status} color={c.textTertiary} dangerColor={c.danger} />
         )}

@@ -11,6 +11,8 @@ import {
   Modal,
   RefreshControl,
   Share,
+  StyleSheet,
+  Dimensions,
 } from 'react-native';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import {
@@ -67,7 +69,10 @@ import {
   safeHaptics,
   normalizePhoneNumber,
 } from '../../src/utils/sanitizers';
-import { useKeyboardBottomInset } from '../../src/hooks/useKeyboardBottomInset';
+import {
+  useKeyboardBottomInset,
+  useModalKeyboardInset,
+} from '../../src/hooks/useKeyboardBottomInset';
 
 type DraftTone = 'friendly' | 'pidgin' | 'firm' | 'closing';
 
@@ -205,8 +210,10 @@ export default function ChatDetailScreen() {
   const [selectedMessage, setSelectedMessage] = useState<ChatMessage | null>(null);
   const [showNotesModal, setShowNotesModal] = useState(false);
   const [newNoteText, setNewNoteText] = useState('');
+  const [noteInputFocused, setNoteInputFocused] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [labelInput, setLabelInput] = useState('');
+  const [labelInputFocused, setLabelInputFocused] = useState(false);
   const [isManualRefreshing, setIsManualRefreshing] = useState(false);
   const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>([]);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -219,6 +226,8 @@ export default function ChatDetailScreen() {
   const markedReadForIdRef = useRef<string | null>(null);
   const scrollRef = useRef<any>(null);
   const composerInputRef = useRef<any>(null);
+  const noteInputRef = useRef<any>(null);
+  const notesScrollRef = useRef<any>(null);
   const isNearBottomRef = useRef(true);
   const prevServerCountRef = useRef(0);
   const forceScrollBottomRef = useRef(true);
@@ -226,6 +235,7 @@ export default function ChatDetailScreen() {
   const {
     containerRef: chatRootRef,
     onContainerLayout: handleChatLayout,
+    keyboardVisible: chatKeyboardVisible,
     bottomPadding: chatBottomPadding,
   } = useKeyboardBottomInset({
     closedMinPadding: 0,
@@ -236,6 +246,13 @@ export default function ChatDetailScreen() {
       }
     },
   });
+
+  const profileKb = useModalKeyboardInset(showProfileModal);
+  const notesKb = useModalKeyboardInset(showNotesModal);
+  const screenHeight = Dimensions.get('window').height;
+  const notesListMaxHeight = notesKb.keyboardVisible
+    ? Math.max(96, Math.min(220, screenHeight - notesKb.keyboardInset - insets.top - 250))
+    : 300;
 
   const isHumanOverride = Boolean(chatData?.isHumanOverride || localVendorChatActive);
   const isPinned = Boolean(chatData?.pinned);
@@ -643,6 +660,7 @@ export default function ChatDetailScreen() {
       safeHaptics.impact();
       await addNoteMutation.mutateAsync({ customerId, note });
       setNewNoteText('');
+      notesScrollRef.current?.scrollTo?.({ y: 0, animated: true });
       refetch();
     } catch (e: any) {
       alert.error('Note Failed', getApiErrorMessage(e, 'Could not save private note.'));
@@ -761,21 +779,22 @@ export default function ChatDetailScreen() {
         paddingBottom: Platform.OS === 'android' ? chatBottomPadding : 0,
       }}
     >
-      {/* Upgraded Header */}
+      {/* Clean Native Header */}
       <View
         style={{
           backgroundColor: c.surface,
           borderBottomColor: c.border,
+          borderBottomWidth: StyleSheet.hairlineWidth,
           paddingTop: Math.max(insets.top, 14),
         }}
-        className="px-3 pb-2.5 border-b flex-row items-center"
+        className="px-2.5 pb-2.5 flex-row items-center"
       >
         <Pressable
           onPress={() =>
             router.canGoBack() ? router.back() : router.replace('/(tabs)/chats' as any)
           }
           hitSlop={10}
-          className="mr-1.5 active:opacity-60 p-1.5"
+          className="mr-1 active:opacity-50 p-1.5"
           accessibilityLabel="Go back"
         >
           <ArrowLeft size={22} color={c.textPrimary} />
@@ -783,26 +802,26 @@ export default function ChatDetailScreen() {
 
         <Pressable
           onPress={openProfileModal}
-          className="flex-row items-center flex-1 mr-2 active:opacity-75"
+          className="flex-row items-center flex-1 mr-1.5 active:opacity-75"
         >
           <Avatar name={customerName} size={38} online={chatData?.isOnline} />
           <View className="flex-1 ml-2.5">
             <View className="flex-row items-center" style={{ gap: 6 }}>
               <Text
                 style={{ color: c.textPrimary }}
-                className="font-bold text-[15px] flex-shrink"
+                className="font-semibold text-[15.5px] flex-shrink"
                 numberOfLines={1}
               >
                 {customerName}
               </Text>
-              {customLabel ? (
+              {customLabel && customLabel !== customerName ? (
                 <View
-                  style={{ backgroundColor: c.accentSoft }}
-                  className="px-2 py-0.5 rounded-full"
+                  style={{ backgroundColor: c.surfaceAlt }}
+                  className="px-2 py-0.5 rounded-md"
                 >
                   <Text
-                    style={{ color: c.accent }}
-                    className="text-[10px] font-bold"
+                    style={{ color: c.textSecondary }}
+                    className="text-[10.5px] font-medium"
                     numberOfLines={1}
                   >
                     {customLabel}
@@ -812,21 +831,17 @@ export default function ChatDetailScreen() {
             </View>
 
             <View className="flex-row items-center mt-0.5" style={{ gap: 5 }}>
-              {isHumanOverride ? (
-                <View
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 3,
-                    backgroundColor: c.settled,
-                  }}
-                />
-              ) : (
-                <Bot size={11} color={c.accent} />
-              )}
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: isHumanOverride ? c.settled : c.accent,
+                }}
+              />
               <Text
-                style={{ color: isHumanOverride ? c.settled : c.accent }}
-                className="text-[11px] font-semibold"
+                style={{ color: isHumanOverride ? c.settled : c.textSecondary }}
+                className="text-[11.5px] font-medium"
               >
                 {isHumanOverride ? 'Manual · You' : 'Biblo AI'}
               </Text>
@@ -837,7 +852,7 @@ export default function ChatDetailScreen() {
           </View>
         </Pressable>
 
-        <View className="flex-row items-center" style={{ gap: 6 }}>
+        <View className="flex-row items-center" style={{ gap: 2 }}>
           <Pressable
             onPress={() => {
               safeHaptics.selection();
@@ -847,36 +862,34 @@ export default function ChatDetailScreen() {
               });
             }}
             style={{
-              backgroundColor: showSearchBar ? c.accentSoft : c.surfaceAlt,
+              backgroundColor: showSearchBar ? c.accentSoft : 'transparent',
             }}
-            className="w-9 h-9 rounded-full items-center justify-center active:opacity-70"
+            className="w-9 h-9 rounded-full items-center justify-center active:opacity-60"
             accessibilityLabel="Search messages"
           >
             {showSearchBar ? (
-              <X size={16} color={c.accent} />
+              <X size={18} color={c.accent} />
             ) : (
-              <Search size={16} color={c.textPrimary} />
+              <Search size={18} color={c.textPrimary} />
             )}
           </Pressable>
 
           {customerPhone ? (
             <Pressable
               onPress={handleCall}
-              style={{ backgroundColor: c.surfaceAlt }}
-              className="w-9 h-9 rounded-full items-center justify-center active:opacity-70"
+              className="w-9 h-9 rounded-full items-center justify-center active:opacity-60"
               accessibilityLabel="Call customer"
             >
-              <Phone size={16} color={c.textPrimary} />
+              <Phone size={18} color={c.textPrimary} />
             </Pressable>
           ) : null}
 
           <Pressable
             onPress={() => setShowOptionsModal(true)}
-            style={{ backgroundColor: c.surfaceAlt }}
-            className="w-9 h-9 rounded-full items-center justify-center active:opacity-70"
+            className="w-9 h-9 rounded-full items-center justify-center active:opacity-60"
             accessibilityLabel="Chat options"
           >
-            <MoreVertical size={16} color={c.textPrimary} />
+            <MoreVertical size={18} color={c.textPrimary} />
           </Pressable>
         </View>
       </View>
@@ -884,20 +897,24 @@ export default function ChatDetailScreen() {
       {/* Toggleable In-Chat Search Bar */}
       {showSearchBar ? (
         <Animated.View
-          entering={FadeInDown.duration(160)}
-          exiting={FadeOut.duration(110)}
-          style={{ backgroundColor: c.surface, borderBottomColor: c.border }}
-          className="px-4 py-2 border-b flex-row items-center"
+          entering={FadeInDown.duration(150)}
+          exiting={FadeOut.duration(100)}
+          style={{
+            backgroundColor: c.surface,
+            borderBottomColor: c.border,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+          }}
+          className="px-4 py-2 flex-row items-center"
         >
           <View
-            style={{ backgroundColor: c.bg, borderColor: c.border }}
-            className="flex-1 flex-row items-center border rounded-xl px-3 h-9"
+            style={{ backgroundColor: c.surfaceAlt }}
+            className="flex-1 flex-row items-center rounded-full px-3.5 h-9"
           >
             <Search size={14} color={c.textTertiary} />
             <TextInput
               value={searchQuery}
               onChangeText={setSearchQuery}
-              placeholder="Search messages in this chat..."
+              placeholder="Search in conversation..."
               placeholderTextColor={c.textTertiary}
               style={{ color: c.textPrimary }}
               className="flex-1 text-sm ml-2 py-0"
@@ -913,49 +930,59 @@ export default function ChatDetailScreen() {
           {normalizedSearch ? (
             <Text
               style={{ color: searchMatchCount > 0 ? c.accent : c.textTertiary }}
-              className="text-xs font-bold ml-2.5"
+              className="text-xs font-semibold ml-2.5"
             >
-              {searchMatchCount} {searchMatchCount === 1 ? 'match' : 'matches'}
+              {searchMatchCount}
             </Text>
           ) : null}
         </Animated.View>
       ) : null}
 
-      {/* Enhanced Takeover / Hand-Back Banner */}
+      {/* Sleek Takeover / Hand-Back Strip */}
       {!isHumanOverride ? (
         <View
-          style={{ backgroundColor: c.accentSoft, borderBottomColor: c.border }}
-          className="px-4 py-2 flex-row items-center justify-between border-b"
+          style={{
+            backgroundColor: isDark ? 'rgba(75,123,245,0.10)' : 'rgba(27,85,226,0.055)',
+            borderBottomColor: c.border,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+          }}
+          className="px-4 py-2 flex-row items-center justify-between"
         >
           <View className="flex-row items-center flex-1 mr-3">
             <View className="mr-2">
               <BeanMascot state="working" size="xs" />
             </View>
             <Text
-              style={{ color: c.textPrimary }}
+              style={{ color: c.textSecondary }}
               className="text-xs flex-1 font-medium"
               numberOfLines={1}
             >
-              Biblo AI is replying automatically.
+              Biblo is replying automatically
             </Text>
           </View>
           <Pressable
             onPress={handleTakeover}
             disabled={takeoverMutation.isPending}
-            style={{ backgroundColor: c.accent }}
-            className="px-3 py-1.5 rounded-full active:opacity-80"
+            style={{ backgroundColor: c.accentSoft }}
+            className="px-3 py-1.5 rounded-full active:opacity-75"
           >
             {takeoverMutation.isPending ? (
-              <InlineLoadingDots color="#FFFFFF" size={4} />
+              <InlineLoadingDots color={c.accent} size={4} />
             ) : (
-              <Text className="text-white text-[11px] font-bold">Take over</Text>
+              <Text style={{ color: c.accent }} className="text-[11.5px] font-semibold">
+                Take over
+              </Text>
             )}
           </Pressable>
         </View>
       ) : (
         <View
-          style={{ backgroundColor: c.settledTint, borderBottomColor: c.border }}
-          className="px-4 py-2 flex-row items-center justify-between border-b"
+          style={{
+            backgroundColor: isDark ? 'rgba(61,197,138,0.10)' : 'rgba(20,134,91,0.06)',
+            borderBottomColor: c.border,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+          }}
+          className="px-4 py-2 flex-row items-center justify-between"
         >
           <View className="flex-row items-center flex-1 mr-3">
             <View className="mr-2">
@@ -967,21 +994,21 @@ export default function ChatDetailScreen() {
               numberOfLines={1}
             >
               {remainingTakeoverSec > 0
-                ? `Manual mode · Auto-resumes in ${formatCountdown(remainingTakeoverSec)}`
-                : 'You are replying · Biblo AI is paused'}
+                ? `Manual · Resumes in ${formatCountdown(remainingTakeoverSec)}`
+                : 'Manual · Biblo is paused'}
             </Text>
           </View>
           <Pressable
             onPress={handleReleaseTakeover}
             disabled={releaseTakeoverMutation.isPending}
-            style={{ backgroundColor: c.settled }}
-            className="px-3 py-1.5 rounded-full active:opacity-80"
+            style={{ backgroundColor: c.settledTint }}
+            className="px-3 py-1.5 rounded-full active:opacity-75"
           >
             {releaseTakeoverMutation.isPending ? (
-              <InlineLoadingDots color="#FFFFFF" size={4} />
+              <InlineLoadingDots color={c.settled} size={4} />
             ) : (
-              <Text className="text-white text-[11px] font-bold">
-                Hand back to Biblo
+              <Text style={{ color: c.settled }} className="text-[11.5px] font-semibold">
+                Hand back
               </Text>
             )}
           </Pressable>
@@ -991,22 +1018,22 @@ export default function ChatDetailScreen() {
       {/* Query error alert banner */}
       {isError ? (
         <View
-          style={{ backgroundColor: c.dangerSoft, borderColor: c.danger }}
-          className="mx-4 mt-3 p-3 rounded-2xl border flex-row items-center justify-between"
+          style={{ backgroundColor: c.dangerSoft }}
+          className="mx-4 mt-3 p-3 rounded-2xl flex-row items-center justify-between"
         >
           <View className="flex-row items-center flex-1 mr-2">
-            <AlertCircle size={16} color={c.danger} />
+            <AlertCircle size={15} color={c.danger} />
             <Text style={{ color: c.danger }} className="text-xs font-medium ml-2 flex-1">
               {getApiErrorMessage(error, 'Failed to load conversation messages.')}
             </Text>
           </View>
           <Pressable
             onPress={() => refetch()}
-            style={{ backgroundColor: isDark ? 'rgba(240,116,108,0.16)' : 'rgba(185,56,50,0.1)' }}
-            className="px-2.5 py-1.5 rounded-lg active:opacity-70 flex-row items-center"
+            style={{ backgroundColor: isDark ? 'rgba(240,116,108,0.18)' : 'rgba(255,255,255,0.75)' }}
+            className="px-2.5 py-1.5 rounded-full active:opacity-70 flex-row items-center"
           >
-            <RefreshCw size={12} color={c.danger} />
-            <Text style={{ color: c.danger }} className="text-xs font-bold ml-1">
+            <RefreshCw size={11} color={c.danger} />
+            <Text style={{ color: c.danger }} className="text-xs font-semibold ml-1">
               Retry
             </Text>
           </Pressable>
@@ -1105,11 +1132,7 @@ export default function ChatDetailScreen() {
               onPress={jumpToBottom}
               style={[
                 shadows.md,
-                {
-                  backgroundColor: c.surface,
-                  borderColor: hasNewBelow ? c.accent : c.border,
-                  borderWidth: hasNewBelow ? 1.5 : 1,
-                },
+                { backgroundColor: c.surface },
               ]}
               className="w-10 h-10 rounded-full items-center justify-center active:opacity-80"
               accessibilityLabel="Scroll to latest messages"
@@ -1119,10 +1142,10 @@ export default function ChatDetailScreen() {
                 <View
                   style={{
                     position: 'absolute',
-                    top: -2,
-                    right: -2,
-                    width: 10,
-                    height: 10,
+                    top: 1,
+                    right: 1,
+                    width: 9,
+                    height: 9,
                     borderRadius: 5,
                     backgroundColor: c.accent,
                     borderWidth: 1.5,
@@ -1138,21 +1161,25 @@ export default function ChatDetailScreen() {
       {/* Collapsible AI Reply Copilot + Quick-Reply Templates Tray */}
       {showToolsTray ? (
         <Animated.View
-          entering={FadeInDown.duration(160)}
-          exiting={FadeOut.duration(110)}
-          style={{ backgroundColor: c.surface, borderTopColor: c.border }}
-          className="border-t pt-2.5 pb-2 px-3.5"
+          entering={FadeInDown.duration(150)}
+          exiting={FadeOut.duration(100)}
+          style={{
+            backgroundColor: c.surface,
+            borderTopColor: c.border,
+            borderTopWidth: StyleSheet.hairlineWidth,
+          }}
+          className="pt-2.5 pb-2 px-3.5"
         >
           {/* AI Reply Copilot Row */}
           <View className="flex-row items-center justify-between mb-2">
             <View className="flex-row items-center" style={{ gap: 5 }}>
               <Sparkles size={13} color={c.accent} />
-              <Text style={{ color: c.textPrimary }} className="text-xs font-bold">
+              <Text style={{ color: c.textPrimary }} className="text-xs font-semibold">
                 AI Reply Copilot
               </Text>
             </View>
             <Pressable onPress={() => setShowToolsTray(false)} hitSlop={8}>
-              <Text style={{ color: c.textTertiary }} className="text-[11px] font-semibold">
+              <Text style={{ color: c.textTertiary }} className="text-xs font-medium">
                 Hide
               </Text>
             </Pressable>
@@ -1161,7 +1188,7 @@ export default function ChatDetailScreen() {
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ gap: 8, paddingRight: 8 }}
+            contentContainerStyle={{ gap: 7, paddingRight: 8 }}
             className="mb-2.5"
           >
             {AI_TONE_OPTIONS.map(({ tone, label }) => {
@@ -1173,9 +1200,7 @@ export default function ChatDetailScreen() {
                   disabled={draftReplyMutation.isPending}
                   style={{
                     backgroundColor: c.accentSoft,
-                    borderColor: isDark ? 'rgba(75,123,245,0.35)' : 'rgba(27,85,226,0.2)',
-                    borderWidth: 1,
-                    opacity: draftReplyMutation.isPending && !isBusy ? 0.55 : 1,
+                    opacity: draftReplyMutation.isPending && !isBusy ? 0.5 : 1,
                   }}
                   className="px-3.5 py-2 rounded-full flex-row items-center active:opacity-75"
                 >
@@ -1184,7 +1209,7 @@ export default function ChatDetailScreen() {
                   ) : (
                     <>
                       <Sparkles size={11} color={c.accent} />
-                      <Text style={{ color: c.accent }} className="text-xs font-bold ml-1.5">
+                      <Text style={{ color: c.accent }} className="text-xs font-semibold ml-1.5">
                         {label}
                       </Text>
                     </>
@@ -1196,21 +1221,21 @@ export default function ChatDetailScreen() {
 
           {/* Quick-Reply Templates Row */}
           <View className="flex-row items-center mb-1.5" style={{ gap: 5 }}>
-            <Zap size={12} color={c.textSecondary} />
-            <Text style={{ color: c.textSecondary }} className="text-[11px] font-semibold">
-              Quick Replies
+            <Zap size={11} color={c.textTertiary} />
+            <Text style={{ color: c.textTertiary }} className="text-[11px] font-medium">
+              Quick replies
             </Text>
           </View>
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ gap: 8, paddingRight: 8 }}
+            contentContainerStyle={{ gap: 7, paddingRight: 8 }}
           >
             {QUICK_REPLY_TEMPLATES.map((tpl) => (
               <Pressable
                 key={tpl.id}
                 onPress={() => handleApplyTemplate(tpl.text)}
-                style={{ backgroundColor: c.surfaceAlt, borderColor: c.border, borderWidth: 1 }}
+                style={{ backgroundColor: c.surfaceAlt }}
                 className="px-3 py-1.5 rounded-full active:opacity-75"
               >
                 <Text style={{ color: c.textPrimary }} className="text-xs font-medium">
@@ -1243,7 +1268,13 @@ export default function ChatDetailScreen() {
           safeHaptics.selection();
           setShowToolsTray((prev) => !prev);
         }}
-        bottomInset={Platform.OS === 'ios' ? 4 : Math.max(insets.bottom, 10)}
+        bottomInset={
+          Platform.OS === 'ios'
+            ? 4
+            : chatKeyboardVisible
+            ? 4
+            : Math.max(insets.bottom, 10)
+        }
         inputRef={composerInputRef}
       />
 
@@ -1251,29 +1282,37 @@ export default function ChatDetailScreen() {
       <Modal
         visible={Boolean(selectedMessage)}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setSelectedMessage(null)}
       >
         <Pressable
           onPress={() => setSelectedMessage(null)}
-          className="flex-1 bg-black/55 justify-end"
+          className="flex-1 bg-black/50 justify-end"
         >
           <Pressable
             onPress={(e) => e.stopPropagation()}
             style={{
               backgroundColor: c.surface,
-              borderColor: c.border,
-              paddingBottom: Math.max(insets.bottom + 16, 24),
+              paddingBottom: Math.max(insets.bottom + 14, 22),
             }}
-            className="rounded-t-3xl px-5 pt-5 border-t"
+            className="rounded-t-3xl px-5 pt-2.5"
           >
+            <View
+              style={{ backgroundColor: c.border, width: 36, height: 4, borderRadius: 2 }}
+              className="self-center mb-4"
+            />
             {selectedMessage ? (
               <>
                 <View
-                  style={{ backgroundColor: c.surfaceAlt, borderLeftColor: c.accent, borderLeftWidth: 3 }}
+                  style={{
+                    backgroundColor: c.surfaceAlt,
+                    borderLeftColor: c.accent,
+                    borderLeftWidth: 2.5,
+                  }}
                   className="px-3.5 py-2.5 rounded-xl mb-4"
                 >
-                  <Text style={{ color: c.textTertiary }} className="text-[11px] font-semibold mb-0.5">
+                  <Text style={{ color: c.textTertiary }} className="text-[11px] font-medium mb-0.5">
                     {selectedMessage.sender === 'customer'
                       ? customerName
                       : selectedMessage.sender === 'ai'
@@ -1286,7 +1325,10 @@ export default function ChatDetailScreen() {
                   </Text>
                 </View>
 
-                <View className="gap-2">
+                <View
+                  style={{ backgroundColor: c.surfaceAlt }}
+                  className="rounded-2xl overflow-hidden"
+                >
                   {selectedMessage.status === 'failed' ? (
                     <Pressable
                       onPress={() => {
@@ -1294,28 +1336,34 @@ export default function ChatDetailScreen() {
                         setSelectedMessage(null);
                         handleRetryFailedOptimistic(target);
                       }}
-                      style={{ backgroundColor: c.dangerSoft }}
-                      className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                      style={{
+                        borderBottomColor: c.border,
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                      }}
+                      className="flex-row items-center px-4 py-3.5 active:opacity-70"
                     >
-                      <RefreshCw size={18} color={c.danger} style={{ marginRight: 12 }} />
-                      <Text style={{ color: c.danger }} className="font-bold text-sm">
-                        Retry Sending Message
+                      <RefreshCw size={18} color={c.danger} style={{ marginRight: 14 }} />
+                      <Text style={{ color: c.danger }} className="font-semibold text-[15px]">
+                        Retry Sending
                       </Text>
                     </Pressable>
                   ) : null}
 
                   <Pressable
                     onPress={handleQuoteSelected}
-                    style={{ backgroundColor: c.surfaceAlt }}
-                    className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                    style={{
+                      borderBottomColor: c.border,
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                    }}
+                    className="flex-row items-center px-4 py-3.5 active:opacity-70"
                   >
-                    <CornerUpLeft size={18} color={c.accent} style={{ marginRight: 12 }} />
+                    <CornerUpLeft size={18} color={c.textPrimary} style={{ marginRight: 14 }} />
                     <View className="flex-1">
-                      <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                      <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
                         Quote Reply
                       </Text>
-                      <Text style={{ color: c.textSecondary }} className="text-xs">
-                        Reply directly with this snippet quoted
+                      <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
+                        Reply directly with this snippet
                       </Text>
                     </View>
                   </Pressable>
@@ -1326,15 +1374,18 @@ export default function ChatDetailScreen() {
                       setSelectedMessage(null);
                       copyOrShareText(text, 'Message');
                     }}
-                    style={{ backgroundColor: c.surfaceAlt }}
-                    className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                    style={{
+                      borderBottomColor: c.border,
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                    }}
+                    className="flex-row items-center px-4 py-3.5 active:opacity-70"
                   >
-                    <Copy size={18} color={c.textPrimary} style={{ marginRight: 12 }} />
+                    <Copy size={18} color={c.textPrimary} style={{ marginRight: 14 }} />
                     <View className="flex-1">
-                      <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                      <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
                         Copy Text
                       </Text>
-                      <Text style={{ color: c.textSecondary }} className="text-xs">
+                      <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
                         {Platform.OS === 'web'
                           ? 'Copy message to clipboard'
                           : 'Copy or share this message'}
@@ -1344,16 +1395,15 @@ export default function ChatDetailScreen() {
 
                   <Pressable
                     onPress={handleAskBiblioAboutSelected}
-                    style={{ backgroundColor: c.accentSoft }}
-                    className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                    className="flex-row items-center px-4 py-3.5 active:opacity-70"
                   >
-                    <Sparkles size={18} color={c.accent} style={{ marginRight: 12 }} />
+                    <Sparkles size={18} color={c.accent} style={{ marginRight: 14 }} />
                     <View className="flex-1">
-                      <Text style={{ color: c.accent }} className="font-bold text-sm">
+                      <Text style={{ color: c.accent }} className="font-semibold text-[15px]">
                         Ask Biblio About This
                       </Text>
-                      <Text style={{ color: c.textSecondary }} className="text-xs">
-                        Open in Biblio Assistant with this message
+                      <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
+                        Open in Biblio Assistant
                       </Text>
                     </View>
                   </Pressable>
@@ -1364,36 +1414,57 @@ export default function ChatDetailScreen() {
         </Pressable>
       </Modal>
 
-      {/* Customer Profile / Rename Modal */}
+      {/* Customer Profile / Rename Modal (Keyboard-safe on Android Edge-to-Edge & iOS) */}
       <Modal
         visible={showProfileModal}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setShowProfileModal(false)}
       >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          className="flex-1"
+        <View
+          ref={profileKb.backdropRef as any}
+          onLayout={profileKb.onBackdropLayout}
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(0,0,0,0.55)',
+            paddingBottom: profileKb.keyboardInset,
+          }}
+          className="justify-end"
         >
           <Pressable
+            style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}
             onPress={() => setShowProfileModal(false)}
-            className="flex-1 bg-black/60 justify-end"
+          />
+          <View
+            style={{
+              backgroundColor: c.surface,
+              maxHeight: profileKb.keyboardVisible
+                ? Math.max(240, screenHeight - profileKb.keyboardInset - insets.top - 16)
+                : '85%',
+              paddingBottom: profileKb.keyboardVisible ? 14 : Math.max(insets.bottom + 14, 22),
+            }}
+            className="rounded-t-3xl px-5 pt-2.5"
           >
-            <Pressable
-              onPress={(e) => e.stopPropagation()}
-              style={{
-                backgroundColor: c.surface,
-                borderColor: c.border,
-                paddingBottom: Math.max(insets.bottom + 16, 24),
-              }}
-              className="rounded-t-3xl px-5 pt-5 border-t"
+            <View
+              style={{ backgroundColor: c.border, width: 36, height: 4, borderRadius: 2 }}
+              className="self-center mb-3"
+            />
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
             >
-              <View className="flex-row items-center justify-between mb-4">
-                <Text style={{ color: c.textPrimary }} className="text-lg font-bold">
-                  Contact Profile
+              <View className="flex-row items-center justify-between mb-3">
+                <Text style={{ color: c.textPrimary }} className="text-[17px] font-bold">
+                  Contact Info
                 </Text>
-                <Pressable onPress={() => setShowProfileModal(false)} className="p-1.5">
-                  <X size={20} color={c.textTertiary} />
+                <Pressable
+                  onPress={() => setShowProfileModal(false)}
+                  hitSlop={8}
+                  style={{ backgroundColor: c.surfaceAlt }}
+                  className="w-8 h-8 rounded-full items-center justify-center active:opacity-60"
+                >
+                  <X size={15} color={c.textSecondary} />
                 </Pressable>
               </View>
 
@@ -1408,47 +1479,53 @@ export default function ChatDetailScreen() {
                 <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
                   {maskedRef}
                 </Text>
-                <View className="flex-row items-center mt-2" style={{ gap: 6 }}>
-                  <View
-                    style={{ backgroundColor: isHumanOverride ? c.settledTint : c.accentSoft }}
-                    className="px-2.5 py-1 rounded-full"
-                  >
+                <View className="flex-row items-center mt-2" style={{ gap: 8 }}>
+                  <View className="flex-row items-center">
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: isHumanOverride ? c.settled : c.accent,
+                        marginRight: 5,
+                      }}
+                    />
                     <Text
-                      style={{ color: isHumanOverride ? c.settled : c.accent }}
-                      className="text-[11px] font-bold"
+                      style={{ color: isHumanOverride ? c.settled : c.textSecondary }}
+                      className="text-xs font-medium"
                     >
                       {isHumanOverride ? 'Manual Override' : 'Biblo AI Active'}
                     </Text>
                   </View>
                   {notes.length > 0 ? (
-                    <View
-                      style={{ backgroundColor: c.surfaceAlt }}
-                      className="px-2.5 py-1 rounded-full"
-                    >
-                      <Text style={{ color: c.textSecondary }} className="text-[11px] font-semibold">
-                        {notes.length} {notes.length === 1 ? 'note' : 'notes'}
-                      </Text>
-                    </View>
+                    <Text style={{ color: c.textTertiary }} className="text-xs">
+                      · {notes.length} {notes.length === 1 ? 'note' : 'notes'}
+                    </Text>
                   ) : null}
                 </View>
               </View>
 
               {/* Rename / Custom Label */}
-              <Text style={{ color: c.textSecondary }} className="text-xs font-semibold mb-1.5">
-                Custom Label (shown beside contact name)
+              <Text style={{ color: c.textSecondary }} className="text-xs font-medium mb-1.5">
+                Private label (shown beside contact name)
               </Text>
               <View className="flex-row items-center mb-4" style={{ gap: 8 }}>
                 <TextInput
                   value={labelInput}
                   onChangeText={setLabelInput}
-                  placeholder="e.g. VIP Buyer, Lagos Island, Wholesale"
+                  onFocus={() => setLabelInputFocused(true)}
+                  onBlur={() => setLabelInputFocused(false)}
+                  placeholder="e.g. VIP Buyer, Lagos Island"
                   placeholderTextColor={c.textTertiary}
+                  returnKeyType="done"
+                  onSubmitEditing={handleSaveLabel}
                   style={{
-                    backgroundColor: c.bg,
-                    borderColor: c.border,
+                    backgroundColor: c.surfaceAlt,
+                    borderColor: labelInputFocused ? c.accent : 'transparent',
+                    borderWidth: labelInputFocused ? 1 : 0,
                     color: c.textPrimary,
                   }}
-                  className="flex-1 border rounded-xl px-3.5 h-11 text-sm"
+                  className="flex-1 rounded-xl px-3.5 h-11 text-[15px]"
                   maxLength={40}
                 />
                 <Pressable
@@ -1460,13 +1537,13 @@ export default function ChatDetailScreen() {
                   {updateMetaMutation.isPending ? (
                     <InlineLoadingDots color="#FFFFFF" size={4} />
                   ) : (
-                    <Text className="text-white text-xs font-bold">Save</Text>
+                    <Text className="text-white text-sm font-semibold">Save</Text>
                   )}
                 </Pressable>
               </View>
 
-              {/* Quick Actions Grid */}
-              <View className="flex-row" style={{ gap: 8 }}>
+              {/* Quick Actions Row */}
+              <View className="flex-row pb-1" style={{ gap: 8 }}>
                 <Pressable
                   onPress={() => {
                     setShowProfileModal(false);
@@ -1476,7 +1553,7 @@ export default function ChatDetailScreen() {
                   className="flex-1 py-3 rounded-2xl items-center active:opacity-75"
                 >
                   <StickyNote size={18} color={c.accent} />
-                  <Text style={{ color: c.textPrimary }} className="text-xs font-semibold mt-1">
+                  <Text style={{ color: c.textPrimary }} className="text-xs font-medium mt-1">
                     Notes
                   </Text>
                 </Pressable>
@@ -1495,7 +1572,7 @@ export default function ChatDetailScreen() {
                   <Pin size={18} color={isPinned ? c.accent : c.textPrimary} />
                   <Text
                     style={{ color: isPinned ? c.accent : c.textPrimary }}
-                    className="text-xs font-semibold mt-1"
+                    className="text-xs font-medium mt-1"
                   >
                     {isPinned ? 'Unpin' : 'Pin'}
                   </Text>
@@ -1519,7 +1596,7 @@ export default function ChatDetailScreen() {
                   )}
                   <Text
                     style={{ color: isMuted ? c.accent : c.textPrimary }}
-                    className="text-xs font-semibold mt-1"
+                    className="text-xs font-medium mt-1"
                   >
                     {isMuted ? 'Unmute' : 'Mute'}
                   </Text>
@@ -1535,431 +1612,479 @@ export default function ChatDetailScreen() {
                     className="flex-1 py-3 rounded-2xl items-center active:opacity-75"
                   >
                     <Phone size={18} color={c.settled} />
-                    <Text style={{ color: c.textPrimary }} className="text-xs font-semibold mt-1">
+                    <Text style={{ color: c.textPrimary }} className="text-xs font-medium mt-1">
                       Call
                     </Text>
                   </Pressable>
                 ) : null}
               </View>
-            </Pressable>
-          </Pressable>
-        </KeyboardAvoidingView>
+            </ScrollView>
+          </View>
+        </View>
       </Modal>
 
-      {/* Private Merchant Notes Modal */}
+      {/* Private Merchant Notes Modal (Keyboard-safe on Android Edge-to-Edge & iOS) */}
       <Modal
         visible={showNotesModal}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setShowNotesModal(false)}
       >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-          className="flex-1"
+        <View
+          ref={notesKb.backdropRef as any}
+          onLayout={notesKb.onBackdropLayout}
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(0,0,0,0.55)',
+            paddingBottom: notesKb.keyboardInset,
+          }}
+          className="justify-end"
         >
           <Pressable
+            style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}
             onPress={() => setShowNotesModal(false)}
-            className="flex-1 bg-black/60 justify-end"
+          />
+          <View
+            style={{
+              backgroundColor: c.surface,
+              maxHeight: notesKb.keyboardVisible
+                ? Math.max(220, screenHeight - notesKb.keyboardInset - insets.top - 16)
+                : '82%',
+              paddingBottom: notesKb.keyboardVisible ? 12 : Math.max(insets.bottom + 14, 22),
+            }}
+            className="rounded-t-3xl px-5 pt-2.5"
           >
-            <Pressable
-              onPress={(e) => e.stopPropagation()}
-              style={{
-                backgroundColor: c.surface,
-                borderColor: c.border,
-                maxHeight: '80%',
-                paddingBottom: Math.max(insets.bottom + 14, 22),
-              }}
-              className="rounded-t-3xl px-5 pt-5 border-t"
+            <View
+              style={{ backgroundColor: c.border, width: 36, height: 4, borderRadius: 2 }}
+              className="self-center mb-3"
+            />
+            <View className="flex-row items-center justify-between mb-1">
+              <Text style={{ color: c.textPrimary }} className="text-[17px] font-bold">
+                Private Notes
+              </Text>
+              <Pressable
+                onPress={() => setShowNotesModal(false)}
+                hitSlop={8}
+                style={{ backgroundColor: c.surfaceAlt }}
+                className="w-8 h-8 rounded-full items-center justify-center active:opacity-60"
+              >
+                <X size={15} color={c.textSecondary} />
+              </Pressable>
+            </View>
+
+            <View className="flex-row items-center mb-3" style={{ gap: 5 }}>
+              <ShieldCheck size={13} color={c.textTertiary} />
+              <Text style={{ color: c.textTertiary }} className="text-xs flex-1">
+                Internal only · customers never see these notes
+              </Text>
+            </View>
+
+            <ScrollView
+              ref={notesScrollRef}
+              style={{ maxHeight: notesListMaxHeight }}
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              className="mb-3"
             >
-              <View className="flex-row items-center justify-between mb-3">
-                <View className="flex-row items-center" style={{ gap: 8 }}>
-                  <StickyNote size={20} color={c.accent} />
-                  <Text style={{ color: c.textPrimary }} className="text-lg font-bold">
-                    Private Notes
+              {notes.length === 0 ? (
+                <View className="py-5 px-3 items-center">
+                  <Text style={{ color: c.textSecondary }} className="text-sm font-medium">
+                    No notes yet
+                  </Text>
+                  <Text
+                    style={{ color: c.textTertiary }}
+                    className="text-xs mt-1 text-center leading-4"
+                  >
+                    Save delivery preferences, sizes, or payment promises for {customerName}.
                   </Text>
                 </View>
-                <Pressable onPress={() => setShowNotesModal(false)} className="p-1.5">
-                  <X size={20} color={c.textTertiary} />
-                </Pressable>
-              </View>
-
-              <View
-                style={{ backgroundColor: c.accentSoft }}
-                className="flex-row items-center px-3 py-2 rounded-xl mb-3"
-              >
-                <ShieldCheck size={14} color={c.accent} />
-                <Text style={{ color: c.textSecondary }} className="text-xs ml-2 flex-1">
-                  Internal only — customers never see these notes.
-                </Text>
-              </View>
-
-              <ScrollView
-                style={{ maxHeight: 260 }}
-                showsVerticalScrollIndicator={false}
-                className="mb-3"
-              >
-                {notes.length === 0 ? (
-                  <View
-                    style={{ backgroundColor: c.surfaceAlt }}
-                    className="p-4 rounded-2xl items-center"
-                  >
-                    <Text style={{ color: c.textSecondary }} className="text-sm font-semibold">
-                      No notes yet
-                    </Text>
-                    <Text
-                      style={{ color: c.textTertiary }}
-                      className="text-xs mt-1 text-center"
+              ) : (
+                <View style={{ backgroundColor: c.surfaceAlt }} className="rounded-2xl overflow-hidden">
+                  {[...notes].reverse().map((n, idx, arr) => (
+                    <View
+                      key={`note-${idx}-${n.createdAt || idx}`}
+                      style={
+                        idx < arr.length - 1
+                          ? {
+                              borderBottomColor: c.border,
+                              borderBottomWidth: StyleSheet.hairlineWidth,
+                            }
+                          : undefined
+                      }
+                      className="px-4 py-3"
                     >
-                      Keep track of delivery preferences, sizes, or payment promises for {customerName}.
-                    </Text>
-                  </View>
+                      <Text style={{ color: c.textPrimary }} className="text-[14px] leading-5">
+                        {n.note}
+                      </Text>
+                      <Text style={{ color: c.textTertiary }} className="text-[11px] mt-1">
+                        {formatNoteDate(n.createdAt)}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              )}
+            </ScrollView>
+
+            {/* Add Note Composer */}
+            <View className="flex-row items-end" style={{ gap: 8 }}>
+              <TextInput
+                ref={noteInputRef}
+                value={newNoteText}
+                onChangeText={setNewNoteText}
+                onFocus={() => setNoteInputFocused(true)}
+                onBlur={() => setNoteInputFocused(false)}
+                placeholder="Write a private note..."
+                placeholderTextColor={c.textTertiary}
+                multiline
+                maxLength={500}
+                textAlignVertical="center"
+                style={{
+                  backgroundColor: c.surfaceAlt,
+                  borderColor: noteInputFocused ? c.accent : 'transparent',
+                  borderWidth: noteInputFocused ? 1 : 0,
+                  color: c.textPrimary,
+                  minHeight: 46,
+                  maxHeight: 108,
+                }}
+                className="flex-1 rounded-2xl px-4 py-2.5 text-[15px]"
+              />
+              <Pressable
+                onPress={handleAddNote}
+                disabled={!newNoteText.trim() || addNoteMutation.isPending}
+                style={{
+                  backgroundColor: newNoteText.trim() ? c.accent : c.surfaceAlt,
+                }}
+                className="px-4 h-[46px] rounded-2xl items-center justify-center active:opacity-80"
+              >
+                {addNoteMutation.isPending ? (
+                  <InlineLoadingDots color="#FFFFFF" size={4} />
                 ) : (
-                  <View className="gap-2">
-                    {[...notes].reverse().map((n, idx) => (
-                      <View
-                        key={`note-${idx}-${n.createdAt || idx}`}
-                        style={{ backgroundColor: c.surfaceAlt, borderColor: c.border }}
-                        className="p-3 rounded-2xl border"
-                      >
-                        <Text style={{ color: c.textPrimary }} className="text-sm leading-5">
-                          {n.note}
-                        </Text>
-                        <Text style={{ color: c.textTertiary }} className="text-[10px] mt-1.5">
-                          {formatNoteDate(n.createdAt)}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
+                  <Text
+                    style={{ color: newNoteText.trim() ? '#FFFFFF' : c.textTertiary }}
+                    className="text-sm font-semibold"
+                  >
+                    Save
+                  </Text>
                 )}
-              </ScrollView>
-
-              {/* Add Note Form */}
-              <View className="flex-row items-end" style={{ gap: 8 }}>
-                <TextInput
-                  value={newNoteText}
-                  onChangeText={setNewNoteText}
-                  placeholder="Write an internal note..."
-                  placeholderTextColor={c.textTertiary}
-                  multiline
-                  maxLength={500}
-                  style={{
-                    backgroundColor: c.bg,
-                    borderColor: c.border,
-                    color: c.textPrimary,
-                    minHeight: 46,
-                    maxHeight: 110,
-                  }}
-                  className="flex-1 border rounded-2xl px-3.5 py-2.5 text-sm"
-                />
-                <Pressable
-                  onPress={handleAddNote}
-                  disabled={!newNoteText.trim() || addNoteMutation.isPending}
-                  style={{
-                    backgroundColor: newNoteText.trim() ? c.accent : c.surfaceAlt,
-                  }}
-                  className="px-4 h-11 rounded-2xl items-center justify-center active:opacity-80"
-                >
-                  {addNoteMutation.isPending ? (
-                    <InlineLoadingDots color="#FFFFFF" size={4} />
-                  ) : (
-                    <Text
-                      style={{ color: newNoteText.trim() ? '#FFFFFF' : c.textTertiary }}
-                      className="text-xs font-bold"
-                    >
-                      Save
-                    </Text>
-                  )}
-                </Pressable>
-              </View>
-            </Pressable>
-          </Pressable>
-        </KeyboardAvoidingView>
+              </Pressable>
+            </View>
+          </View>
+        </View>
       </Modal>
 
-      {/* Upgraded Options Bottom Sheet */}
+      {/* Clean Grouped Options Bottom Sheet */}
       <Modal
         visible={showOptionsModal}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={() => setShowOptionsModal(false)}
       >
         <Pressable
           onPress={() => setShowOptionsModal(false)}
-          className="flex-1 bg-black/60 justify-end"
+          className="flex-1 bg-black/50 justify-end"
         >
           <Pressable
             onPress={(e) => e.stopPropagation()}
             style={{
               backgroundColor: c.surface,
-              borderColor: c.border,
               maxHeight: '85%',
               paddingBottom: Math.max(insets.bottom + 14, 22),
             }}
-            className="rounded-t-3xl px-5 pt-5 border-t"
+            className="rounded-t-3xl px-5 pt-2.5"
           >
             <View
-              className="flex-row items-center justify-between pb-3.5 border-b mb-3"
-              style={{ borderColor: c.border }}
-            >
+              style={{ backgroundColor: c.border, width: 36, height: 4, borderRadius: 2 }}
+              className="self-center mb-3.5"
+            />
+            <View className="flex-row items-center justify-between mb-4">
               <View className="flex-row items-center flex-1 mr-2">
-                <Avatar name={customerName} size={38} online={chatData?.isOnline} />
-                <View className="ml-2.5 flex-1">
+                <Avatar name={customerName} size={40} online={chatData?.isOnline} />
+                <View className="ml-3 flex-1">
                   <Text style={{ color: c.textPrimary }} className="text-base font-bold" numberOfLines={1}>
                     {customerName}
                   </Text>
-                  <Text style={{ color: c.textSecondary }} className="text-xs" numberOfLines={1}>
+                  <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5" numberOfLines={1}>
                     {maskedRef}
                   </Text>
                 </View>
               </View>
-              <Pressable onPress={() => setShowOptionsModal(false)} className="p-2">
-                <X size={20} color={c.textTertiary} />
+              <Pressable
+                onPress={() => setShowOptionsModal(false)}
+                hitSlop={8}
+                style={{ backgroundColor: c.surfaceAlt }}
+                className="w-8 h-8 rounded-full items-center justify-center active:opacity-60"
+              >
+                <X size={15} color={c.textSecondary} />
               </Pressable>
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false}>
-              <View className="gap-2">
-                {/* Takeover / Hand-Back */}
+              {/* Pin / Mute / Archive compact toggle strip */}
+              <View className="flex-row mb-3.5" style={{ gap: 8 }}>
+                <Pressable
+                  onPress={() => {
+                    setShowOptionsModal(false);
+                    handleMetaToggle(
+                      { pinned: !isPinned },
+                      isPinned ? 'Chat Unpinned' : 'Chat Pinned',
+                      isPinned ? 'Removed from top of chats.' : 'Pinned to the top of your inbox.'
+                    );
+                  }}
+                  style={{ backgroundColor: isPinned ? c.accentSoft : c.surfaceAlt }}
+                  className="flex-1 py-3 rounded-2xl items-center active:opacity-75"
+                >
+                  <Pin size={17} color={isPinned ? c.accent : c.textPrimary} />
+                  <Text
+                    style={{ color: isPinned ? c.accent : c.textPrimary }}
+                    className="text-xs font-medium mt-1"
+                  >
+                    {isPinned ? 'Unpin' : 'Pin'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  onPress={() => {
+                    setShowOptionsModal(false);
+                    handleMetaToggle(
+                      { muted: !isMuted },
+                      isMuted ? 'Chat Unmuted' : 'Chat Muted',
+                      isMuted ? 'Notifications turned back on.' : 'Notifications muted for this chat.'
+                    );
+                  }}
+                  style={{ backgroundColor: isMuted ? c.accentSoft : c.surfaceAlt }}
+                  className="flex-1 py-3 rounded-2xl items-center active:opacity-75"
+                >
+                  {isMuted ? (
+                    <Bell size={17} color={c.accent} />
+                  ) : (
+                    <BellOff size={17} color={c.textPrimary} />
+                  )}
+                  <Text
+                    style={{ color: isMuted ? c.accent : c.textPrimary }}
+                    className="text-xs font-medium mt-1"
+                  >
+                    {isMuted ? 'Unmute' : 'Mute'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  onPress={() => {
+                    setShowOptionsModal(false);
+                    handleMetaToggle(
+                      { archived: !isArchived },
+                      isArchived ? 'Chat Unarchived' : 'Chat Archived',
+                      isArchived
+                        ? 'Returned to your active chat list.'
+                        : 'Moved to archived chats.'
+                    );
+                  }}
+                  style={{ backgroundColor: isArchived ? c.accentSoft : c.surfaceAlt }}
+                  className="flex-1 py-3 rounded-2xl items-center active:opacity-75"
+                >
+                  {isArchived ? (
+                    <ArchiveRestore size={17} color={c.accent} />
+                  ) : (
+                    <Archive size={17} color={c.textPrimary} />
+                  )}
+                  <Text
+                    style={{ color: isArchived ? c.accent : c.textPrimary }}
+                    className="text-xs font-medium mt-1"
+                  >
+                    {isArchived ? 'Unarchive' : 'Archive'}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {/* Group 1: Conversation Controls */}
+              <View
+                style={{ backgroundColor: c.surfaceAlt }}
+                className="rounded-2xl overflow-hidden mb-3"
+              >
                 <Pressable
                   onPress={() => {
                     setShowOptionsModal(false);
                     if (isHumanOverride) handleReleaseTakeover();
                     else handleTakeover();
                   }}
-                  style={{ backgroundColor: isHumanOverride ? c.settledTint : c.accentSoft }}
-                  className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                  style={{
+                    borderBottomColor: c.border,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                  }}
+                  className="flex-row items-center px-4 py-3.5 active:opacity-70"
                 >
                   <Bot
                     size={18}
                     color={isHumanOverride ? c.settled : c.accent}
-                    style={{ marginRight: 12 }}
+                    style={{ marginRight: 14 }}
                   />
                   <View className="flex-1">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
-                      {isHumanOverride ? 'Resume Biblo AI Autopilot' : 'Take Over Conversation'}
+                    <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
+                      {isHumanOverride ? 'Resume Biblo AI' : 'Take Over Conversation'}
                     </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-xs">
+                    <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
                       {isHumanOverride
-                        ? 'Hand this thread back to Biblo AI'
+                        ? 'Hand this thread back to autopilot'
                         : 'Pause AI and reply manually'}
                     </Text>
                   </View>
                 </Pressable>
 
-                {/* Rename / Label */}
                 <Pressable
                   onPress={() => {
                     setShowOptionsModal(false);
                     openProfileModal();
                   }}
-                  style={{ backgroundColor: c.surfaceAlt }}
-                  className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                  style={{
+                    borderBottomColor: c.border,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                  }}
+                  className="flex-row items-center px-4 py-3.5 active:opacity-70"
                 >
-                  <Edit3 size={18} color={c.accent} style={{ marginRight: 12 }} />
+                  <Edit3 size={18} color={c.textPrimary} style={{ marginRight: 14 }} />
                   <View className="flex-1">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                    <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
                       Rename / Edit Label
                     </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-xs">
+                    <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
                       {customLabel ? `Current label: ${customLabel}` : 'Add a tag like VIP or Wholesale'}
                     </Text>
                   </View>
                 </Pressable>
 
-                {/* Private Notes */}
                 <Pressable
                   onPress={() => {
                     setShowOptionsModal(false);
                     setShowNotesModal(true);
                   }}
-                  style={{ backgroundColor: c.surfaceAlt }}
-                  className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                  className="flex-row items-center px-4 py-3.5 active:opacity-70"
                 >
-                  <StickyNote size={18} color={c.accent} style={{ marginRight: 12 }} />
+                  <StickyNote size={18} color={c.textPrimary} style={{ marginRight: 14 }} />
                   <View className="flex-1">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                    <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
                       Private Notes
                     </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-xs">
+                    <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
                       {notes.length > 0
                         ? `${notes.length} internal ${notes.length === 1 ? 'note' : 'notes'} saved`
-                        : 'Save private context for this customer'}
+                        : 'Internal notes customers never see'}
                     </Text>
                   </View>
                 </Pressable>
+              </View>
 
-                {/* Pin / Mute / Archive compact row */}
-                <View className="flex-row" style={{ gap: 8 }}>
-                  <Pressable
-                    onPress={() => {
-                      setShowOptionsModal(false);
-                      handleMetaToggle(
-                        { pinned: !isPinned },
-                        isPinned ? 'Chat Unpinned' : 'Chat Pinned',
-                        isPinned ? 'Removed from top of chats.' : 'Pinned to the top of your inbox.'
-                      );
-                    }}
-                    style={{ backgroundColor: isPinned ? c.accentSoft : c.surfaceAlt }}
-                    className="flex-1 py-3 rounded-2xl items-center active:opacity-75"
-                  >
-                    <Pin size={17} color={isPinned ? c.accent : c.textPrimary} />
-                    <Text
-                      style={{ color: isPinned ? c.accent : c.textPrimary }}
-                      className="text-xs font-semibold mt-1"
-                    >
-                      {isPinned ? 'Unpin' : 'Pin'}
-                    </Text>
-                  </Pressable>
-
-                  <Pressable
-                    onPress={() => {
-                      setShowOptionsModal(false);
-                      handleMetaToggle(
-                        { muted: !isMuted },
-                        isMuted ? 'Chat Unmuted' : 'Chat Muted',
-                        isMuted ? 'Notifications turned back on.' : 'Notifications muted for this chat.'
-                      );
-                    }}
-                    style={{ backgroundColor: isMuted ? c.accentSoft : c.surfaceAlt }}
-                    className="flex-1 py-3 rounded-2xl items-center active:opacity-75"
-                  >
-                    {isMuted ? (
-                      <Bell size={17} color={c.accent} />
-                    ) : (
-                      <BellOff size={17} color={c.textPrimary} />
-                    )}
-                    <Text
-                      style={{ color: isMuted ? c.accent : c.textPrimary }}
-                      className="text-xs font-semibold mt-1"
-                    >
-                      {isMuted ? 'Unmute' : 'Mute'}
-                    </Text>
-                  </Pressable>
-
-                  <Pressable
-                    onPress={() => {
-                      setShowOptionsModal(false);
-                      handleMetaToggle(
-                        { archived: !isArchived },
-                        isArchived ? 'Chat Unarchived' : 'Chat Archived',
-                        isArchived
-                          ? 'Returned to your active chat list.'
-                          : 'Moved to archived chats.'
-                      );
-                    }}
-                    style={{ backgroundColor: isArchived ? c.accentSoft : c.surfaceAlt }}
-                    className="flex-1 py-3 rounded-2xl items-center active:opacity-75"
-                  >
-                    {isArchived ? (
-                      <ArchiveRestore size={17} color={c.accent} />
-                    ) : (
-                      <Archive size={17} color={c.textPrimary} />
-                    )}
-                    <Text
-                      style={{ color: isArchived ? c.accent : c.textPrimary }}
-                      className="text-xs font-semibold mt-1"
-                    >
-                      {isArchived ? 'Unarchive' : 'Archive'}
-                    </Text>
-                  </Pressable>
-                </View>
-
-                {/* Copy Reference */}
+              {/* Group 2: Tools & Shortcuts */}
+              <View
+                style={{ backgroundColor: c.surfaceAlt }}
+                className="rounded-2xl overflow-hidden mb-1"
+              >
                 <Pressable
                   onPress={() => {
                     setShowOptionsModal(false);
                     copyOrShareText(customerPhone || customerId, 'Customer Reference');
                   }}
-                  style={{ backgroundColor: c.surfaceAlt }}
-                  className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                  style={{
+                    borderBottomColor: c.border,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                  }}
+                  className="flex-row items-center px-4 py-3.5 active:opacity-70"
                 >
-                  <Copy size={18} color={c.textPrimary} style={{ marginRight: 12 }} />
+                  <Copy size={18} color={c.textPrimary} style={{ marginRight: 14 }} />
                   <View className="flex-1">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                    <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
                       Copy Reference
                     </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-xs" numberOfLines={1}>
+                    <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5" numberOfLines={1}>
                       {maskedRef}
                     </Text>
                   </View>
                 </Pressable>
 
-                {/* Export Transcript */}
                 <Pressable
                   onPress={() => {
                     setShowOptionsModal(false);
                     handleExportTranscript();
                   }}
-                  style={{ backgroundColor: c.surfaceAlt }}
-                  className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                  style={{
+                    borderBottomColor: c.border,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                  }}
+                  className="flex-row items-center px-4 py-3.5 active:opacity-70"
                 >
-                  <Share2 size={18} color={c.accent} style={{ marginRight: 12 }} />
+                  <Share2 size={18} color={c.textPrimary} style={{ marginRight: 14 }} />
                   <View className="flex-1">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                    <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
                       Export Transcript
                     </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-xs">
-                      Share full conversation log ({allMessages.length} messages)
+                    <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
+                      Share conversation log ({allMessages.length})
                     </Text>
                   </View>
                 </Pressable>
 
-                {/* CRM */}
                 <Pressable
                   onPress={() => {
                     setShowOptionsModal(false);
                     router.push('/crm');
                   }}
-                  style={{ backgroundColor: c.surfaceAlt }}
-                  className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                  style={{
+                    borderBottomColor: c.border,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                  }}
+                  className="flex-row items-center px-4 py-3.5 active:opacity-70"
                 >
-                  <UserCheck size={18} color="#8B5CF6" style={{ marginRight: 12 }} />
+                  <UserCheck size={18} color={c.textPrimary} style={{ marginRight: 14 }} />
                   <View className="flex-1">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
-                      View in CRM & Catalog
+                    <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
+                      CRM & Catalog
                     </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-xs">
+                    <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
                       Inspect product floors and stock
                     </Text>
                   </View>
                 </Pressable>
 
-                {/* Orders & Payments */}
                 <Pressable
                   onPress={() => {
                     setShowOptionsModal(false);
                     router.push('/finance');
                   }}
-                  style={{ backgroundColor: c.surfaceAlt }}
-                  className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                  style={
+                    customerPhone
+                      ? {
+                          borderBottomColor: c.border,
+                          borderBottomWidth: StyleSheet.hairlineWidth,
+                        }
+                      : undefined
+                  }
+                  className="flex-row items-center px-4 py-3.5 active:opacity-70"
                 >
-                  <CreditCard size={18} color={c.success} style={{ marginRight: 12 }} />
+                  <CreditCard size={18} color={c.textPrimary} style={{ marginRight: 14 }} />
                   <View className="flex-1">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
-                      Open Orders & Payments
+                    <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
+                      Orders & Payments
                     </Text>
-                    <Text style={{ color: c.textSecondary }} className="text-xs">
+                    <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
                       Generate verified Paystack checkout links
                     </Text>
                   </View>
                 </Pressable>
 
-                {/* Call Customer */}
                 {customerPhone ? (
                   <Pressable
                     onPress={() => {
                       setShowOptionsModal(false);
                       handleCall();
                     }}
-                    style={{ backgroundColor: c.surfaceAlt }}
-                    className="flex-row items-center p-3.5 rounded-2xl active:opacity-75"
+                    className="flex-row items-center px-4 py-3.5 active:opacity-70"
                   >
-                    <Phone size={18} color={c.settled} style={{ marginRight: 12 }} />
+                    <Phone size={18} color={c.settled} style={{ marginRight: 14 }} />
                     <View className="flex-1">
-                      <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                      <Text style={{ color: c.textPrimary }} className="font-medium text-[15px]">
                         Call Customer
                       </Text>
-                      <Text style={{ color: c.textSecondary }} className="text-xs">
+                      <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5">
                         {customerPhone}
                       </Text>
                     </View>

@@ -8,8 +8,7 @@ import {
   RefreshControl,
   Modal,
   TextInput,
-  KeyboardAvoidingView,
-  Platform,
+  StyleSheet,
   ActivityIndicator,
 } from 'react-native';
 import { useRouter } from 'expo-router';
@@ -27,11 +26,9 @@ import {
   Tag,
   Sparkles,
   Hand,
-  MessageSquare,
   ArrowUpDown,
   MoreVertical,
   Pencil,
-  Inbox,
   X,
 } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
@@ -48,9 +45,9 @@ import { ScreenHeader, HeaderIconButton } from '../../src/components/ScreenHeade
 import { SearchBar } from '../../src/components/SearchBar';
 import { EmptyState } from '../../src/components/EmptyState';
 import { SearchSkeleton } from '../../src/components/PulsingSkeleton';
-import { StatusPill } from '../../src/components/StatusPill';
 import { BeanMascot } from '../../src/components/BeanMascot';
 import { Avatar } from '../../src/components/Avatar';
+import { useModalKeyboardInset } from '../../src/hooks/useKeyboardBottomInset';
 import { safeHaptics, formatPhoneDisplay } from '../../src/utils/sanitizers';
 
 type FilterKey = 'all' | 'unread' | 'ai' | 'manual' | 'pinned' | 'archived';
@@ -482,6 +479,9 @@ export default function ChatsTabScreen() {
     setRenameTarget(chat);
   }, []);
 
+  const [renameFocused, setRenameFocused] = useState(false);
+  const renameKb = useModalKeyboardInset(Boolean(renameTarget), 12);
+
   const closeRenameModal = useCallback(() => {
     if (isSavingRename) return;
     setRenameTarget(null);
@@ -749,7 +749,6 @@ export default function ChatsTabScreen() {
       const isMuted = Boolean(chat.muted);
       const isArchived = Boolean(chat.archived);
       const isBusy = busyModeKey === chatKey;
-      const messageCount = Number(chat.messageCount || 0);
       const customLabel = String(chat.customLabel || '').trim();
       const timeLabel = formatThreadTime(chat);
       const flagged = isFlaggedSentiment(chat.sentiment);
@@ -760,77 +759,54 @@ export default function ChatsTabScreen() {
         lastSender === 'human' ? 'You:' : lastSender === 'ai' ? 'Biblo:' : null;
 
       return (
-        <Animated.View entering={FadeInDown.delay(Math.min(index, 6) * 24).duration(160)}>
+        <Animated.View entering={FadeInDown.delay(Math.min(index, 6) * 20).duration(140)}>
           <Pressable
             onPress={() => openChat(chat)}
             onLongPress={() => openThreadActions(chat)}
             delayLongPress={280}
-            style={{
-              backgroundColor: c.surface,
-              borderColor: hasUnread ? c.accent : isManual ? c.settled : c.border,
-              borderWidth: hasUnread ? 1.5 : 1,
-              borderRadius: radius.md,
-              ...shadows.sm,
-            }}
-            className="p-3.5 mb-2.5 flex-row items-start active:opacity-85"
+            style={({ pressed }) => ({
+              backgroundColor: pressed ? c.surfaceAlt : c.bg,
+            })}
+            className="flex-row items-start px-4 pt-3.5 pb-0"
             accessibilityRole="button"
             accessibilityLabel={`Open chat with ${displayName}`}
             accessibilityHint="Long press for quick actions"
           >
-            {/* Avatar with real status badges */}
-            <View className="mr-3 mt-0.5 relative">
+            {/* Clean Avatar (no stacked floating corner pills) */}
+            <View className="mr-3 mt-0.5">
               <Avatar
                 name={displayName}
                 photoUrl={chat.photoUrl || chat.avatarUrl}
-                size={46}
+                size={48}
                 online={typeof chat.isOnline === 'boolean' ? chat.isOnline : undefined}
               />
-
-              {isPinned && (
-                <View
-                  style={{
-                    backgroundColor: c.accent,
-                    borderColor: c.surface,
-                    borderWidth: 2,
-                  }}
-                  className="absolute -top-1 -right-1 w-[18px] h-[18px] rounded-full items-center justify-center"
-                >
-                  <Pin size={9} color="#FFFFFF" />
-                </View>
-              )}
-
-              {typeof chat.isOnline !== 'boolean' && (
-                <View
-                  style={{
-                    backgroundColor: isManual ? c.settled : c.accent,
-                    borderColor: c.surface,
-                    borderWidth: 2,
-                  }}
-                  className="absolute -bottom-0.5 -right-0.5 w-[18px] h-[18px] rounded-full items-center justify-center"
-                >
-                  {isManual ? (
-                    <Hand size={9} color="#FFFFFF" />
-                  ) : (
-                    <Sparkles size={9} color="#FFFFFF" />
-                  )}
-                </View>
-              )}
             </View>
 
-            {/* Thread content */}
-            <View className="flex-1 min-w-0">
-              {/* Row 1: Name + Mute indicator + Timestamp */}
+            {/* Thread content with indented hairline divider */}
+            <View
+              style={{
+                borderBottomWidth: StyleSheet.hairlineWidth,
+                borderBottomColor: c.border,
+              }}
+              className="flex-1 min-w-0 pb-3.5"
+            >
+              {/* Row 1: Name + quiet status icons + Timestamp */}
               <View className="flex-row items-center justify-between mb-1">
                 <View className="flex-row items-center flex-1 min-w-0 mr-2">
                   <Text
                     style={{ color: c.textPrimary }}
-                    className="font-bold text-[15px] leading-tight shrink"
+                    className={`text-[15.5px] leading-tight shrink ${
+                      hasUnread ? 'font-bold' : 'font-semibold'
+                    }`}
                     numberOfLines={1}
                   >
                     {displayName}
                   </Text>
+                  {isPinned && (
+                    <Pin size={11} color={c.textTertiary} style={{ marginLeft: 5 }} />
+                  )}
                   {isMuted && (
-                    <BellOff size={12} color={c.textTertiary} style={{ marginLeft: 5 }} />
+                    <BellOff size={11} color={c.textTertiary} style={{ marginLeft: 4 }} />
                   )}
                 </View>
                 {timeLabel ? (
@@ -839,41 +815,43 @@ export default function ChatsTabScreen() {
                       { color: hasUnread ? c.accent : c.textTertiary },
                       typography.tabularNums,
                     ]}
-                    className={`text-[11px] shrink-0 ${hasUnread ? 'font-bold' : 'font-medium'}`}
+                    className={`text-[11.5px] shrink-0 ${
+                      hasUnread ? 'font-semibold' : 'font-normal'
+                    }`}
                   >
                     {timeLabel}
                   </Text>
                 ) : null}
               </View>
 
-              {/* Row 2: Sender-prefixed message preview + unread badge */}
+              {/* Row 2: Sender-prefixed message preview + compact unread count */}
               <View className="flex-row items-center mb-2">
                 <Text
                   style={{ color: hasUnread ? c.textPrimary : c.textSecondary }}
-                  className={`text-[13px] leading-snug flex-1 mr-2 ${
-                    hasUnread ? 'font-semibold' : ''
+                  className={`text-[13.5px] leading-[19px] flex-1 mr-2 ${
+                    hasUnread ? 'font-medium' : 'font-normal'
                   }`}
                   numberOfLines={1}
                 >
                   {senderPrefix && rawMessage ? (
                     <Text
-                      style={{ color: lastSender === 'ai' ? c.accent : c.settled }}
-                      className="font-bold"
+                      style={{ color: hasUnread ? c.textPrimary : c.textTertiary }}
+                      className="font-medium"
                     >
                       {senderPrefix}{' '}
                     </Text>
                   ) : null}
-                  {rawMessage || 'Tap to view conversation'}
+                  {rawMessage || 'No messages yet'}
                 </Text>
 
                 {hasUnread && (
                   <View
-                    style={{ backgroundColor: c.accent }}
+                    style={{ backgroundColor: isMuted ? c.textTertiary : c.accent }}
                     className="min-w-[20px] h-5 px-1.5 rounded-full items-center justify-center shrink-0"
                   >
                     <Text
                       style={[{ color: '#FFFFFF' }, typography.tabularNums]}
-                      className="text-[10px] font-extrabold"
+                      className="text-[10.5px] font-bold"
                     >
                       {unreadNum > 99 ? '99+' : unreadNum}
                     </Text>
@@ -881,23 +859,35 @@ export default function ChatsTabScreen() {
                 )}
               </View>
 
-              {/* Row 3: Mode pill, optional label/count/archive chips + inline quick toggle */}
-              <View className="flex-row items-center justify-between" style={{ gap: 6 }}>
-                <View className="flex-row items-center flex-wrap flex-1 min-w-0" style={{ gap: 5 }}>
-                  <StatusPill
-                    label={isManual ? 'Manual · You' : 'Biblo AI'}
-                    tone={isManual ? 'settled' : 'ai_handled'}
-                  />
+              {/* Row 3: Quiet borderless metadata + single understated action */}
+              <View className="flex-row items-center justify-between" style={{ gap: 8 }}>
+                <View className="flex-row items-center flex-1 min-w-0" style={{ gap: 8 }}>
+                  <View className="flex-row items-center">
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: isManual ? c.settled : c.accent,
+                        marginRight: 5,
+                      }}
+                    />
+                    <Text
+                      style={{ color: isManual ? c.settled : c.textSecondary }}
+                      className="text-[11.5px] font-medium"
+                    >
+                      {isManual ? 'Manual' : 'Biblo'}
+                    </Text>
+                  </View>
 
                   {customLabel && customLabel !== displayName ? (
                     <View
-                      style={{ backgroundColor: c.surfaceAlt, borderColor: c.border }}
-                      className="px-2 py-0.5 rounded-full border flex-row items-center max-w-[130px]"
+                      style={{ backgroundColor: c.surfaceAlt }}
+                      className="px-2 py-0.5 rounded-md max-w-[116px]"
                     >
-                      <Tag size={10} color={c.accent} style={{ marginRight: 3 }} />
                       <Text
-                        style={{ color: c.textPrimary }}
-                        className="text-[10px] font-semibold"
+                        style={{ color: c.textSecondary }}
+                        className="text-[10.5px] font-medium"
                         numberOfLines={1}
                       >
                         {customLabel}
@@ -905,43 +895,15 @@ export default function ChatsTabScreen() {
                     </View>
                   ) : null}
 
-                  {flagged && (
-                    <View
-                      style={{ backgroundColor: c.reviewTint }}
-                      className="px-2 py-0.5 rounded-full flex-row items-center"
-                    >
-                      <Text style={{ color: c.review }} className="text-[10px] font-bold">
-                        Needs eye
-                      </Text>
-                    </View>
-                  )}
-
-                  {isArchived && (
-                    <View
-                      style={{ backgroundColor: c.surfaceAlt }}
-                      className="px-2 py-0.5 rounded-full flex-row items-center"
-                    >
-                      <Archive size={9} color={c.textTertiary} style={{ marginRight: 3 }} />
-                      <Text style={{ color: c.textTertiary }} className="text-[10px] font-bold">
-                        Archived
-                      </Text>
-                    </View>
-                  )}
-
-                  {messageCount > 0 && (
-                    <View
-                      style={{ backgroundColor: c.surfaceAlt }}
-                      className="px-1.5 py-0.5 rounded-full flex-row items-center"
-                    >
-                      <MessageSquare size={9} color={c.textTertiary} style={{ marginRight: 3 }} />
-                      <Text
-                        style={[{ color: c.textTertiary }, typography.tabularNums]}
-                        className="text-[10px] font-semibold"
-                      >
-                        {messageCount}
-                      </Text>
-                    </View>
-                  )}
+                  {flagged ? (
+                    <Text style={{ color: c.review }} className="text-[11px] font-medium">
+                      Needs eye
+                    </Text>
+                  ) : isArchived ? (
+                    <Text style={{ color: c.textTertiary }} className="text-[11px] font-medium">
+                      Archived
+                    </Text>
+                  ) : null}
                 </View>
 
                 <View className="flex-row items-center shrink-0" style={{ gap: 4 }}>
@@ -954,11 +916,10 @@ export default function ChatsTabScreen() {
                     hitSlop={6}
                     style={{
                       backgroundColor: isManual ? c.accentSoft : c.surfaceAlt,
-                      borderColor: isManual ? c.accent : c.border,
-                      minWidth: 74,
-                      height: 24,
+                      height: 26,
+                      minWidth: 68,
                     }}
-                    className="px-2 rounded-full border flex-row items-center justify-center active:opacity-70"
+                    className="px-2.5 rounded-full flex-row items-center justify-center active:opacity-70"
                     accessibilityRole="button"
                     accessibilityLabel={
                       isManual
@@ -972,20 +933,13 @@ export default function ChatsTabScreen() {
                         color={isManual ? c.accent : c.textSecondary}
                         style={{ transform: [{ scale: 0.65 }] }}
                       />
-                    ) : isManual ? (
-                      <>
-                        <Sparkles size={10} color={c.accent} style={{ marginRight: 3 }} />
-                        <Text style={{ color: c.accent }} className="text-[10px] font-bold">
-                          Hand back
-                        </Text>
-                      </>
                     ) : (
-                      <>
-                        <Hand size={10} color={c.textSecondary} style={{ marginRight: 3 }} />
-                        <Text style={{ color: c.textSecondary }} className="text-[10px] font-bold">
-                          Take over
-                        </Text>
-                      </>
+                      <Text
+                        style={{ color: isManual ? c.accent : c.textSecondary }}
+                        className="text-[11px] font-semibold"
+                      >
+                        {isManual ? 'Hand back' : 'Take over'}
+                      </Text>
                     )}
                   </Pressable>
 
@@ -995,11 +949,11 @@ export default function ChatsTabScreen() {
                       openThreadActions(chat);
                     }}
                     hitSlop={8}
-                    className="w-6 h-6 rounded-full items-center justify-center active:opacity-60"
+                    className="w-7 h-7 rounded-full items-center justify-center active:opacity-50"
                     accessibilityRole="button"
                     accessibilityLabel={`More options for ${displayName}`}
                   >
-                    <MoreVertical size={14} color={c.textTertiary} />
+                    <MoreVertical size={15} color={c.textTertiary} />
                   </Pressable>
                 </View>
               </View>
@@ -1033,16 +987,12 @@ export default function ChatsTabScreen() {
                 safeHaptics.impact();
                 router.push('/biblio-assistant');
               }}
-              style={{
-                backgroundColor: c.accentSoft,
-                borderColor: c.accent,
-                ...shadows.sm,
-              }}
-              className="pl-1.5 pr-3 h-10 rounded-full border flex-row items-center active:opacity-75"
+              style={{ backgroundColor: c.accentSoft }}
+              className="pl-1.5 pr-3 h-9 rounded-full flex-row items-center active:opacity-75"
               accessibilityLabel="Ask Biblo"
             >
               <BeanMascot state="working" size="xs" />
-              <Text style={{ color: c.accent }} className="text-xs font-bold ml-1.5">
+              <Text style={{ color: c.accent }} className="text-xs font-semibold ml-1.5">
                 Ask Biblo
               </Text>
             </Pressable>
@@ -1058,26 +1008,26 @@ export default function ChatsTabScreen() {
       />
 
       {/* Search Bar */}
-      <View className="px-4 mb-2">
+      <View className="px-4 mb-2.5">
         <SearchBar
           value={query}
           onChangeText={setQuery}
-          placeholder="Search name, phone, message, or label..."
+          placeholder="Search name, message, or label..."
           variant="pill"
         />
       </View>
 
-      {/* Rich Filter Tabs with Live Counts */}
+      {/* Borderless Clean Filter Tabs */}
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
-        style={{ maxHeight: 42 }}
-        className="mb-2"
-        contentContainerStyle={{ paddingHorizontal: 16, gap: 7, alignItems: 'center' }}
+        style={{ maxHeight: 38 }}
+        className="mb-1.5"
+        contentContainerStyle={{ paddingHorizontal: 16, gap: 6, alignItems: 'center' }}
       >
         {filterTabs.map((tab) => {
           const isActive = activeFilter === tab.key;
-          const showUnreadAccent = !isActive && tab.highlightUnread && tab.count > 0;
+          const showUnreadTint = !isActive && tab.highlightUnread && tab.count > 0;
           return (
             <Pressable
               key={tab.key}
@@ -1086,97 +1036,90 @@ export default function ChatsTabScreen() {
                 setActiveFilter(tab.key);
               }}
               style={{
-                backgroundColor: isActive ? c.accent : showUnreadAccent ? c.accentSoft : c.surface,
-                borderColor: isActive ? c.accent : showUnreadAccent ? c.accent : c.border,
+                backgroundColor: isActive
+                  ? c.accent
+                  : showUnreadTint
+                  ? c.accentSoft
+                  : c.surfaceAlt,
               }}
-              className="pl-3 pr-2 py-1.5 rounded-full border flex-row items-center active:opacity-75"
+              className="px-3.5 py-1.5 rounded-full flex-row items-center active:opacity-75"
               accessibilityRole="tab"
               accessibilityState={{ selected: isActive }}
               accessibilityLabel={`${tab.label}, ${tab.count} conversations`}
             >
               <Text
                 style={{
-                  color: isActive ? '#FFFFFF' : showUnreadAccent ? c.accent : c.textSecondary,
+                  color: isActive ? '#FFFFFF' : showUnreadTint ? c.accent : c.textSecondary,
                 }}
-                className="text-xs font-bold mr-1.5"
+                className="text-xs font-semibold"
               >
                 {tab.label}
               </Text>
-              <View
-                style={{
-                  backgroundColor: isActive
-                    ? 'rgba(255,255,255,0.22)'
-                    : showUnreadAccent
-                    ? c.accent
-                    : c.surfaceAlt,
-                }}
-                className="min-w-[19px] h-[19px] px-1 rounded-full items-center justify-center"
-              >
+              {tab.count > 0 ? (
                 <Text
                   style={[
                     {
                       color: isActive
-                        ? '#FFFFFF'
-                        : showUnreadAccent
-                        ? '#FFFFFF'
-                        : c.textSecondary,
+                        ? 'rgba(255,255,255,0.82)'
+                        : showUnreadTint
+                        ? c.accent
+                        : c.textTertiary,
                     },
                     typography.tabularNums,
                   ]}
-                  className="text-[10px] font-bold"
+                  className="text-[11px] font-semibold ml-1.5"
                 >
                   {tab.count}
                 </Text>
-              </View>
+              ) : null}
             </Pressable>
           );
         })}
       </ScrollView>
 
-      {/* Summary & Sort Control Strip */}
-      <View className="px-4 mb-2 flex-row items-center justify-between">
-        <View className="flex-row items-center flex-1 mr-2">
-          <Inbox size={12} color={c.textTertiary} style={{ marginRight: 5 }} />
-          <Text
-            style={[{ color: c.textTertiary }, typography.tabularNums]}
-            className="text-[11px] font-semibold"
-            numberOfLines={1}
-          >
-            {filteredChats.length} {filteredChats.length === 1 ? 'thread' : 'threads'}
-            {activeFilter === 'archived'
-              ? ' archived'
-              : counts.pinned > 0 && activeFilter === 'all'
-              ? ` · ${counts.pinned} pinned`
-              : ''}
-          </Text>
-        </View>
+      {/* Quiet Summary & Sort Row */}
+      <View
+        style={{
+          borderBottomWidth: StyleSheet.hairlineWidth,
+          borderBottomColor: c.border,
+        }}
+        className="px-4 py-2 flex-row items-center justify-between"
+      >
+        <Text
+          style={[{ color: c.textTertiary }, typography.tabularNums]}
+          className="text-xs font-medium"
+          numberOfLines={1}
+        >
+          {filteredChats.length} {filteredChats.length === 1 ? 'conversation' : 'conversations'}
+          {activeFilter === 'archived'
+            ? ' archived'
+            : counts.pinned > 0 && activeFilter === 'all'
+            ? ` · ${counts.pinned} pinned`
+            : ''}
+        </Text>
 
         <Pressable
           onPress={cycleSort}
-          hitSlop={6}
-          style={{
-            backgroundColor: c.surface,
-            borderColor: sortBy !== 'newest' ? c.accent : c.border,
-          }}
-          className="px-2.5 py-1 rounded-full border flex-row items-center active:opacity-75"
+          hitSlop={8}
+          className="flex-row items-center active:opacity-60 py-0.5"
           accessibilityRole="button"
           accessibilityLabel={`Sort conversations, currently ${SORT_LABELS[sortBy]}`}
         >
           <ArrowUpDown
-            size={11}
-            color={sortBy !== 'newest' ? c.accent : c.textSecondary}
+            size={12}
+            color={sortBy !== 'newest' ? c.accent : c.textTertiary}
             style={{ marginRight: 4 }}
           />
           <Text
             style={{ color: sortBy !== 'newest' ? c.accent : c.textSecondary }}
-            className="text-[11px] font-bold"
+            className="text-xs font-medium"
           >
             {SORT_LABELS[sortBy]}
           </Text>
         </Pressable>
       </View>
 
-      {/* Threads List */}
+      {/* Flat Threads List */}
       <FlatList
         data={filteredChats}
         keyExtractor={(item, idx) => getChatKey(item) || `chat-${idx}`}
@@ -1184,7 +1127,6 @@ export default function ChatsTabScreen() {
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{
-          paddingHorizontal: 16,
           paddingBottom: 120,
           flexGrow: filteredChats.length === 0 ? 1 : undefined,
         }}
@@ -1203,14 +1145,13 @@ export default function ChatsTabScreen() {
             <View
               style={{
                 backgroundColor: c.alertTint,
-                borderColor: c.alert,
                 borderRadius: radius.md,
               }}
-              className="p-3.5 border mb-3 flex-row items-center justify-between"
+              className="mx-4 mt-3 mb-1 p-3.5 flex-row items-center justify-between"
             >
               <View className="flex-row items-center flex-1 mr-2">
                 <AlertTriangle size={16} color={c.alert} />
-                <Text style={{ color: c.alert }} className="text-xs font-semibold ml-2 flex-1">
+                <Text style={{ color: c.alert }} className="text-xs font-medium ml-2 flex-1">
                   Could not refresh WhatsApp chats right now.
                 </Text>
               </View>
@@ -1218,11 +1159,11 @@ export default function ChatsTabScreen() {
                 onPress={() => {
                   void refetch();
                 }}
-                style={{ backgroundColor: c.surface, borderColor: c.alert }}
-                className="px-3 py-1.5 rounded-full border flex-row items-center active:opacity-75"
+                style={{ backgroundColor: c.surface }}
+                className="px-3 py-1.5 rounded-full flex-row items-center active:opacity-75"
               >
                 <RefreshCw size={11} color={c.alert} />
-                <Text style={{ color: c.alert }} className="text-xs font-bold ml-1">
+                <Text style={{ color: c.alert }} className="text-xs font-semibold ml-1">
                   Retry
                 </Text>
               </Pressable>
@@ -1250,17 +1191,23 @@ export default function ChatsTabScreen() {
         </Animated.View>
       )}
 
-      {/* Rename Contact Label Modal */}
+      {/* Rename Contact Label Modal (Keyboard-safe on Android Edge-to-Edge & iOS) */}
       <Modal
         visible={Boolean(renameTarget)}
         transparent
+        statusBarTranslucent
         animationType="fade"
         onRequestClose={closeRenameModal}
       >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.6)' }}
-          className="items-center justify-center px-6"
+        <View
+          ref={renameKb.backdropRef as any}
+          onLayout={renameKb.onBackdropLayout}
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(0,0,0,0.55)',
+            paddingBottom: renameKb.keyboardInset,
+          }}
+          className="items-center justify-center px-5"
         >
           <Pressable
             style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}
@@ -1269,28 +1216,19 @@ export default function ChatsTabScreen() {
           <View
             style={{
               backgroundColor: c.surface,
-              borderColor: c.border,
               borderRadius: radius.lg,
               ...shadows.lg,
             }}
-            className="w-full p-5 border"
+            className="w-full p-5"
           >
             <View className="flex-row items-center justify-between mb-3">
-              <View className="flex-row items-center flex-1 mr-2">
-                <View
-                  style={{ backgroundColor: c.accentSoft }}
-                  className="w-9 h-9 rounded-xl items-center justify-center mr-2.5"
-                >
-                  <Pencil size={16} color={c.accent} />
-                </View>
-                <View className="flex-1">
-                  <Text style={{ color: c.textPrimary }} className="text-base font-extrabold">
-                    Rename Contact
-                  </Text>
-                  <Text style={{ color: c.textTertiary }} className="text-xs" numberOfLines={1}>
-                    {renameTarget ? getDisplayName(renameTarget) : ''}
-                  </Text>
-                </View>
+              <View className="flex-1 mr-3">
+                <Text style={{ color: c.textPrimary }} className="text-[17px] font-bold">
+                  Rename Contact
+                </Text>
+                <Text style={{ color: c.textTertiary }} className="text-xs mt-0.5" numberOfLines={1}>
+                  {renameTarget ? getDisplayName(renameTarget) : ''}
+                </Text>
               </View>
 
               <Pressable
@@ -1298,29 +1236,31 @@ export default function ChatsTabScreen() {
                 disabled={isSavingRename}
                 hitSlop={8}
                 style={{ backgroundColor: c.surfaceAlt }}
-                className="p-1.5 rounded-full active:opacity-60"
+                className="w-8 h-8 rounded-full items-center justify-center active:opacity-60"
               >
-                <X size={15} color={c.textTertiary} />
+                <X size={15} color={c.textSecondary} />
               </Pressable>
             </View>
 
-            <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed mb-3">
-              Add a private merchant label (for example, VIP Buyer or Lekki Wholesale) to spot this
-              customer faster.
+            <Text style={{ color: c.textSecondary }} className="text-[13px] leading-5 mb-3.5">
+              Add a private merchant label (e.g. VIP Buyer or Lekki Wholesale) to recognize this customer faster.
             </Text>
 
             <View
               style={{
                 backgroundColor: c.surfaceAlt,
-                borderColor: c.border,
+                borderColor: renameFocused ? c.accent : 'transparent',
+                borderWidth: renameFocused ? 1 : 0,
                 borderRadius: radius.sm,
               }}
-              className="flex-row items-center border px-3 h-12 mb-1.5"
+              className="flex-row items-center px-3.5 h-12 mb-2"
             >
               <Tag size={15} color={c.textTertiary} />
               <TextInput
                 value={renameValue}
                 onChangeText={setRenameValue}
+                onFocus={() => setRenameFocused(true)}
+                onBlur={() => setRenameFocused(false)}
                 placeholder="e.g. VIP · Lagos Island"
                 placeholderTextColor={c.textTertiary}
                 maxLength={48}
@@ -1331,7 +1271,7 @@ export default function ChatsTabScreen() {
                   void handleSaveRename();
                 }}
                 style={{ color: c.textPrimary }}
-                className="flex-1 ml-2.5 text-sm font-semibold"
+                className="flex-1 ml-2.5 text-[15px] font-medium"
               />
               {renameValue.length > 0 && !isSavingRename && (
                 <Pressable onPress={() => setRenameValue('')} hitSlop={8} className="p-1">
@@ -1349,7 +1289,7 @@ export default function ChatsTabScreen() {
                   disabled={isSavingRename}
                   hitSlop={6}
                 >
-                  <Text style={{ color: c.alert }} className="text-xs font-bold">
+                  <Text style={{ color: c.alert }} className="text-xs font-semibold">
                     Clear label
                   </Text>
                 </Pressable>
@@ -1371,7 +1311,7 @@ export default function ChatsTabScreen() {
                 style={{ backgroundColor: c.surfaceAlt }}
                 className="flex-1 py-3 rounded-xl items-center justify-center active:opacity-80"
               >
-                <Text style={{ color: c.textPrimary }} className="text-sm font-bold">
+                <Text style={{ color: c.textPrimary }} className="text-sm font-semibold">
                   Cancel
                 </Text>
               </Pressable>
@@ -1389,12 +1329,12 @@ export default function ChatsTabScreen() {
                 {isSavingRename ? (
                   <ActivityIndicator size="small" color="#FFFFFF" />
                 ) : (
-                  <Text className="text-white text-sm font-bold">Save Label</Text>
+                  <Text className="text-white text-sm font-semibold">Save</Text>
                 )}
               </Pressable>
             </View>
           </View>
-        </KeyboardAvoidingView>
+        </View>
       </Modal>
     </View>
   );

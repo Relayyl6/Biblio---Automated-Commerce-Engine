@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, TextInput, Pressable } from 'react-native';
+import { View, Text, TextInput, Pressable, StyleSheet } from 'react-native';
 import { Send, Hand, Sparkles, X, Bot } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
@@ -84,21 +84,16 @@ export function ChatInputBar({
       ? 'Start typing to take over...'
       : '');
 
-  const borderColor = isFocused
-    ? c.accent
-    : isHumanOverride
-    ? c.settled
-    : c.border;
-
   return (
     <Animated.View
       entering={FadeIn.duration(140)}
       style={{
         backgroundColor: c.surface,
         borderTopColor: c.border,
-        paddingBottom: Math.max(bottomInset, 12),
+        borderTopWidth: StyleSheet.hairlineWidth,
+        paddingBottom: Math.max(bottomInset, 10),
       }}
-      className="px-3.5 pt-2 border-t"
+      className="px-3 pt-2"
     >
       {/* Low-opacity Biblo ghost draft OR live vendor takeover countdown */}
       {!isHumanOverride && aiGhostDraft ? (
@@ -197,24 +192,23 @@ export function ChatInputBar({
             hitSlop={4}
             style={{
               backgroundColor: showTools ? c.accent : c.surfaceAlt,
-              borderColor: showTools ? c.accent : c.border,
-              borderWidth: 1,
             }}
-            className="w-11 h-11 rounded-full items-center justify-center active:opacity-80"
+            className="w-10 h-10 rounded-full items-center justify-center active:opacity-80 mb-0.5"
             accessibilityLabel="Toggle AI copilot and quick replies"
           >
-            <Sparkles size={18} color={showTools ? '#FFFFFF' : c.accent} />
+            <Sparkles size={17} color={showTools ? '#FFFFFF' : c.accent} />
           </Pressable>
         ) : null}
 
         <View
           style={{
-            backgroundColor: c.bg,
-            borderColor,
+            backgroundColor: c.surfaceAlt,
+            borderColor: isFocused ? c.accent : 'transparent',
+            borderWidth: isFocused ? 1 : 0,
             minHeight: 44,
             maxHeight: 120,
           }}
-          className="flex-1 border rounded-3xl px-4 justify-center relative"
+          className="flex-1 rounded-3xl px-4 justify-center relative"
         >
           {!isHumanOverride && !value && aiGhostDraft ? (
             <Text
@@ -254,18 +248,16 @@ export function ChatInputBar({
             disabled={isTakingOver}
             style={{
               backgroundColor: c.accentSoft,
-              borderColor: isDark ? 'rgba(75,123,245,0.35)' : 'rgba(27,85,226,0.2)',
-              borderWidth: 1,
             }}
-            className="px-3.5 h-11 rounded-full flex-row items-center active:opacity-75"
+            className="px-3.5 h-10 rounded-full flex-row items-center active:opacity-75 mb-0.5"
           >
             {isTakingOver ? (
               <InlineLoadingDots color={c.accent} />
             ) : (
               <>
                 <Hand size={14} color={c.accent} />
-                <Text style={{ color: c.accent }} className="font-bold text-xs ml-1.5">
-                  Take Over
+                <Text style={{ color: c.accent }} className="font-semibold text-xs ml-1.5">
+                  Take over
                 </Text>
               </>
             )}
@@ -277,13 +269,13 @@ export function ChatInputBar({
             style={{
               backgroundColor: canSend ? c.accent : c.surfaceAlt,
             }}
-            className="w-11 h-11 rounded-full items-center justify-center active:opacity-80"
+            className="w-10 h-10 rounded-full items-center justify-center active:opacity-80 mb-0.5"
             accessibilityLabel="Send message"
           >
             {isSending ? (
               <InlineLoadingDots color="#FFFFFF" size={5} />
             ) : (
-              <Send size={18} color={canSend ? '#FFFFFF' : c.textTertiary} />
+              <Send size={17} color={canSend ? '#FFFFFF' : c.textTertiary} />
             )}
           </Pressable>
         )}
