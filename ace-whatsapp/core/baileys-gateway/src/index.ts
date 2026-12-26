@@ -281,6 +281,15 @@ async function boot() {
   logger.info({ port }, "baileys-gateway listening");
 }
 
+// Guard against transient Baileys internal socket/retry rejections (e.g. Boom 400 bad-request
+// emitted from sendPeerDataOperationMessage / sendRetryRequest right after pairing) so one
+// session's retry blip can never crash the entire gateway process.
+process.on("unhandledRejection", (reason: any) => {
+  const msg = reason?.message || String(reason);
+  const stack = reason?.stack || "";
+  logger.error({ err: msg, stack: stack.slice(0, 800), isBoom: Boolean(reason?.isBoom) }, "[baileys-gateway] Caught unhandled rejection (kept gateway alive)");
+});
+
 boot().catch((err) => {
   logger.error({ err }, "baileys-gateway failed to boot");
   process.exit(1);

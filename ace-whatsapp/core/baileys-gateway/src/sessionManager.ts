@@ -494,16 +494,26 @@ export async function loadVendorConfig(vendorId: string): Promise<VendorConfig> 
 export async function getOrCreateVendorByPhone(phoneNumber: string, merchantId?: string): Promise<VendorConfig> {
   const cleanPhone = phoneNumber.replace(/^\+/, "").replace(/\s/g, "");
 
-  const existing = await sql<VendorConfig[]>`
-    SELECT id, merchant_id, business_line_number, personal_number,
-           auto_status_enabled, posting_frequency_hours,
-           approve_before_post
-    FROM vendors
-    WHERE business_line_number = ${cleanPhone} 
-       OR personal_number = ${cleanPhone}
-       ${merchantId ? sql`OR merchant_id = ${merchantId}::uuid` : sql``}
-    LIMIT 1
-  `;
+  // When an authenticated merchantId is supplied, strictly scope lookup to THAT merchant
+  // so pairing can NEVER hijack another merchant's vendor row via matching phone number.
+  const existing = merchantId
+    ? await sql<VendorConfig[]>`
+        SELECT id, merchant_id, business_line_number, personal_number,
+               auto_status_enabled, posting_frequency_hours,
+               approve_before_post
+        FROM vendors
+        WHERE merchant_id = ${merchantId}::uuid
+        LIMIT 1
+      `
+    : await sql<VendorConfig[]>`
+        SELECT id, merchant_id, business_line_number, personal_number,
+               auto_status_enabled, posting_frequency_hours,
+               approve_before_post
+        FROM vendors
+        WHERE business_line_number = ${cleanPhone}
+           OR personal_number = ${cleanPhone}
+        LIMIT 1
+      `;
   if (existing[0]) {
     return existing[0];
   }
@@ -1103,7 +1113,13 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
   const lookupId = vendorId || merchantId;
   if (lookupId) {
     try {
-      vendor = await loadVendorConfig(lookupId);
+      const candidate = await loadVendorConfig(lookupId);
+      // Never reuse another merchant's vendor row
+      if (merchantId && candidate.merchant_id !== merchantId) {
+        vendor = await getOrCreateVendorByPhone(normalised, merchantId);
+      } else {
+        vendor = candidate;
+      }
     } catch {
       vendor = await getOrCreateVendorByPhone(normalised, merchantId || vendorId);
     }
