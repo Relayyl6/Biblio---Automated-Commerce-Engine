@@ -4,6 +4,7 @@ import {
   Home,
   Inbox,
   MoreHorizontal,
+  LayoutGrid,
   MessageCircle,
   ArrowLeft,
   User,
@@ -312,7 +313,7 @@ function CustomTabBar({ state }: BottomTabBarProps) {
               hitSlop={8}
             >
               <TabIcon
-                Icon={MoreHorizontal}
+                Icon={LayoutGrid}
                 label="Hub"
                 isFocused={currentRouteName === 'more'}
                 accent={c.accent}

@@ -108,6 +108,7 @@ import InAppCameraModal, { CapturedMediaResult } from '../src/components/InAppCa
 import { BibloWorkingStrip } from '../src/components/MarketReceipt';
 import { SpringPressable } from '../src/components/SpringPressable';
 import { useAuthStore } from '../src/store/authStore';
+import { useAlert } from '../src/store/alertStore';
 import { safeHaptics } from '../src/utils/sanitizers';
 
 type ChannelFilter = 'all' | 'whatsapp' | 'in_app';
@@ -171,6 +172,7 @@ function FormattedAssistantText({ content, color }: { content: string; color: st
 
 export default function BiblioAssistantScreen() {
   const router = useRouter();
+  const appAlert = useAlert();
   const params = useLocalSearchParams<{ draftText?: string; capturedImageUri?: string }>();
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
@@ -908,28 +910,39 @@ export default function BiblioAssistantScreen() {
 
   const handleOpenSessionOptions = (session: { id: string; title: string }) => {
     safeHaptics.impact();
-    Alert.alert(session.title, 'Manage this chat session (shared memory stays intact across all sessions).', [
-      {
-        text: 'Rename',
-        onPress: () => {
-          setRenamingSessionId(session.id);
-          setRenameTitleInput(session.title);
+    appAlert.showAlert({
+      title: session.title,
+      message: 'Manage this chat session. Your shared memory base stays intact across all sessions.',
+      variant: 'neutral',
+      badge: 'Chat Session',
+      buttonLayout: 'column',
+      actions: [
+        {
+          label: 'Rename Chat',
+          variant: 'primary',
+          onPress: () => {
+            setRenamingSessionId(session.id);
+            setRenameTitleInput(session.title);
+          },
         },
-      },
-      {
-        text: 'Delete',
-        style: 'destructive',
-        onPress: async () => {
-          try {
-            await deleteSessionMutation.mutateAsync(session.id);
-            if (activeSessionId === session.id) setActiveSessionId('main');
-          } catch (e: any) {
-            Alert.alert('Delete Failed', e?.message || 'Could not delete session.');
-          }
+        {
+          label: 'Delete Chat',
+          variant: 'destructive',
+          onPress: async () => {
+            try {
+              await deleteSessionMutation.mutateAsync(session.id);
+              if (activeSessionId === session.id) setActiveSessionId('main');
+            } catch (e: any) {
+              appAlert.error('Delete Failed', e?.message || 'Could not delete session.');
+            }
+          },
         },
-      },
-      { text: 'Cancel', style: 'cancel' },
-    ]);
+        {
+          label: 'Cancel',
+          variant: 'cancel',
+        },
+      ],
+    });
   };
 
   // ─── Distinguishable Media Picker (Camera & Gallery) ───────────────────────
