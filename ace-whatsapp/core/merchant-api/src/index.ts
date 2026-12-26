@@ -5880,10 +5880,14 @@ app.post('/merchants/:id/agent-messages', async (req, reply) => {
         id,
         imageBase64,
         text,
-        attachmentType || "product_photo"
+        attachmentType || "product_photo",
+        "image/jpeg",
+        { turnId, sessionId }
       );
       return reply.send({
         ok: true,
+        turnId,
+        sessionId,
         reply: result.reply,
         analysis: result.analysis,
         engineUsed: result.engineUsed,

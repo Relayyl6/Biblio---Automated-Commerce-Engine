@@ -366,7 +366,8 @@ export async function processImageMultimodal(
   imageBase64: string,
   promptText?: string,
   attachmentType: AttachmentType = "product_photo",
-  mimeType: string = "image/jpeg"
+  mimeType: string = "image/jpeg",
+  options?: { turnId?: string; sessionId?: string | null }
 ): Promise<{ ok: boolean; error?: string; analysis: string; reply: string; engineUsed: string }> {
   const geminiApiKey =
     process.env.GEMINI_API_KEY ||
@@ -462,7 +463,10 @@ export async function processImageMultimodal(
               orderState: { status: "no_order" as const },
             };
 
-            const agentReply = await runBiblioAgentTurn(turn, "in_app");
+            const agentReply = await runBiblioAgentTurn(turn, "in_app", {
+              turnId: options?.turnId,
+              sessionId: options?.sessionId ?? null,
+            });
             return { ok: true, analysis, reply: agentReply, engineUsed: model };
           }
         }

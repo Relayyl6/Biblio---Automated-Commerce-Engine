@@ -107,6 +107,7 @@ import { useKeyboardBottomInset } from '../src/hooks/useKeyboardBottomInset';
 import InAppCameraModal, { CapturedMediaResult } from '../src/components/InAppCameraModal';
 import { BibloWorkingStrip } from '../src/components/MarketReceipt';
 import { SpringPressable } from '../src/components/SpringPressable';
+import { useAuthStore } from '../src/store/authStore';
 import { safeHaptics } from '../src/utils/sanitizers';
 
 type ChannelFilter = 'all' | 'whatsapp' | 'in_app';
@@ -290,9 +291,29 @@ export default function BiblioAssistantScreen() {
   const [streamingDraftText, setStreamingDraftText] = useState('');
   const [typedDraftText, setTypedDraftText] = useState('');
   const [isHoldingFinalReveal, setIsHoldingFinalReveal] = useState(false);
+  const isSendingRef = useRef(false);
+  const activeTurnIdRef = useRef<string | null>(null);
+  const activePollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const finalizeCallbackRef = useRef<(() => void) | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (activePollIntervalRef.current) {
+        clearInterval(activePollIntervalRef.current);
+        activePollIntervalRef.current = null;
+      }
+      if (typingTimerRef.current) {
+        clearInterval(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
+      if (holdTimerRef.current) {
+        clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+    };
+  }, []);
   const [ghostNextSuggestion, setGhostNextSuggestion] = useState('Ask Biblio to check stock, search the web, or draft a customer reply...');
   const [vendorChatActive, setVendorChatActive] = useState(false);
   const [vendorCountdownSec, setVendorCountdownSec] = useState(0);
@@ -518,20 +539,96 @@ export default function BiblioAssistantScreen() {
     }
   }, [messages.length, scrollToBottom]);
 
-  // Filter messages based on channel tab (suppress duplicate committed agent reply while typewriter is still revealing it)
+  // Prune optimistic vendor bubbles immediately once Postgres returns the committed row for that turnId
+  useEffect(() => {
+    if (optimisticMessages.length === 0 || messages.length === 0) return;
+    const committedVendorTurnIds = new Set<string>();
+    for (const m of messages) {
+      if (!m || String(m.sender_role || '') !== 'vendor') continue;
+      const tid = (m as any)?.metadata?.turnId;
+      if (typeof tid === 'string' && tid) committedVendorTurnIds.add(tid);
+    }
+    if (committedVendorTurnIds.size === 0) return;
+    setOptimisticMessages((prev) => {
+      const next = prev.filter((opt) => {
+        const tid = (opt as any)?.metadata?.turnId;
+        return !(typeof tid === 'string' && committedVendorTurnIds.has(tid));
+      });
+      return next.length === prev.length ? prev : next;
+    });
+  }, [messages, optimisticMessages.length]);
+
+  // Filter & strictly deduplicate committed + optimistic messages (prevents double user bubbles & duplicate revealing replies)
   const filteredMessages = useMemo(() => {
-    const safe = Array.isArray(messages) ? messages : [];
+    const rawSafe = Array.isArray(messages) ? messages.filter(Boolean) : [];
+
+    // 1. Deduplicate any committed rows sharing the exact same (sender_role, metadata.turnId)
+    const seenRoleTurn = new Set<string>();
+    const safe: AgentMessage[] = [];
+    for (const m of rawSafe) {
+      const role = String(m.sender_role || '');
+      const tid = typeof (m as any)?.metadata?.turnId === 'string' ? (m as any).metadata.turnId : '';
+      if (tid && (role === 'vendor' || role === 'agent' || role === 'assistant')) {
+        const key = `${role === 'assistant' ? 'agent' : role}:${tid}`;
+        if (seenRoleTurn.has(key)) continue;
+        seenRoleTurn.add(key);
+      }
+      safe.push(m);
+    }
+
+    // 2. Suppress committed agent reply while the typewriter is still revealing it
     const trimmedStreaming = streamingDraftText.trim();
+    const activeTid = activeTurnIdRef.current;
     const withoutActiveDuplicate =
-      trimmedStreaming && (typedDraftText || isHoldingFinalReveal)
+      (trimmedStreaming && (typedDraftText || isHoldingFinalReveal)) || (activeTid && isHoldingFinalReveal)
         ? safe.filter((m, idx) => {
-            if (!m) return false;
             const role = String(m.sender_role || '');
-            const isRecentAgent = (role === 'agent' || role === 'assistant') && idx >= safe.length - 3;
-            return !(isRecentAgent && String(m.content || '').trim() === trimmedStreaming);
+            const isAgent = role === 'agent' || role === 'assistant';
+            if (!isAgent) return true;
+            const msgTid = (m as any)?.metadata?.turnId;
+            if (activeTid && msgTid === activeTid) return false;
+            const isRecentAgent = idx >= safe.length - 3;
+            return !(trimmedStreaming && isRecentAgent && String(m.content || '').trim() === trimmedStreaming);
           })
         : safe;
-    const combined = [...withoutActiveDuplicate, ...optimisticMessages];
+
+    // 3. Drop optimistic vendor messages that already exist in committed DB rows (exact turnId first, 1-to-1 content fallback)
+    const consumedCommittedIdx = new Set<number>();
+    const committedVendorTurnIds = new Set<string>();
+    for (const m of withoutActiveDuplicate) {
+      if (String(m.sender_role || '') === 'vendor') {
+        const tid = (m as any)?.metadata?.turnId;
+        if (typeof tid === 'string' && tid) committedVendorTurnIds.add(tid);
+      }
+    }
+
+    const pendingOptimistic = optimisticMessages.filter((opt) => {
+      if (!opt) return false;
+      const optTid = typeof (opt as any)?.metadata?.turnId === 'string' ? (opt as any).metadata.turnId : '';
+      if (optTid && committedVendorTurnIds.has(optTid)) {
+        return false;
+      }
+      const optText = String(opt.content || '').trim();
+      const optCreatedMs = new Date(opt.created_at).getTime() || 0;
+      const tailStart = Math.max(0, withoutActiveDuplicate.length - 8);
+      for (let i = withoutActiveDuplicate.length - 1; i >= tailStart; i--) {
+        if (consumedCommittedIdx.has(i)) continue;
+        const m = withoutActiveDuplicate[i];
+        if (String(m.sender_role || '') !== 'vendor') continue;
+        const msgTid = typeof (m as any)?.metadata?.turnId === 'string' ? (m as any).metadata.turnId : '';
+        // If both rows carry distinct turnIds, they are provably different turns (allow intentional repeat text like "ok")
+        if (optTid && msgTid && msgTid !== optTid) continue;
+        if (String(m.content || '').trim() !== optText) continue;
+        const msgCreatedMs = new Date(m.created_at).getTime() || 0;
+        if (optCreatedMs === 0 || msgCreatedMs === 0 || msgCreatedMs >= optCreatedMs - 10_000) {
+          consumedCommittedIdx.add(i);
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const combined = [...withoutActiveDuplicate, ...pendingOptimistic];
     if (selectedChannel === 'all') return combined;
     return combined.filter((m) => m && m.channel === selectedChannel);
   }, [messages, optimisticMessages, selectedChannel, streamingDraftText, typedDraftText, isHoldingFinalReveal]);
@@ -548,7 +645,8 @@ export default function BiblioAssistantScreen() {
 
   const handleSend = async (textToSend?: string) => {
     const text = (textToSend || inputText).trim();
-    if ((!text && !attachedMedia) || sendMessageMutation.isPending || isProcessingAudio) return;
+    if ((!text && !attachedMedia) || isSendingRef.current || sendMessageMutation.isPending || isProcessingAudio) return;
+    isSendingRef.current = true;
 
     safeHaptics.impact();
     const mediaToSend = attachedMedia;
@@ -565,27 +663,38 @@ export default function BiblioAssistantScreen() {
       reportVendorTypingMutation.mutate({ active: true });
     }
 
-    // 2. Append optimistic user message into chat stream instantly
-    const tempId = `optimistic_${Date.now()}`;
-    const turnId = `turn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    // 2. Append optimistic user message into chat stream instantly (correlated by turnId for zero-blink swap)
+    const nowMs = Date.now();
+    const tempId = `optimistic_${nowMs}`;
+    const turnId = `turn_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+    activeTurnIdRef.current = turnId;
     const optimisticMsg: AgentMessage = {
       id: tempId,
       channel: selectedChannel === 'whatsapp' ? 'whatsapp' : 'in_app',
       sender_role: 'vendor',
       content: text || (mediaToSend ? `[${mediaToSend.type} Attached]` : ''),
-      created_at: new Date().toISOString(),
-      metadata: mediaToSend ? { attachmentType: mediaToSend.type } : undefined,
+      created_at: new Date(nowMs).toISOString(),
+      metadata: {
+        ...(mediaToSend ? { attachmentType: mediaToSend.type } : {}),
+        turnId,
+        optimistic: true,
+      },
     };
     setOptimisticMessages((prev) => [...prev, optimisticMsg]);
     setIsAgentProcessing(true);
-    setLiveAgentSteps([{ id: 'thinking', label: 'Thinking...', status: 'running', ts: Date.now() }]);
+    setLiveAgentSteps([{ id: 'thinking', label: 'Thinking...', status: 'running', ts: nowMs }]);
 
     // Poll real live progress steps from backend (Thinking -> Searching the web -> Catalog -> Writing...)
     let isCancelled = false;
+    if (activePollIntervalRef.current) {
+      clearInterval(activePollIntervalRef.current);
+      activePollIntervalRef.current = null;
+    }
+    const pollMerchantId = String(merchantConfig?.id || useAuthStore.getState().merchantId || '');
     const pollInterval = setInterval(async () => {
-      if (isCancelled || !merchantConfig?.id) return;
+      if (isCancelled || !pollMerchantId) return;
       try {
-        const prog = await fetchAgentTurnProgress(String(merchantConfig.id), turnId);
+        const prog = await fetchAgentTurnProgress(pollMerchantId, turnId);
         if (isCancelled) return;
         if (Array.isArray(prog?.steps) && prog.steps.length > 0) {
           setLiveAgentSteps(prog.steps);
@@ -597,6 +706,7 @@ export default function BiblioAssistantScreen() {
         // Non-fatal progress polling error
       }
     }, 320);
+    activePollIntervalRef.current = pollInterval;
 
     let didReceiveReply = false;
     try {
@@ -610,8 +720,9 @@ export default function BiblioAssistantScreen() {
       if (response?.reply) {
         didReceiveReply = true;
         const fullReply = String(response.reply);
-        // Set commit callback so the typewriter finishes at natural speed + 900ms read pause BEFORE swapping cleanly to the persisted message
+        // Set commit callback so the typewriter finishes cleanly BEFORE swapping to the persisted reply
         finalizeCallbackRef.current = () => {
+          activeTurnIdRef.current = null;
           setLiveAgentSteps([]);
           setOptimisticMessages((prev) => prev.filter((m) => m.id !== tempId));
         };
@@ -648,6 +759,7 @@ export default function BiblioAssistantScreen() {
     } catch (err: any) {
       console.error('Failed to send assistant message:', err);
       finalizeCallbackRef.current = null;
+      activeTurnIdRef.current = null;
       setStreamingDraftText('');
       setTypedDraftText('');
       setIsHoldingFinalReveal(false);
@@ -656,9 +768,14 @@ export default function BiblioAssistantScreen() {
       Alert.alert('Message Failed', err?.message || 'Could not communicate with Biblio Assistant.');
     } finally {
       isCancelled = true;
+      isSendingRef.current = false;
       clearInterval(pollInterval);
+      if (activePollIntervalRef.current === pollInterval) {
+        activePollIntervalRef.current = null;
+      }
       setIsAgentProcessing(false);
       if (!didReceiveReply && !finalizeCallbackRef.current) {
+        activeTurnIdRef.current = null;
         setLiveAgentSteps([]);
         setOptimisticMessages((prev) => prev.filter((m) => m.id !== tempId));
       }
@@ -1677,7 +1794,14 @@ export default function BiblioAssistantScreen() {
         <FlatList
           ref={flatListRef}
           data={filteredMessages}
-          keyExtractor={(item, index) => item?.id || `msg_${index}`}
+          keyExtractor={(item, index) => {
+            const tid = (item as any)?.metadata?.turnId;
+            if (typeof tid === 'string' && tid) {
+              const role = item.sender_role === 'assistant' ? 'agent' : item.sender_role;
+              return `${role}_${tid}`;
+            }
+            return item?.id || `msg_${index}`;
+          }}
           contentContainerStyle={{ padding: 16, paddingBottom: 28, flexGrow: 1, justifyContent: 'flex-end' }}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
@@ -2019,16 +2143,18 @@ export default function BiblioAssistantScreen() {
                         }}
                         className="text-[10px]"
                       >
-                        {(() => {
-                          try {
-                            return new Date(item.created_at).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            });
-                          } catch {
-                            return 'Now';
-                          }
-                        })()}
+                        {(item as any)?.metadata?.optimistic
+                          ? 'Sending...'
+                          : (() => {
+                              try {
+                                return new Date(item.created_at).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                });
+                              } catch {
+                                return 'Now';
+                              }
+                            })()}
                       </Text>
                     </View>
                   </View>

@@ -371,6 +371,7 @@ ${hasLinkedBank
 6. Be concise, direct, and actionable. Zero generic AI filler, no robotic declarations, no corporate fluff.`;
 
   // 2b. Load central shared long-term memory across ALL chat sessions + recent turns in THIS session
+  const turnId = options?.turnId || `turn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const sessionId = options?.sessionId || null;
   await ensureSessionsAndMemorySchema();
   const [sharedMemories, sessionHistoryRows] = await Promise.all([
@@ -399,22 +400,36 @@ ${hasLinkedBank
         .join('\n')}`
     : '';
 
-  // Log inbound turn to transcript table
-  await sql`
-    INSERT INTO merchant_agent_transcripts (merchant_id, session_id, channel, sender_role, content, metadata)
-    VALUES (${merchantId}, ${sessionId}, ${channel}, 'vendor', ${textToProcess}, ${JSON.stringify({ phone: merchantPhone })}::jsonb)
-  `.catch(e => logger.warn("[BiblioAgent] Transcript insert failed", e));
+  // Idempotent inbound transcript insert keyed by turnId (prevents duplicate user bubbles on retries/double-taps)
+  const existingVendorTurn = options?.turnId
+    ? await sql<{ id: string }[]>`
+        SELECT id FROM merchant_agent_transcripts
+        WHERE merchant_id = ${merchantId}
+          AND sender_role = 'vendor'
+          AND metadata->>'turnId' = ${turnId}
+        LIMIT 1
+      `.catch(() => [])
+    : [];
 
-  if (sessionId) {
-    const snippet = userTextClean.replace(/\s+/g, ' ').slice(0, 48);
+  if (existingVendorTurn.length === 0) {
     await sql`
-      UPDATE merchant_agent_sessions
-      SET title = CASE WHEN title IN ('New Chat', 'Untitled') AND ${snippet.length > 0} THEN ${snippet} ELSE title END,
-          message_count = message_count + 1,
-          last_message_at = NOW(),
-          updated_at = NOW()
-      WHERE id = ${sessionId}::uuid AND merchant_id = ${merchantId}::uuid
-    `.catch(() => {});
+      INSERT INTO merchant_agent_transcripts (merchant_id, session_id, channel, sender_role, content, metadata)
+      VALUES (${merchantId}, ${sessionId}, ${channel}, 'vendor', ${textToProcess}, ${JSON.stringify({ phone: merchantPhone, turnId, sessionId })}::jsonb)
+    `.catch(e => logger.warn("[BiblioAgent] Transcript insert failed", e));
+
+    if (sessionId) {
+      const snippet = userTextClean.replace(/\s+/g, ' ').slice(0, 48);
+      await sql`
+        UPDATE merchant_agent_sessions
+        SET title = CASE WHEN title IN ('New Chat', 'Untitled') AND ${snippet.length > 0} THEN ${snippet} ELSE title END,
+            message_count = message_count + 1,
+            last_message_at = NOW(),
+            updated_at = NOW()
+        WHERE id = ${sessionId}::uuid AND merchant_id = ${merchantId}::uuid
+      `.catch(() => {});
+    }
+  } else {
+    logger.info("[BiblioAgent] Duplicate turnId detected for vendor transcript insert; skipping insert", { merchantId, turnId });
   }
 
   // --- STEP 1: ROUTER AGENT ---
@@ -446,7 +461,6 @@ ADDRESSING & IDENTITY RULES:
 5. ONLY call one of the route_to_* tools or direct_reply. NEVER call leaf action tools (such as set_settlement_account or update_store_hours) from this router. If the vendor is just saying hello or asking a general question already answered in context, use direct_reply. Otherwise, select exactly ONE routing tool.`;
 
   let finalReplyText = "";
-  const turnId = options?.turnId || `turn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const liveSteps: BiblioStepProgress[] = [];
   const modelChain = getBiblioModelChain();
 
