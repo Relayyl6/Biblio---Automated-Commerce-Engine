@@ -327,7 +327,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
   const accentLabel = ACCENT_OPTIONS.find((a) => a.id === draft.overlayAccent)?.label || 'Cobalt';
 
   return (
-    <Animated.View layout={LinearTransition.springify().damping(18)} className="gap-5 pb-6">
+    <Animated.View layout={LinearTransition.duration(180)} className="gap-5 pb-6">
       {/* ── 1. Compact Segmented Live Preview (clean, breathing room, zero visual clutter) ── */}
       <View className="gap-3">
         <View

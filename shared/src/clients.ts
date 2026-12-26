@@ -67,10 +67,11 @@ export function isRedisQuotaExceeded(): boolean {
 }
 
 export const redis = new Redis(redisUrl, {
-  maxRetriesPerRequest: 2,
+  maxRetriesPerRequest: 1,
   enableReadyCheck: false,
   keepAlive: 10000,
-  connectTimeout: 10000,
+  connectTimeout: 5000,
+  commandTimeout: 3000, // Never let hung/quota-backed-off Redis commands stall HTTP requests for 5m
   lazyConnect: false,
   retryStrategy(times) {
     // When Upstash Free Tier quota is exhausted, back off hard so retries don't burn requests

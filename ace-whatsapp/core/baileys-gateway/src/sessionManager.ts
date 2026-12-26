@@ -55,6 +55,7 @@ const MAX_SESSIONS_PER_WORKER = Number(process.env.BAILEYS_MAX_SESSIONS_PER_WORK
 const heartbeatTimers = new Map<string, NodeJS.Timeout>();
 
 async function acquireSessionLease(vendorId: string): Promise<boolean> {
+  if (isRedisQuotaExceeded()) return true;
   const leaseKey = `lease:wa_session:${vendorId}`;
   try {
     const acquired = await redis.set(leaseKey, WORKER_ID, "EX", SESSION_LEASE_TTL_SEC, "NX");
@@ -84,8 +85,7 @@ function startSessionHeartbeat(vendorId: string, merchantId?: string) {
       state: sessions.has(vendorId) ? "connected" : "reconnecting",
       ts: Date.now(),
     });
-    const shouldWriteRedis = !Boolean((await import("@ace/shared/clients.js")).isRedisQuotaExceeded?.());
-    if (shouldWriteRedis) {
+    if (!isRedisQuotaExceeded()) {
       await redis.set(leaseKey, WORKER_ID, "EX", SESSION_LEASE_TTL_SEC).catch(() => {});
       await redis.set(hbKey, payload, "EX", HEARTBEAT_TTL_SEC).catch(() => {});
     }
@@ -115,7 +115,7 @@ import { formatWelcomeMessage } from "@ace/shared/channels/channelAdapter.js";
 export { formatWelcomeMessage };
 import { Boom } from "@hapi/boom";
 import P from "pino";
-import { redis, sql } from "@ace/shared/clients";
+import { redis, sql, isRedisQuotaExceeded } from "@ace/shared/clients";
 import { classifyAndRoute } from "./messageClassifier.js";
 
 const logger = P({ level: "info" });
@@ -232,22 +232,24 @@ function scheduleReconnect(vendorId: string, delayMs: number, isPairing = false)
 // ─── Dual-Tier Redis + PostgreSQL Durable Auth State ─────────────────────────
 
 async function loadCredsFromRedis(vendorId: string): Promise<AuthenticationCreds | undefined> {
-  // 1. Try Redis fast cache first (supports encrypted + legacy plaintext migration)
-  try {
-    const raw = await redis.get(`baileys:creds:${vendorId}`);
-    if (raw) {
-      try {
-        const plain = decryptTenantSecret(vendorId, raw);
-        const parsed = JSON.parse(plain, BufferJSON.reviver) as AuthenticationCreds;
-        if (parsed && parsed.noiseKey) {
-          return parsed;
+  // 1. Try Redis fast cache first (skip immediately when Upstash quota is exhausted)
+  if (!isRedisQuotaExceeded()) {
+    try {
+      const raw = await redis.get(`baileys:creds:${vendorId}`);
+      if (raw) {
+        try {
+          const plain = decryptTenantSecret(vendorId, raw);
+          const parsed = JSON.parse(plain, BufferJSON.reviver) as AuthenticationCreds;
+          if (parsed && parsed.noiseKey) {
+            return parsed;
+          }
+        } catch {
+          // Corrupted in Redis, fall through to PostgreSQL
         }
-      } catch {
-        // Corrupted in Redis, fall through to PostgreSQL
       }
+    } catch (err) {
+      logger.warn({ err, vendorId }, "[SessionManager] Redis read failed, falling back to PostgreSQL");
     }
-  } catch (err) {
-    logger.warn({ err, vendorId }, "[SessionManager] Redis read failed, falling back to PostgreSQL");
   }
 
   // 2. Fallback to durable PostgreSQL storage
@@ -260,11 +262,13 @@ async function loadCredsFromRedis(vendorId: string): Promise<AuthenticationCreds
       const parsed = JSON.parse(plain, BufferJSON.reviver) as AuthenticationCreds;
       if (parsed && parsed.noiseKey) {
         const encrypted = encryptTenantSecret(vendorId, plain);
-        await redis.setex(
-          `baileys:creds:${vendorId}`,
-          60 * 60 * 24 * 30,
-          encrypted
-        ).catch(() => {});
+        if (!isRedisQuotaExceeded()) {
+          await redis.setex(
+            `baileys:creds:${vendorId}`,
+            60 * 60 * 24 * 30,
+            encrypted
+          ).catch(() => {});
+        }
         logger.info({ vendorId }, "[SessionManager] Successfully re-hydrated WhatsApp creds from PostgreSQL");
         return parsed;
       }
@@ -281,11 +285,13 @@ async function saveCredsToRedis(vendorId: string, creds: AuthenticationCreds): P
     const serialized = JSON.stringify(creds, BufferJSON.replacer);
     const encrypted = encryptTenantSecret(vendorId, serialized);
 
-    await redis.setex(
-      `baileys:creds:${vendorId}`,
-      60 * 60 * 24 * 30,
-      encrypted
-    ).catch(err => logger.warn({ err, vendorId }, "[SessionManager] Redis creds write failed"));
+    if (!isRedisQuotaExceeded()) {
+      await redis.setex(
+        `baileys:creds:${vendorId}`,
+        60 * 60 * 24 * 30,
+        encrypted
+      ).catch(err => logger.warn({ err, vendorId }, "[SessionManager] Redis creds write failed"));
+    }
 
     await sql`
       UPDATE vendors
@@ -301,8 +307,10 @@ function buildKeyStore(vendorId: string) {
       const results: Record<string, unknown> = {};
       const missingIds: string[] = [];
 
-      // 1. Batch fetch from Redis using a pipeline
-      try {
+      // 1. Batch fetch from Redis using a pipeline (skip immediately when quota is exhausted)
+      if (isRedisQuotaExceeded()) {
+        missingIds.push(...ids);
+      } else try {
         const pipe = redis.pipeline();
         for (const id of ids) {
           pipe.get(`baileys:keys:${vendorId}:${type}:${id}`);
@@ -341,12 +349,14 @@ function buildKeyStore(vendorId: string) {
               const val = JSON.parse(row.key_data, BufferJSON.reviver);
               if (val !== null && val !== undefined) {
                 results[row.key_id] = val;
-                // Re-hydrate Redis cache
-                redis.setex(
-                  `baileys:keys:${vendorId}:${type}:${row.key_id}`,
-                  60 * 60 * 24 * 30,
-                  row.key_data
-                ).catch(() => {});
+                // Re-hydrate Redis cache when quota allows
+                if (!isRedisQuotaExceeded()) {
+                  redis.setex(
+                    `baileys:keys:${vendorId}:${type}:${row.key_id}`,
+                    60 * 60 * 24 * 30,
+                    row.key_data
+                  ).catch(() => {});
+                }
               }
             } catch {}
           }
@@ -360,8 +370,8 @@ function buildKeyStore(vendorId: string) {
 
     async set(data: Record<string, Record<string, unknown>>): Promise<void> {
       return serializeVendorWrite(vendorId, async () => {
-        // 1. Write to Redis
-        try {
+        // 1. Write to Redis (skip when quota is exhausted)
+        if (!isRedisQuotaExceeded()) try {
           const pipe = redis.pipeline();
           for (const [type, entries] of Object.entries(data)) {
             for (const [id, value] of Object.entries(entries)) {
@@ -1137,11 +1147,14 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
     merchantToVendor.delete(vendor.merchant_id);
   }
 
-  await redis.del(`baileys:creds:${effectiveVendorId}`).catch(() => {});
-  await redis.del(`baileys:last_error:${effectiveVendorId}`).catch(() => {});
-  const keys = await redis.keys(`baileys:keys:${effectiveVendorId}:*`).catch(() => []);
-  if (keys.length > 0) {
-    await redis.del(...keys).catch(() => {});
+  if (!isRedisQuotaExceeded()) {
+    await Promise.allSettled([
+      redis.del(`baileys:creds:${effectiveVendorId}`),
+      redis.del(`baileys:last_error:${effectiveVendorId}`),
+      redis.keys(`baileys:keys:${effectiveVendorId}:*`).then((keys) =>
+        keys.length > 0 ? redis.del(...keys) : undefined
+      ),
+    ]);
   }
 
   pairingActiveUntil.set(effectiveVendorId, Date.now() + 120_000);
@@ -1226,10 +1239,15 @@ export async function disconnectVendorSession(idOrMerchantId: string): Promise<v
     merchantToVendor.delete(vendor.merchant_id);
   }
 
-  await redis.del(`baileys:creds:${vendorId}`).catch(() => {});
-  await redis.del(`baileys:last_error:${vendorId}`).catch(() => {});
-  const keys = await redis.keys(`baileys:keys:${vendorId}:*`).catch(() => []);
-  if (keys.length > 0) await redis.del(...keys).catch(() => {});
+  if (!isRedisQuotaExceeded()) {
+    await Promise.allSettled([
+      redis.del(`baileys:creds:${vendorId}`),
+      redis.del(`baileys:last_error:${vendorId}`),
+      redis.keys(`baileys:keys:${vendorId}:*`).then((keys) =>
+        keys.length > 0 ? redis.del(...keys) : undefined
+      ),
+    ]);
+  }
 
   await sql`DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vendorId}::uuid`.catch(() => {});
   await sql`
@@ -1256,7 +1274,7 @@ export async function getSessionStatus(vendorId: string) {
   const active = sessions.has(vendorId);
   const isPairing = (pairingActiveUntil.get(vendorId) ?? 0) > Date.now();
   let lastError = lastSessionError.get(vendorId);
-  if (!lastError) {
+  if (!lastError && !isRedisQuotaExceeded()) {
     lastError = (await redis.get(`baileys:last_error:${vendorId}`).catch(() => null)) ?? undefined;
   }
   const rows = await sql<{ session_status: string; last_error: string | null }[]>`

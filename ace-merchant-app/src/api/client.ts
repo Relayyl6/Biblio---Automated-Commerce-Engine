@@ -612,7 +612,7 @@ export const usePairWhatsApp = () => {
   const merchantId = useAuthStore((state) => state.merchantId);
   return useMutation({
     mutationFn: async (phoneNumber: string) => {
-      const res = await api.post('/pair', { phoneNumber, merchantId });
+      const res = await api.post('/pair', { phoneNumber, merchantId }, { timeout: 35000 });
       return res.data;
     }
   });

@@ -10,7 +10,7 @@ import {
   HelpCircle,
   X,
 } from 'lucide-react-native';
-import Animated, { FadeIn, FadeOut, ZoomIn, ZoomOut } from 'react-native-reanimated';
+import Animated, { FadeIn, FadeOut, Easing } from 'react-native-reanimated';
 import { safeHaptics } from '../utils/sanitizers';
 import { colors, shadows } from '../../theme';
 
@@ -229,8 +229,8 @@ export function CustomAlertModal({
         )}
 
         <Animated.View
-          entering={ZoomIn.duration(220).springify().damping(18)}
-          exiting={ZoomOut.duration(160)}
+          entering={FadeIn.duration(140).easing(Easing.out(Easing.cubic))}
+          exiting={FadeOut.duration(100)}
           style={{
             backgroundColor: c.surface,
             borderColor: c.border,

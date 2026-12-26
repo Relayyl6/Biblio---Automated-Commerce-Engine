@@ -174,7 +174,10 @@ export function ChannelConnectionsList({ initialOpenPairing = false, compact = f
         queryClient.invalidateQueries({ queryKey: ['vendorStatus', merchantId] });
       }
     } catch (e: any) {
-      alert.error('Pairing Error', e?.message || 'Could not start WhatsApp device pairing.');
+      alert.error(
+        'Pairing Error',
+        e?.response?.data?.error || e?.message || 'Could not start WhatsApp device pairing.',
+      );
     }
   };
 

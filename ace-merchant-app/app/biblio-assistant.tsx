@@ -1831,7 +1831,7 @@ export default function BiblioAssistantScreen() {
                 )}
                 {typedDraftText ? (
                   <Animated.View
-                    entering={FadeInDown.duration(220).springify().damping(18)}
+                    entering={FadeInDown.duration(180)}
                     className="flex-row justify-start items-start"
                   >
                     <View
@@ -1889,8 +1889,8 @@ export default function BiblioAssistantScreen() {
 
             return (
               <Animated.View
-                entering={FadeInDown.duration(220).springify().damping(18)}
-                layout={LinearTransition.springify().damping(20)}
+                entering={FadeInDown.duration(180)}
+                layout={LinearTransition.duration(160)}
                 className={`mb-3.5 flex-row ${isAgent ? 'justify-start' : 'justify-end'}`}
               >
                 {/* Message Bubble Container (clean background differentiation — no repetitive avatar logo) */}
