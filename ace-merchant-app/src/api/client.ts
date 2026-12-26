@@ -526,21 +526,99 @@ export const useChatDetails = (customerId: string) => {
 
 export const useTakeoverChat = () => {
   const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (customerId: string) => {
-      const res = await api.post(`/merchants/${encodeURIComponent(merchantId || '')}/chats/${encodeURIComponent(customerId)}/takeover`);
+      const res = await api.post(
+        `/merchants/${encodeURIComponent(merchantId || '')}/chats/${encodeURIComponent(customerId)}/takeover`,
+        {},
+      );
       return res.data;
-    }
+    },
+    onSuccess: (_data, customerId) => {
+      queryClient.invalidateQueries({ queryKey: ['chat', merchantId, customerId] });
+      queryClient.invalidateQueries({ queryKey: ['chats', merchantId] });
+    },
   });
 };
 
 export const useReleaseTakeoverChat = () => {
   const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (customerId: string) => {
-      const res = await api.post(`/merchants/${encodeURIComponent(merchantId || '')}/chats/${encodeURIComponent(customerId)}/release-takeover`);
+      const res = await api.post(
+        `/merchants/${encodeURIComponent(merchantId || '')}/chats/${encodeURIComponent(customerId)}/release-takeover`,
+        {},
+      );
       return res.data;
-    }
+    },
+    onSuccess: (_data, customerId) => {
+      queryClient.invalidateQueries({ queryKey: ['chat', merchantId, customerId] });
+      queryClient.invalidateQueries({ queryKey: ['chats', merchantId] });
+    },
+  });
+};
+
+export const useUpdateChatMeta = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      customerId,
+      pinned,
+      muted,
+      archived,
+      customLabel,
+      read,
+    }: {
+      customerId: string;
+      pinned?: boolean;
+      muted?: boolean;
+      archived?: boolean;
+      customLabel?: string | null;
+      read?: boolean;
+    }) => {
+      const res = await api.patch(
+        `/merchants/${encodeURIComponent(merchantId || '')}/chats/${encodeURIComponent(customerId)}/meta`,
+        { pinned, muted, archived, customLabel, read },
+      );
+      return res.data;
+    },
+    onSuccess: (_data, vars) => {
+      queryClient.invalidateQueries({ queryKey: ['chats', merchantId] });
+      queryClient.invalidateQueries({ queryKey: ['chat', merchantId, vars.customerId] });
+    },
+  });
+};
+
+export const useDraftChatReply = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  return useMutation({
+    mutationFn: async ({ customerId, tone }: { customerId: string; tone?: 'friendly' | 'firm' | 'closing' | 'pidgin' }) => {
+      const res = await api.post(
+        `/merchants/${encodeURIComponent(merchantId || '')}/chats/${encodeURIComponent(customerId)}/ai-draft`,
+        { tone: tone || 'friendly' },
+      );
+      return res.data as { ok: boolean; draft: string; engine?: string };
+    },
+  });
+};
+
+export const useAddChatNote = () => {
+  const merchantId = useAuthStore((state) => state.merchantId);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ customerId, note }: { customerId: string; note: string }) => {
+      const res = await api.post(
+        `/merchants/${encodeURIComponent(merchantId || '')}/chats/${encodeURIComponent(customerId)}/notes`,
+        { note },
+      );
+      return res.data;
+    },
+    onSuccess: (_data, vars) => {
+      queryClient.invalidateQueries({ queryKey: ['chat', merchantId, vars.customerId] });
+    },
   });
 };
 

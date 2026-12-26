@@ -642,12 +642,14 @@ app.get("/merchants/:id/chats", async (req, reply) => {
           content, 
           created_at,
           metadata,
+          COUNT(*) OVER(PARTITION BY customer_id)::int AS message_count,
           ROW_NUMBER() OVER(PARTITION BY customer_id ORDER BY created_at DESC) as rn
         FROM conversation_messages
         WHERE merchant_id = ${id}::uuid
       )
       SELECT
         rm.*,
+        COALESCE(co.hands_off, false) AS is_hands_off,
         (
           SELECT COALESCE(cm.metadata->>'pushName', cm.metadata->>'customerName')
           FROM conversation_messages cm
@@ -658,16 +660,27 @@ app.get("/merchants/:id/chats", async (req, reply) => {
           LIMIT 1
         ) AS meta_customer_name
       FROM RankedMessages rm
+      LEFT JOIN chat_overrides co
+        ON co.merchant_id = ${id}::uuid AND co.chat_id = rm.customer_id
       WHERE rm.rn = 1
       ORDER BY rm.created_at DESC
-      LIMIT 20
+      LIMIT 50
     `;
+    const metaHash = await redis.hgetall(`chat_meta:${id}`).catch(() => ({} as Record<string, string>));
     
     const chats = rows.map((r: any, i: number) => {
       const isAI = r.source === 'ai' || r.source === 'system';
+      const isHuman = r.source === 'human' || r.source === 'human_operator';
       const metadata = (r.metadata as any) || {};
-      const candidateName = metadata.customerName || metadata.pushName || r.meta_customer_name || null;
+      let chatMeta: any = {};
+      if (metaHash && metaHash[r.customer_id]) {
+        try { chatMeta = JSON.parse(metaHash[r.customer_id]); } catch {}
+      }
+      const candidateName = chatMeta.customLabel || metadata.customerName || metadata.pushName || r.meta_customer_name || null;
       const friendly = formatFriendlyCustomerLabel(r.customer_id, candidateName);
+      const lastReadMs = Number(chatMeta.lastReadMs || 0);
+      const msgMs = new Date(r.created_at).getTime() || 0;
+      const unread = (!isAI && !isHuman && msgMs > lastReadMs) ? 1 : 0;
       
       return {
         id: r.customer_id + '_' + i,
@@ -675,14 +688,26 @@ app.get("/merchants/:id/chats", async (req, reply) => {
         name: friendly.name,
         phone: friendly.phone || null,
         message: r.content || 'Active negotiation session...',
+        lastSender: isAI ? 'ai' : isHuman ? 'human' : 'customer',
+        messageCount: Number(r.message_count || 1),
+        timestamp: msgMs,
         time: new Date(r.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}),
         isAI,
+        isHumanOverride: Boolean(r.is_hands_off),
+        pinned: Boolean(chatMeta.pinned),
+        muted: Boolean(chatMeta.muted),
+        archived: Boolean(chatMeta.archived),
+        customLabel: chatMeta.customLabel || null,
         confidence: metadata.confidence ? Number(metadata.confidence) : null,
-        unread: isAI ? 0 : 1,
+        unread,
         sentiment: metadata.sentiment || '😐',
         summary: metadata.summary || r.content?.substring(0, 50) || 'Ongoing chat',
         trend: metadata.trend || '📈'
       };
+    });
+    chats.sort((a: any, b: any) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return (b.timestamp || 0) - (a.timestamp || 0);
     });
     return reply.send(chats);
   } catch (err: any) {
@@ -3826,28 +3851,43 @@ app.get('/merchants/:id/search', async (req, reply) => {
 app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
   
-  // 1. Check if human override or 5-min vendor typing/reply takeover is active in redis
+  // 1. Check if human override or 5-min vendor typing/reply takeover is active
   let isHumanOverride = false;
   let vendorChatActive = false;
   let vendorTakeoverRemainingSec = 0;
   let aiDraftMessage = "";
   let isAiComposing = false;
+  let chatMeta: any = {};
+  let customerNotes: Array<{ note: string; createdAt: string | null }> = [];
   try {
     const overrideKey = `human_override:${id}:${customerId}`;
     const chatPresenceKey = `presence:vendor:${id}:chat:${customerId}`;
     const globalPresenceKey = `presence:vendor:${id}:global`;
     const draftKey = `biblio:chat_draft:${id}:${customerId}`;
-    const [overrideVal, chatPresenceVal, chatTtl, globalVal, globalTtl, draftVal] = await Promise.all([
+    const [overrideVal, chatPresenceVal, chatTtl, globalVal, globalTtl, draftVal, dbOverrideRows, rawMeta, rawNotes] = await Promise.all([
       redis.get(overrideKey).catch(() => null),
       redis.get(chatPresenceKey).catch(() => null),
       redis.ttl(chatPresenceKey).catch(() => 0),
       redis.get(globalPresenceKey).catch(() => null),
       redis.ttl(globalPresenceKey).catch(() => 0),
       redis.get(draftKey).catch(() => null),
+      sql<{ hands_off: boolean }[]>`
+        SELECT hands_off FROM chat_overrides
+        WHERE merchant_id = ${id}::uuid AND chat_id = ${customerId}
+        LIMIT 1
+      `.catch(() => []),
+      redis.hget(`chat_meta:${id}`, customerId).catch(() => null),
+      redis.lrange(`customer_notes:${id}:${customerId}`, -10, -1).catch(() => []),
     ]);
-    isHumanOverride = !!overrideVal || !!chatPresenceVal || globalVal === "active";
+    const dbHandsOff = Boolean(dbOverrideRows[0]?.hands_off);
+    isHumanOverride = !!overrideVal || !!chatPresenceVal || globalVal === "active" || dbHandsOff;
     vendorChatActive = !!chatPresenceVal || globalVal === "active";
     vendorTakeoverRemainingSec = Math.max(0, chatTtl > 0 ? chatTtl : 0, globalTtl > 0 ? globalTtl : 0);
+    let chatMeta: any = {};
+    if (rawMeta) { try { chatMeta = JSON.parse(rawMeta); } catch {} }
+    const customerNotes = (Array.isArray(rawNotes) ? rawNotes : []).map((n: string) => {
+      try { return JSON.parse(n); } catch { return { note: n, createdAt: null }; }
+    }).reverse();
     if (draftVal && !vendorChatActive) {
       aiDraftMessage = draftVal;
       isAiComposing = true;
@@ -3872,7 +3912,7 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
       .find((v: any) => typeof v === 'string' && v.trim());
     const friendly = formatFriendlyCustomerLabel(
       customerId,
-      latestMetaName || null
+      chatMeta.customLabel || latestMetaName || null
     );
     
     const mappedMessages = rows.map((r: any) => ({
@@ -3886,6 +3926,11 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
       customerId,
       customerName: friendly.name,
       customerPhone: friendly.phone || null,
+      pinned: Boolean(chatMeta.pinned),
+      muted: Boolean(chatMeta.muted),
+      archived: Boolean(chatMeta.archived),
+      customLabel: chatMeta.customLabel || null,
+      notes: customerNotes,
       isHumanOverride,
       vendorChatActive,
       vendorTakeoverRemainingSec,
@@ -3917,10 +3962,101 @@ app.post("/merchants/:id/chats/:customerId/takeover", async (req, reply) => {
       ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = true, updated_at = NOW()
     `.catch(() => {});
     app.log.info(`[merchant-api] Human took over chat for merchant ${id} customer ${customerId}. Lock set for 1h.`);
-    return reply.send({ ok: true, message: "Human override active." });
+    return reply.send({ ok: true, isHumanOverride: true, message: "Human override active." });
   } catch (e: any) {
     app.log.error({ err: e, customerId }, "[merchant-api] Failed to persist human_override");
     return reply.status(500).send({ ok: false, error: "Failed to set human override" });
+  }
+});
+
+// Chat metadata (pin, mute, archive, custom label / rename, mark read)
+app.patch("/merchants/:id/chats/:customerId/meta", async (req, reply) => {
+  const { id, customerId } = req.params as { id: string; customerId: string };
+  const body = (req.body || {}) as {
+    pinned?: boolean;
+    muted?: boolean;
+    archived?: boolean;
+    customLabel?: string | null;
+    read?: boolean;
+  };
+  try {
+    const rawExisting = await redis.hget(`chat_meta:${id}`, customerId).catch(() => null);
+    let existing: Record<string, any> = {};
+    if (rawExisting) {
+      try { existing = JSON.parse(rawExisting); } catch {}
+    }
+    const next: Record<string, any> = {
+      ...existing,
+      ...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
+      ...(typeof body.muted === "boolean" ? { muted: body.muted } : {}),
+      ...(typeof body.archived === "boolean" ? { archived: body.archived } : {}),
+      ...(body.customLabel !== undefined
+        ? { customLabel: typeof body.customLabel === "string" && body.customLabel.trim() ? body.customLabel.trim().slice(0, 60) : null }
+        : {}),
+      ...(body.read ? { lastReadMs: Date.now() } : {}),
+    };
+    await redis.hset(`chat_meta:${id}`, customerId, JSON.stringify(next)).catch(() => {});
+    return reply.send({ ok: true, meta: next });
+  } catch (err: any) {
+    app.log.error({ err, customerId }, "[merchant-api] Failed to update chat meta");
+    return reply.status(500).send({ ok: false, error: "Failed to update chat settings" });
+  }
+});
+
+// Private merchant notes on a chat thread
+app.post("/merchants/:id/chats/:customerId/notes", async (req, reply) => {
+  const { id, customerId } = req.params as { id: string; customerId: string };
+  const body = (req.body || {}) as { note?: string };
+  const note = String(body.note || "").trim();
+  if (!note) return reply.code(400).send({ ok: false, error: "Note text is required" });
+  const entry = { note: note.slice(0, 500), createdAt: new Date().toISOString() };
+  await redis.rpush(`customer_notes:${id}:${customerId}`, JSON.stringify(entry)).catch(() => {});
+  return reply.send({ ok: true, entry });
+});
+
+// AI-suggested floor-safe reply draft for the merchant to edit before sending
+app.post("/merchants/:id/chats/:customerId/ai-draft", async (req, reply) => {
+  const { id, customerId } = req.params as { id: string; customerId: string };
+  const body = (req.body || {}) as { tone?: "friendly" | "firm" | "closing" | "pidgin" };
+  const tone = body.tone || "friendly";
+  try {
+    const [recentMsgs, merchantRows] = await Promise.all([
+      sql<{ source: string; content: string }[]>`
+        SELECT source, content FROM conversation_messages
+        WHERE merchant_id = ${id}::uuid AND customer_id = ${customerId}
+        ORDER BY created_at DESC LIMIT 8
+      `.catch(() => []),
+      sql<{ name: string; delivery_notes: string | null }[]>`
+        SELECT name, delivery_notes FROM merchants WHERE id = ${id}::uuid LIMIT 1
+      `.catch(() => []),
+    ]);
+    const history = [...recentMsgs].reverse().map((m) => `${m.source === 'customer' ? 'Buyer' : 'Store'}: ${m.content}`).join('\n');
+    const storeName = merchantRows[0]?.name || 'our store';
+    const toneGuide =
+      tone === 'pidgin'
+        ? 'Write in warm, respectful Nigerian Pidgin.'
+        : tone === 'firm'
+        ? 'Be polite, concise, and firm on pricing/policy.'
+        : tone === 'closing'
+        ? 'Move smoothly toward closing the order and confirming delivery/payment.'
+        : 'Be warm, helpful, and concise.';
+    const { generateStructuredObject } = await import("../../../../shared/ai-sdk/structured.js");
+    const res = await generateStructuredObject({
+      schema: z.object({ draft: z.string() }),
+      system: `You draft a single short WhatsApp reply for ${storeName}. ${toneGuide} Plain text only, no quotes, no markdown bold, max 2 sentences.`,
+      prompt: history || 'Buyer just reached out. Send a warm greeting asking how we can help.',
+    });
+    const draft = String(res.object?.draft || '').trim();
+    return reply.send({ ok: true, draft });
+  } catch (err: any) {
+    app.log.warn({ err: err?.message, customerId }, "[merchant-api] AI draft fallback");
+    const fallback =
+      tone === 'pidgin'
+        ? 'Good day! Thanks for reaching out. Wetin you dey look for today so I fit help you sharp sharp?'
+        : tone === 'closing'
+        ? 'Thank you for confirming! Please share your delivery address so we can send your payment details right away.'
+        : 'Hi there! Thanks for messaging us — how can I help with your order today?';
+    return reply.send({ ok: true, draft: fallback, fallback: true });
   }
 });
 
