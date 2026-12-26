@@ -2,7 +2,7 @@ import { Redis } from "@upstash/redis";
 import { Ratelimit } from "@upstash/ratelimit";
 
 /**
- * Upstash Serverless Redis client (`Biblio` instance: c88a37c5-5e45-44a8-b495-5c633f2f9ce2).
+ * Upstash Serverless Redis client (`Biblio` instance: 3ac875bc-2d58-4aff-b57b-55a31c0cc2af).
  * Reads `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` directly from environment.
  */
 export const upstashRedis = Redis.fromEnv();
