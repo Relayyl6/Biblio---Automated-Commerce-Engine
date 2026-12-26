@@ -648,8 +648,6 @@ app.get("/merchants/:id/chats", async (req, reply) => {
       )
       SELECT
         rm.*,
-        c.name AS db_customer_name,
-        c.phone AS db_customer_phone,
         (
           SELECT COALESCE(cm.metadata->>'pushName', cm.metadata->>'customerName')
           FROM conversation_messages cm
@@ -660,8 +658,6 @@ app.get("/merchants/:id/chats", async (req, reply) => {
           LIMIT 1
         ) AS meta_customer_name
       FROM RankedMessages rm
-      LEFT JOIN customers c
-        ON (c.phone = rm.customer_id OR c.id::text = rm.customer_id)
       WHERE rm.rn = 1
       ORDER BY rm.created_at DESC
       LIMIT 20
@@ -670,14 +666,14 @@ app.get("/merchants/:id/chats", async (req, reply) => {
     const chats = rows.map((r: any, i: number) => {
       const isAI = r.source === 'ai' || r.source === 'system';
       const metadata = (r.metadata as any) || {};
-      const candidateName = metadata.customerName || metadata.pushName || r.meta_customer_name || r.db_customer_name || null;
+      const candidateName = metadata.customerName || metadata.pushName || r.meta_customer_name || null;
       const friendly = formatFriendlyCustomerLabel(r.customer_id, candidateName);
       
       return {
         id: r.customer_id + '_' + i,
         customerId: r.customer_id,
         name: friendly.name,
-        phone: r.db_customer_phone || friendly.phone || null,
+        phone: friendly.phone || null,
         message: r.content || 'Active negotiation session...',
         time: new Date(r.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}),
         isAI,
@@ -3862,20 +3858,13 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
   
   // 2. Get messages + resolved friendly customer name from DB
   try {
-    const [rows, custRows] = await Promise.all([
-      sql`
-        SELECT id, source, content, metadata, created_at as time
-        FROM conversation_messages
-        WHERE merchant_id = ${id}::uuid AND customer_id = ${customerId}
-        ORDER BY created_at ASC
-        LIMIT 100
-      `,
-      sql<{ name: string | null; phone: string | null }[]>`
-        SELECT name, phone FROM customers
-        WHERE phone = ${customerId} OR id::text = ${customerId}
-        LIMIT 1
-      `.catch(() => []),
-    ]);
+    const rows = await sql`
+      SELECT id, source, content, metadata, created_at as time
+      FROM conversation_messages
+      WHERE merchant_id = ${id}::uuid AND customer_id = ${customerId}
+      ORDER BY created_at ASC
+      LIMIT 100
+    `;
 
     const latestMetaName = [...rows]
       .reverse()
@@ -3883,7 +3872,7 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
       .find((v: any) => typeof v === 'string' && v.trim());
     const friendly = formatFriendlyCustomerLabel(
       customerId,
-      latestMetaName || custRows[0]?.name || null
+      latestMetaName || null
     );
     
     const mappedMessages = rows.map((r: any) => ({
@@ -3896,7 +3885,7 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
     return reply.send({
       customerId,
       customerName: friendly.name,
-      customerPhone: custRows[0]?.phone || friendly.phone || null,
+      customerPhone: friendly.phone || null,
       isHumanOverride,
       vendorChatActive,
       vendorTakeoverRemainingSec,
