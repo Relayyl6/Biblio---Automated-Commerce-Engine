@@ -203,10 +203,16 @@ async function routeToNegotiator(
   ]).catch(err => logger.error("[MessageClassifier] Non-critical audit log failed", err));
 
   
-  // Log customer message to Expo Hub DB
+  // Log customer message to Expo Hub DB with WhatsApp pushName when present
+  const pushName = typeof msg.pushName === "string" && msg.pushName.trim() ? msg.pushName.trim() : undefined;
+  const msgMeta = {
+    ...(pushName ? { pushName, customerName: pushName } : {}),
+    sourceJid: msg.key.remoteJid || undefined,
+    waMessageId: msg.key.id || undefined,
+  };
   sql`
-    INSERT INTO conversation_messages (merchant_id, customer_id, source, content)
-    VALUES (${vendor.merchant_id}, ${fromPhone}, 'customer', ${extractRawText(msg) || '[Media]'})
+    INSERT INTO conversation_messages (merchant_id, customer_id, source, content, metadata)
+    VALUES (${vendor.merchant_id}, ${fromPhone}, 'customer', ${extractRawText(msg) || '[Media]'}, ${JSON.stringify(msgMeta)}::jsonb)
   `.catch(e => logger.error("Log failed", e));
 
   await enqueueInboundMessage(inbound);

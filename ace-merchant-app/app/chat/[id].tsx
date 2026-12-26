@@ -22,7 +22,9 @@ export default function ChatDetailScreen() {
   const { id } = useLocalSearchParams();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const customerId = decodeRouteParam(id);
+  const rawDecodedId = decodeRouteParam(id);
+  // Strip any legacy list-key suffix (e.g. "32830914588708@lid_0") so older deep links still load cleanly
+  const customerId = rawDecodedId.replace(/(@lid)_\d+$/i, '$1');
   const { colorScheme } = useColorScheme();
   const c = colorScheme === 'dark' ? colors.dark : colors.light;
   const alert = useAlert();
@@ -53,8 +55,22 @@ export default function ChatDetailScreen() {
 
   const isHumanOverride = Boolean(chatData?.isHumanOverride || localVendorChatActive);
   const messages: ChatMessage[] = Array.isArray(chatData?.messages) ? chatData.messages : [];
-  const customerName = chatData?.customerName || (customerId ? `Customer ${customerId}` : 'Customer');
-  const customerPhone = chatData?.customerPhone || (customerId && (customerId.startsWith('+') || /^\d+$/.test(customerId)) ? customerId : undefined);
+  const formatFallbackName = (cid: string) => {
+    const clean = String(cid || '').trim();
+    if (!clean) return 'WhatsApp Customer';
+    if (/@lid$/i.test(clean)) {
+      const digits = clean.replace(/@.*/, '').replace(/\D/g, '');
+      return digits.length >= 4 ? `WhatsApp Contact • ${digits.slice(-4)}` : 'WhatsApp Contact';
+    }
+    const digits = clean.replace(/\D/g, '');
+    if (digits.startsWith('234') && digits.length === 13) {
+      return `+234 ${digits.slice(3, 6)} ${digits.slice(6, 9)} ${digits.slice(9)}`;
+    }
+    if (digits.length >= 10 && digits.length <= 15) return `+${digits}`;
+    return 'WhatsApp Customer';
+  };
+  const customerName = chatData?.customerName || formatFallbackName(customerId);
+  const customerPhone = chatData?.customerPhone || (customerId && !/@lid$/i.test(customerId) && (customerId.startsWith('+') || /^\d+$/.test(customerId)) ? customerId : undefined);
   const isAiComposing = !isHumanOverride && Boolean(chatData?.isAiComposing);
   const aiDraftMessage = chatData?.aiDraftMessage || '';
 
@@ -285,6 +301,12 @@ export default function ChatDetailScreen() {
             subtitle="This conversation link didn't include a customer number. Tap below to head back."
             actionLabel="Back to Chats"
             onAction={() => (router.canGoBack() ? router.back() : router.replace('/(tabs)/chats' as any))}
+          />
+        ) : messages.length === 0 && !isAiComposing ? (
+          <EmptyState
+            beanState="allHandled"
+            title="No messages yet"
+            subtitle={`Replies with ${customerName} will show up right here.`}
           />
         ) : (
           <>

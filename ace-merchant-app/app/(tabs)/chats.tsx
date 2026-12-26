@@ -212,7 +212,7 @@ export default function ChatsTabScreen() {
                 <Pressable
                   onPress={() => {
                     safeHaptics.impact();
-                    router.push(`/chat/${encodeURIComponent(chat.id)}` as any);
+                    router.push(`/chat/${encodeURIComponent(chat.customerId || chat.id)}` as any);
                   }}
                   style={{
                     backgroundColor: c.surface,

@@ -598,6 +598,39 @@ app.get("/telemetry/dashboard", async (req, reply) => {
   }
 });
 
+function formatFriendlyCustomerLabel(rawId: string, preferredName?: string | null): { name: string; phone?: string } {
+  const cleanName = typeof preferredName === "string" ? preferredName.trim() : "";
+  const idStr = String(rawId || "").trim();
+  const isLid = /@lid$/i.test(idStr);
+  const digits = idStr.replace(/@.*/, "").replace(/\D/g, "");
+
+  let formattedPhone: string | undefined;
+  if (!isLid && digits.length >= 10 && digits.length <= 15) {
+    if (digits.startsWith("234") && digits.length === 13) {
+      formattedPhone = `+234 ${digits.slice(3, 6)} ${digits.slice(6, 9)} ${digits.slice(9)}`;
+    } else {
+      formattedPhone = `+${digits}`;
+    }
+  }
+
+  const looksLikeRawId =
+    !cleanName ||
+    cleanName === idStr ||
+    /@lid$/i.test(cleanName) ||
+    /^\+?\d{10,}$/.test(cleanName.replace(/\s+/g, ""));
+
+  if (!looksLikeRawId) {
+    return { name: cleanName, phone: formattedPhone };
+  }
+  if (formattedPhone) {
+    return { name: formattedPhone, phone: formattedPhone };
+  }
+  if (isLid && digits.length >= 4) {
+    return { name: `WhatsApp Contact • ${digits.slice(-4)}`, phone: undefined };
+  }
+  return { name: "WhatsApp Customer", phone: formattedPhone };
+}
+
 app.get("/merchants/:id/chats", async (req, reply) => {
   const { id } = req.params as { id: string };
   try {
@@ -613,19 +646,38 @@ app.get("/merchants/:id/chats", async (req, reply) => {
         FROM conversation_messages
         WHERE merchant_id = ${id}::uuid
       )
-      SELECT * FROM RankedMessages WHERE rn = 1
-      ORDER BY created_at DESC
+      SELECT
+        rm.*,
+        c.name AS db_customer_name,
+        c.phone AS db_customer_phone,
+        (
+          SELECT COALESCE(cm.metadata->>'pushName', cm.metadata->>'customerName')
+          FROM conversation_messages cm
+          WHERE cm.merchant_id = ${id}::uuid
+            AND cm.customer_id = rm.customer_id
+            AND (cm.metadata->>'pushName' IS NOT NULL OR cm.metadata->>'customerName' IS NOT NULL)
+          ORDER BY cm.created_at DESC
+          LIMIT 1
+        ) AS meta_customer_name
+      FROM RankedMessages rm
+      LEFT JOIN customers c
+        ON (c.phone = rm.customer_id OR c.id::text = rm.customer_id)
+      WHERE rm.rn = 1
+      ORDER BY rm.created_at DESC
       LIMIT 20
     `;
     
-    const chats = rows.map((r, i) => {
+    const chats = rows.map((r: any, i: number) => {
       const isAI = r.source === 'ai' || r.source === 'system';
       const metadata = (r.metadata as any) || {};
+      const candidateName = metadata.customerName || metadata.pushName || r.meta_customer_name || r.db_customer_name || null;
+      const friendly = formatFriendlyCustomerLabel(r.customer_id, candidateName);
       
       return {
         id: r.customer_id + '_' + i,
         customerId: r.customer_id,
-        name: metadata.customerName || r.customer_id || 'Unknown Customer',
+        name: friendly.name,
+        phone: r.db_customer_phone || friendly.phone || null,
         message: r.content || 'Active negotiation session...',
         time: new Date(r.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}),
         isAI,
@@ -3808,24 +3860,43 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
     // Redis offline/error fallback
   }
   
-  // 2. Get messages from DB
+  // 2. Get messages + resolved friendly customer name from DB
   try {
-    const rows = await sql`
-      SELECT id, source, content, metadata, created_at as time
-      FROM conversation_messages
-      WHERE merchant_id = ${id}::uuid AND customer_id = ${customerId}
-      ORDER BY created_at ASC
-      LIMIT 100
-    `;
+    const [rows, custRows] = await Promise.all([
+      sql`
+        SELECT id, source, content, metadata, created_at as time
+        FROM conversation_messages
+        WHERE merchant_id = ${id}::uuid AND customer_id = ${customerId}
+        ORDER BY created_at ASC
+        LIMIT 100
+      `,
+      sql<{ name: string | null; phone: string | null }[]>`
+        SELECT name, phone FROM customers
+        WHERE phone = ${customerId} OR id::text = ${customerId}
+        LIMIT 1
+      `.catch(() => []),
+    ]);
+
+    const latestMetaName = [...rows]
+      .reverse()
+      .map((r: any) => r?.metadata?.customerName || r?.metadata?.pushName)
+      .find((v: any) => typeof v === 'string' && v.trim());
+    const friendly = formatFriendlyCustomerLabel(
+      customerId,
+      latestMetaName || custRows[0]?.name || null
+    );
     
     const mappedMessages = rows.map((r: any) => ({
       id: r.id,
-      sender: r.source === 'customer' || r.source === 'user' ? 'customer' : (r.source === 'human' || r.source === 'system' ? 'human' : 'ai'),
+      sender: r.source === 'customer' || r.source === 'user' ? 'customer' : (r.source === 'human' || r.source === 'human_operator' || r.source === 'system' ? 'human' : 'ai'),
       text: r.content || (typeof r.metadata?.text === 'string' ? r.metadata.text : '[Message]'),
       time: new Date(r.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     }));
 
     return reply.send({
+      customerId,
+      customerName: friendly.name,
+      customerPhone: custRows[0]?.phone || friendly.phone || null,
       isHumanOverride,
       vendorChatActive,
       vendorTakeoverRemainingSec,
