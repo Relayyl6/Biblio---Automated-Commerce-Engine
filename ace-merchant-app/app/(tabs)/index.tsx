@@ -28,6 +28,7 @@ import {
 import { colors, radius, shadows, typography } from '../../theme';
 import { HomeSkeleton } from '../../src/components/PulsingSkeleton';
 import { StatusPill } from '../../src/components/StatusPill';
+import { ScreenHeader, HeaderIconButton } from '../../src/components/ScreenHeader';
 import {
   BeanMascot,
   BIBLO_SPRITE_STATES,
@@ -264,10 +265,7 @@ export default function CommandCenterScreen() {
 
   return (
     <ScrollView
-      style={{
-        backgroundColor: c.bg,
-        paddingTop: Math.max(insets.top, StatusBar.currentHeight || 0) + 4,
-      }}
+      style={{ backgroundColor: c.bg }}
       className="flex-1"
       contentContainerStyle={{ paddingBottom: 140 }}
       showsVerticalScrollIndicator={false}
@@ -282,50 +280,40 @@ export default function CommandCenterScreen() {
         />
       }
     >
-      {/* ── 1. Top Bar: "Your shop" + Live Pause/Resume Pill + Settings ── */}
-      <View className="px-5 flex-row justify-between items-center mb-3">
-        <View className="flex-1 pr-2">
-          <Text style={{ color: c.textTertiary }} className="text-xs font-semibold">
-            {greeting}, {config?.owner_first_name || 'Boss'}
-          </Text>
-          <Text style={{ color: c.textPrimary }} className="text-2xl font-extrabold tracking-tight" numberOfLines={1}>
-            {merchantName}
-          </Text>
-        </View>
+      {/* ── 1. Centralized Header: Store Avatar + Shop Name + Live Pause/Resume Pill + Search ── */}
+      <ScreenHeader
+        eyebrow={`${greeting}, ${config?.owner_first_name || 'Boss'}`}
+        title={merchantName}
+        showBack={false}
+        showStoreAvatar
+        rightAction={
+          <>
+            <Pressable
+              onPress={handleTogglePause}
+              style={{ backgroundColor: statusPillBg, borderRadius: radius.pill }}
+              className="px-3.5 h-10 flex-row items-center active:opacity-80"
+              accessibilityLabel={isPaused ? 'Resume Biblo' : 'Pause Biblo'}
+            >
+              {isPaused ? (
+                <Play size={12} color={statusPillColor} style={{ marginRight: 5 }} />
+              ) : (
+                <View
+                  style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: statusPillColor, marginRight: 6 }}
+                />
+              )}
+              <Text style={{ color: statusPillColor }} className="text-xs font-bold">
+                {statusPillLabel}
+              </Text>
+            </Pressable>
 
-        <View className="flex-row items-center" style={{ gap: 8 }}>
-          <Pressable
-            onPress={handleTogglePause}
-            style={{ backgroundColor: statusPillBg, borderRadius: radius.pill }}
-            className="px-3.5 py-2 flex-row items-center active:opacity-80 min-h-[40px]"
-            accessibilityLabel={isPaused ? 'Resume Biblo' : 'Pause Biblo'}
-          >
-            {isPaused ? (
-              <Play size={12} color={statusPillColor} style={{ marginRight: 5 }} />
-            ) : (
-              <View
-                style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: statusPillColor, marginRight: 6 }}
-              />
-            )}
-            <Text style={{ color: statusPillColor }} className="text-xs font-bold">
-              {statusPillLabel}
-            </Text>
-          </Pressable>
-
-          <Pressable
-            onPress={() => {
-              safeHaptics.impact();
-              router.push('/search');
-            }}
-            style={{ backgroundColor: c.surface, borderColor: c.border, ...shadows.sm }}
-            className="w-11 h-11 rounded-full border items-center justify-center active:opacity-70"
-            accessibilityRole="button"
-            accessibilityLabel="Search"
-          >
-            <Search size={18} color={c.textPrimary} />
-          </Pressable>
-        </View>
-      </View>
+            <HeaderIconButton
+              icon={<Search size={17} color={c.textPrimary} />}
+              onPress={() => router.push('/search')}
+              accessibilityLabel="Search"
+            />
+          </>
+        }
+      />
 
       {/* ── 2. Centered Animated Hero Biblo + Interactive Action Switcher ── */}
       <Animated.View entering={FadeInDown.delay(40).springify()} className="items-center px-5 pt-1 pb-4">

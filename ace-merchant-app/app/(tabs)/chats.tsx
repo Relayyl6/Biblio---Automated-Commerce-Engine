@@ -6,7 +6,7 @@ import { useColorScheme } from 'nativewind';
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { useChats } from '../../src/api/client';
 import { colors, radius, shadows } from '../../theme';
-import { ScreenHeader } from '../../src/components/ScreenHeader';
+import { ScreenHeader, HeaderIconButton } from '../../src/components/ScreenHeader';
 import { SearchBar } from '../../src/components/SearchBar';
 import { EmptyState } from '../../src/components/EmptyState';
 import { SearchSkeleton } from '../../src/components/PulsingSkeleton';
@@ -62,17 +62,27 @@ export default function ChatsTabScreen() {
   return (
     <View style={{ backgroundColor: c.bg }} className="flex-1">
       <ScreenHeader
-        title="Conversation Hub"
+        title="Chats"
+        subtitle={
+          unreadCount > 0
+            ? `${unreadCount} unread conversation${unreadCount === 1 ? '' : 's'}`
+            : 'Customer conversations'
+        }
+        showBack={false}
+        showStoreAvatar
         rightAction={
-          <View className="flex-row items-center gap-2">
+          <>
             <Pressable
-              onPress={() => router.push('/biblio-assistant')}
+              onPress={() => {
+                safeHaptics.impact();
+                router.push('/biblio-assistant');
+              }}
               style={{
                 backgroundColor: c.accentSoft,
                 borderColor: c.accent,
                 ...shadows.sm,
               }}
-              className="pl-1.5 pr-3 py-1 rounded-full border flex-row items-center active:opacity-70 min-h-[44px]"
+              className="pl-1.5 pr-3 h-10 rounded-full border flex-row items-center active:opacity-75"
               accessibilityLabel="Ask Biblo"
             >
               <BeanMascot state="working" size="xs" />
@@ -81,19 +91,13 @@ export default function ChatsTabScreen() {
               </Text>
             </Pressable>
 
-            <Pressable
+            <HeaderIconButton
+              icon={<Filter size={17} color={activeFilter !== 'all' ? c.accent : c.textPrimary} />}
               onPress={cycleFilter}
-              style={{
-                backgroundColor: activeFilter !== 'all' ? c.accentSoft : c.surface,
-                borderColor: activeFilter !== 'all' ? c.accent : c.border,
-                ...shadows.sm,
-              }}
-              className="w-11 h-11 rounded-full border items-center justify-center active:opacity-70"
               accessibilityLabel="Filter chats"
-            >
-              <Filter size={18} color={activeFilter !== 'all' ? c.accent : c.textPrimary} />
-            </Pressable>
-          </View>
+              active={activeFilter !== 'all'}
+            />
+          </>
         }
       />
 

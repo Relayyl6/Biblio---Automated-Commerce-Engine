@@ -17,6 +17,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { colors } from '../../theme';
 import { useMerchantConfig } from '../../src/api/client';
 import { Avatar } from '../../src/components/Avatar';
+import { ScreenHeader, HeaderIconButton } from '../../src/components/ScreenHeader';
 import { ChannelConnectionsList } from '../../src/components/ChannelConnectionsList';
 import { HubSkeleton } from '../../src/components/PulsingSkeleton';
 import { safeHaptics } from '../../src/utils/sanitizers';
@@ -134,13 +135,20 @@ export default function HubScreen() {
   };
 
   return (
-    <View
-      style={{
-        backgroundColor: c.bg,
-        paddingTop: Math.max(insets.top, StatusBar.currentHeight || 0) + 4,
-      }}
-      className="flex-1"
-    >
+    <View style={{ backgroundColor: c.bg }} className="flex-1">
+      <ScreenHeader
+        title="Hub"
+        subtitle={`${storeName} · ${tierLabel}`}
+        showBack={false}
+        showStoreAvatar
+        rightAction={
+          <HeaderIconButton
+            icon={<Settings size={17} color={c.textPrimary} />}
+            onPress={() => router.push('/settings' as any)}
+            accessibilityLabel="Open Settings"
+          />
+        }
+      />
       <ScrollView
         className="flex-1 px-5"
         showsVerticalScrollIndicator={false}

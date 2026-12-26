@@ -1,13 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { View, Text, StatusBar, Pressable } from 'react-native';
+import { View, Text, Pressable } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { Mail, MessageCircle, Sparkles } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { useInbox, useUnifiedLeads } from '../../src/api/client';
 import { colors } from '../../theme';
 import { safeHaptics } from '../../src/utils/sanitizers';
+import { ScreenHeader, HeaderIconButton } from '../../src/components/ScreenHeader';
 import { CustomerLeadsView } from '../../src/components/inbox/CustomerLeadsView';
 import { AgentDraftsView } from '../../src/components/inbox/AgentDraftsView';
 
@@ -18,7 +18,6 @@ export default function InboxScreen() {
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
-  const insets = useSafeAreaInsets();
 
   const [section, setSection] = useState<InboxSection>('leads');
 
@@ -34,38 +33,25 @@ export default function InboxScreen() {
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
-      <View
-        style={{
-          backgroundColor: c.bg,
-          paddingTop: Math.max(insets.top, StatusBar.currentHeight || 0) + 4,
-        }}
-        className="flex-1"
-      >
-        {/* Dynamic Header */}
-        <View className="px-4 mb-2.5 flex-row justify-between items-center">
-          <View className="flex-1 pr-2">
-            <Text style={{ color: c.textPrimary }} className="text-2xl font-bold tracking-tight">
-              {section === 'leads' ? 'Customer Leads' : 'Agent Drafts'}
-            </Text>
-            <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
-              {section === 'leads'
-                ? 'Incoming email & WhatsApp buyer enquiries'
-                : 'Review and approve AI-prepared actions'}
-            </Text>
-          </View>
-
-          <Pressable
-            onPress={() => {
-              safeHaptics.impact();
-              router.push('/(tabs)/chats');
-            }}
-            accessibilityLabel="Open customer chats"
-            style={{ backgroundColor: c.surface, borderColor: c.border }}
-            className="w-9 h-9 rounded-full border items-center justify-center active:opacity-70"
-          >
-            <MessageCircle size={16} color={c.textPrimary} />
-          </Pressable>
-        </View>
+      <View style={{ backgroundColor: c.bg }} className="flex-1">
+        {/* Centralized Header (store avatar + title + chat shortcut preserved) */}
+        <ScreenHeader
+          title={section === 'leads' ? 'Customer Leads' : 'Agent Drafts'}
+          subtitle={
+            section === 'leads'
+              ? 'Incoming email & WhatsApp buyer enquiries'
+              : 'Review and approve AI-prepared actions'
+          }
+          showBack={false}
+          showStoreAvatar
+          rightAction={
+            <HeaderIconButton
+              icon={<MessageCircle size={17} color={c.textPrimary} />}
+              onPress={() => router.push('/(tabs)/chats')}
+              accessibilityLabel="Open customer chats"
+            />
+          }
+        />
 
         {/* Full-Width Segmented Concern Switcher */}
         <View className="px-4 mb-2.5">
