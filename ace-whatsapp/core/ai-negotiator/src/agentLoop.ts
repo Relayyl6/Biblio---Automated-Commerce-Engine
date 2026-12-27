@@ -362,10 +362,11 @@ async function _runTurn(turn: ConversationTurn): Promise<void> {
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
     let response;
+    const isReasoningModel = /^openai\/gpt-oss/i.test(MODEL);
     try {
       response = await createMessageWithRetry({
       model: MODEL,
-      max_tokens: 1024,
+      max_tokens: isReasoningModel ? 2048 : 1024,
       temperature: 0.3,
       messages,
       tools: groqTools,
@@ -386,7 +387,17 @@ async function _runTurn(turn: ConversationTurn): Promise<void> {
     const toolCalls = assistantMsg.tool_calls;
 
     if (!toolCalls || toolCalls.length === 0) {
-      const replyText = assistantMsg.content || "";
+      const replyText = (assistantMsg.content || "").trim();
+      if (!replyText) {
+        logger.warn("[AgentLoop] Empty completion from model — escalating instead of sending silence", {
+          model: MODEL,
+          finishReason: choice.finish_reason,
+          customerId: turn.customerId,
+          merchantId: turn.merchantId,
+        });
+        await safeEscalate(turn, "Model returned empty reply. Escalating to human.");
+        return;
+      }
       await finalizeTurn(turn, currentOrderState, currentArc, replyText, banditArm, customerStats);
       return;
     }

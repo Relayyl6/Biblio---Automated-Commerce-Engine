@@ -211,6 +211,21 @@ app.post("/presence", async (req, reply) => {
 // ─── Startup ─────────────────────────────────────────────────────────────────
 
 async function boot() {
+  // Reconcile stale 'connected' rows that have no stored credentials so dashboards never show ghost sessions
+  await sql`
+    UPDATE vendors
+    SET session_status = 'disconnected', updated_at = now()
+    WHERE session_status = 'connected' AND auth_creds IS NULL
+  `.catch(() => {});
+  await sql`
+    UPDATE whatsapp_sessions ws
+    SET state = 'disconnected', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+    FROM vendors v
+    WHERE ws.vendor_id = v.id
+      AND ws.state = 'connected'
+      AND (v.auth_creds IS NULL OR v.session_status IN ('logged_out', 'disconnected'))
+  `.catch(() => {});
+
   // Load all vendors that should have active sessions
   const vendors = await sql<{ id: string; session_status: string }[]>`
     SELECT id, session_status FROM vendors

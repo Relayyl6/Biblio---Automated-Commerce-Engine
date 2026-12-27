@@ -557,7 +557,7 @@ app.get("/telemetry/dashboard", async (req, reply) => {
         clearTimeout(timer);
         if (gwRes.ok) {
           const gwData = (await gwRes.json()) as { connected?: boolean; dbStatus?: string };
-          liveWhatsappConnected = gwData.connected === true || gwData.dbStatus === 'connected';
+          liveWhatsappConnected = gwData.connected === true;
         }
       } catch {
         // Keep DB session_status when gateway is temporarily unreachable

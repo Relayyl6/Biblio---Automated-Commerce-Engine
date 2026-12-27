@@ -15,7 +15,7 @@
 // - 411 (multideviceMismatch): Multi-device state mismatch. Invalidate in-memory cache and re-sync.
 // - 428 (connectionClosed): Precondition required / normal socket close. Exponential backoff reconnect.
 // - 440 (connectionReplaced): Session opened elsewhere. Paced 30s delay; halts after 3 consecutive conflicts.
-// - 500 (badSession): Corrupt auth session. Purge creds, mark logged_out, do not reconnect.
+// - 500 (badSession): Often transient on flaky networks — preserve creds, retry up to 5x with backoff before pausing for manual relink.
 // - 515 (restartRequired): Pairing / handshake step. Reconnect quickly (250ms) to finalize.
 //
 // CRYPTOGRAPHIC STORAGE INTEGRITY:
@@ -172,6 +172,24 @@ const merchantToVendor = new Map<string, string>();
 const reconnectAttempts = new Map<string, number>();
 const reconnectTimers = new Map<string, NodeJS.Timeout>();
 const consecutiveConflictCount = new Map<string, number>();
+const consecutiveBadSessionCount = new Map<string, number>();
+
+/**
+ * Quota-safe Redis SCAN deletion helper (never calls blocking O(N) KEYS).
+ */
+async function deleteRedisKeysByPrefix(prefix: string): Promise<void> {
+  if (isRedisQuotaExceeded()) return;
+  try {
+    let cursor = "0";
+    do {
+      const [nextCursor, keys] = await redis.scan(cursor, "MATCH", `${prefix}*`, "COUNT", 100);
+      cursor = nextCursor;
+      if (Array.isArray(keys) && keys.length > 0) {
+        await redis.del(...keys).catch(() => {});
+      }
+    } while (cursor !== "0");
+  } catch {}
+}
 
 // Track vendors that need a post-515 reconnect to finalise pairing
 const pendingPairingRestart = new Set<string>();
@@ -645,7 +663,7 @@ export async function createSession(vendorId: string, isPairing = false): Promis
       creds,
       keys: makeCacheableSignalKeyStore(keyStore as any, logger),
     },
-    logger: P({ level: "silent" }) as any,
+    logger: P({ level: "warn" }) as any,
     printQRInTerminal: false,
     browser: ["Ubuntu", "Chrome", "22.04.4"],
     connectTimeoutMs: 60_000,
@@ -658,7 +676,7 @@ export async function createSession(vendorId: string, isPairing = false): Promis
     getMessage: async (key) => {
       // Baileys needs this to decrypt retries and polls.
       // Must return undefined on cache miss (never empty object) to avoid retry loops.
-      if (!key?.id) return undefined;
+      if (!key?.id || isRedisQuotaExceeded()) return undefined;
       try {
         const raw = await redis.get(`msg_cache:${key.id}`);
         if (!raw) return undefined;
@@ -758,33 +776,41 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         sock.end(undefined);
       } catch {}
 
-      // 1. FATAL STATES: 401 (logged out), 403 (banned/forbidden), 500 (bad session),
-      //    or 405 pairing failure while unregistered
+      // 1. CONFIRMED FATAL STATES: 401 (logged out on phone), 403 (banned/forbidden),
+      //    or 405 pairing failure while unregistered.
+      //    NOTE: Never wipe auth_creds/Signal keys on a single transient 500 (badSession).
       const isUnregistered405 = statusCode === 405 && !credsCache.get(vendorId)?.registered;
-      if (isLoggedOut || isForbidden || isBadSession || isUnregistered405) {
+      if (isLoggedOut || isForbidden || isUnregistered405) {
+        stopSessionHeartbeat(vendorId);
         pairingActiveUntil.delete(vendorId);
         pendingPairingRestart.delete(vendorId);
         lastQrCode.delete(vendorId);
         credsCache.delete(vendorId);
         reconnectAttempts.delete(vendorId);
         consecutiveConflictCount.delete(vendorId);
+        consecutiveBadSessionCount.delete(vendorId);
         statusMessages.set(
           vendorId,
           isUnregistered405 ? "Pairing expired. Request a new code to try again." : "WhatsApp unlinked."
         );
 
         await redis.del(`baileys:creds:${vendorId}`).catch(() => {});
-        const keys = await redis.keys(`baileys:keys:${vendorId}:*`).catch(() => []);
-        if (keys.length > 0) await redis.del(...keys).catch(() => {});
+        await deleteRedisKeysByPrefix(`baileys:keys:${vendorId}:`);
 
         await sql`
           DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vendorId}::uuid
         `.catch(() => {});
 
+        const fatalDbStatus = isUnregistered405 ? "disconnected" : "logged_out";
         await sql`
           UPDATE vendors
-          SET session_status = ${isUnregistered405 ? 'disconnected' : 'logged_out'}, auth_creds = NULL, updated_at = now()
+          SET session_status = ${fatalDbStatus}, auth_creds = NULL, updated_at = now()
           WHERE id = ${vendorId}::uuid
+        `.catch(() => {});
+        await sql`
+          UPDATE whatsapp_sessions
+          SET state = ${fatalDbStatus}, owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+          WHERE vendor_id = ${vendorId}::uuid
         `.catch(() => {});
 
         if (!isUnregistered405) {
@@ -792,6 +818,50 @@ export async function createSession(vendorId: string, isPairing = false): Promis
             logger.warn({ err, vendorId }, "[SessionManager] alertVendorReprovision failed")
           );
         }
+        return;
+      }
+
+      // 1b. 500 BAD SESSION: often transient on flaky DNS/network — keep creds/keys and retry
+      //     with backoff up to 5 consecutive times before pausing for manual relink.
+      if (isBadSession) {
+        stopSessionHeartbeat(vendorId);
+        const badCount = (consecutiveBadSessionCount.get(vendorId) ?? 0) + 1;
+        consecutiveBadSessionCount.set(vendorId, badCount);
+        credsCache.delete(vendorId); // Force clean re-hydration from PostgreSQL/Redis
+
+        if (badCount > 5) {
+          const haltMsg = "WhatsApp repeatedly returned session error (500). Please re-link your device (credentials preserved until you re-pair).";
+          logger.error({ vendorId, badCount }, `[SessionManager] ${haltMsg}`);
+          lastSessionError.set(vendorId, haltMsg);
+          statusMessages.set(vendorId, "Needs re-link (500)");
+          await redis.setex(`baileys:last_error:${vendorId}`, 3600, haltMsg).catch(() => {});
+          await sql`
+            UPDATE vendors
+            SET session_status = 'disconnected', last_error = ${haltMsg}, updated_at = now()
+            WHERE id = ${vendorId}::uuid
+          `.catch(() => {});
+          await sql`
+            UPDATE whatsapp_sessions
+            SET state = 'disconnected', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+            WHERE vendor_id = ${vendorId}::uuid
+          `.catch(() => {});
+          return;
+        }
+
+        const delayMs = Math.min(5_000 * 2 ** (badCount - 1), 60_000);
+        statusMessages.set(vendorId, `Reconnecting after session hiccup (${badCount}/5)...`);
+        await sql`
+          UPDATE vendors
+          SET session_status = 'reconnecting', updated_at = now()
+          WHERE id = ${vendorId}::uuid
+        `.catch(() => {});
+        await sql`
+          UPDATE whatsapp_sessions
+          SET state = 'reconnecting', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+          WHERE vendor_id = ${vendorId}::uuid
+        `.catch(() => {});
+        logger.warn({ vendorId, badCount, delayMs }, "[SessionManager] Preserving creds and retrying after 500 badSession");
+        scheduleReconnect(vendorId, delayMs);
         return;
       }
 
@@ -839,6 +909,11 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         SET session_status = 'reconnecting', updated_at = now()
         WHERE id = ${vendorId}::uuid
       `.catch(() => {});
+      await sql`
+        UPDATE whatsapp_sessions
+        SET state = 'reconnecting', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+        WHERE vendor_id = ${vendorId}::uuid
+      `.catch(() => {});
 
       // 4. 515 (restartRequired) or Active Pairing Window: Flush creds & reconnect cleanly
       const isPairingActive = (pairingActiveUntil.get(vendorId) ?? 0) > Date.now();
@@ -875,6 +950,7 @@ export async function createSession(vendorId: string, isPairing = false): Promis
     if (connection === "open") {
       clearReconnectTimer(vendorId);
       consecutiveConflictCount.delete(vendorId);
+      consecutiveBadSessionCount.delete(vendorId);
       pairingActiveUntil.delete(vendorId);
       pendingPairingRestart.delete(vendorId);
       lastQrCode.delete(vendorId);
@@ -998,12 +1074,17 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         (vendorPresence.lastKnownPresence === "composing" ||
           vendorPresence.lastKnownPresence === "recording")
       ) {
-        const chatJid = id;
-        await redis.set(`presence:vendor:${vendorId}:chat:${chatJid}`, "typing", "EX", 35).catch(() => {});
-        await redis.set(`presence:vendor:${vendorId}:global`, "active", "EX", 300).catch(() => {});
+        const rawChatJid = id || "";
+        const normalizedChat = rawChatJid ? jidNormalizedUser(rawChatJid) : "";
+        const customerKey = normalizedChat.endsWith("@lid")
+          ? normalizedChat
+          : normalizedChat.split("@")[0];
+        const scopeKey = vendor?.merchant_id || vendorId;
+        await redis.set(`presence:vendor:${scopeKey}:chat:${customerKey}`, "typing", "EX", 35).catch(() => {});
+        await redis.set(`presence:vendor:${scopeKey}:global`, "active", "EX", 300).catch(() => {});
 
         logger.info(
-          { vendorId, chatJid, presence: vendorPresence.lastKnownPresence },
+          { vendorId, scopeKey, customerKey, presence: vendorPresence.lastKnownPresence },
           "[SessionManager] Vendor typing presence detected! Setting presence lock."
         );
       }
@@ -1222,11 +1303,13 @@ export async function disconnectVendorSession(idOrMerchantId: string): Promise<v
   const vendorId = vendor?.id || idOrMerchantId;
 
   clearReconnectTimer(vendorId);
+  stopSessionHeartbeat(vendorId);
   pairingActiveUntil.delete(vendorId);
   pendingPairingRestart.delete(vendorId);
   lastQrCode.delete(vendorId);
   lastSessionError.delete(vendorId);
   consecutiveConflictCount.delete(vendorId);
+  consecutiveBadSessionCount.delete(vendorId);
   credsCache.delete(vendorId);
   statusMessages.set(vendorId, "Disconnected");
 
@@ -1250,9 +1333,7 @@ export async function disconnectVendorSession(idOrMerchantId: string): Promise<v
     await Promise.allSettled([
       redis.del(`baileys:creds:${vendorId}`),
       redis.del(`baileys:last_error:${vendorId}`),
-      redis.keys(`baileys:keys:${vendorId}:*`).then((keys) =>
-        keys.length > 0 ? redis.del(...keys) : undefined
-      ),
+      deleteRedisKeysByPrefix(`baileys:keys:${vendorId}:`),
     ]);
   }
 
@@ -1261,6 +1342,11 @@ export async function disconnectVendorSession(idOrMerchantId: string): Promise<v
     UPDATE vendors
     SET session_status = 'logged_out', auth_creds = NULL, last_error = NULL, updated_at = now()
     WHERE id = ${vendorId}::uuid OR merchant_id = ${idOrMerchantId}::uuid
+  `.catch(() => {});
+  await sql`
+    UPDATE whatsapp_sessions
+    SET state = 'logged_out', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+    WHERE vendor_id = ${vendorId}::uuid OR merchant_id = ${idOrMerchantId}::uuid
   `.catch(() => {});
 }
 
@@ -1289,7 +1375,8 @@ export async function getSessionStatus(vendorId: string) {
   `.catch(() => []);
 
   const dbStatus = rows[0]?.session_status ?? (active ? "connected" : "unknown");
-  const isConnected = dbStatus === "connected" || (active && !isPairing && dbStatus !== "logged_out" && dbStatus !== "conflict");
+  // Report real live socket state — never lie with a stale DB 'connected' row when no socket is open.
+  const isConnected = active && !isPairing && dbStatus !== "logged_out" && dbStatus !== "conflict";
 
   return {
     vendorId,
@@ -1298,7 +1385,17 @@ export async function getSessionStatus(vendorId: string) {
     dbStatus,
     isPairing,
     qr: isPairing ? (lastQrCode.get(vendorId) ?? null) : null,
-    statusMessage: statusMessages.get(vendorId) ?? (isConnected ? "Connected" : isPairing ? "Waiting for link..." : null),
+    statusMessage:
+      statusMessages.get(vendorId) ??
+      (isConnected
+        ? "Connected"
+        : isPairing
+        ? "Waiting for link..."
+        : dbStatus === "logged_out"
+        ? "Unlinked — generate a pairing code to reconnect"
+        : dbStatus === "reconnecting"
+        ? "Reconnecting to WhatsApp..."
+        : "Disconnected"),
     lastError: lastError || rows[0]?.last_error || null,
   };
 }
