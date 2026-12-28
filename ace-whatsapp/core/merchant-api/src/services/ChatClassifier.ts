@@ -230,7 +230,7 @@ export class ChatClassifier {
         updated_at = NOW()
     `;
 
-    // Canonical quarantine_chats update (+ best-effort cleanup of any legacy chat_quarantine rows)
+    // Canonical quarantine_chats update
     const phoneHash = hashPhone(chatId);
     if (resolution === 'personal' || resolution === 'ignore') {
       await sql`
@@ -239,10 +239,6 @@ export class ChatClassifier {
         WHERE merchant_id = ${merchantId}::uuid
           AND (contact_raw_phone = ${chatId} OR contact_phone_hash = ${phoneHash})
       `;
-      await sql`
-        DELETE FROM chat_quarantine
-        WHERE merchant_id = ${merchantId}::uuid AND chat_id = ${chatId}
-      `.catch(() => {});
     } else {
       await sql`
         UPDATE quarantine_chats
@@ -250,11 +246,6 @@ export class ChatClassifier {
         WHERE merchant_id = ${merchantId}::uuid
           AND (contact_raw_phone = ${chatId} OR contact_phone_hash = ${phoneHash})
       `;
-      await sql`
-        UPDATE chat_quarantine
-        SET status = 'approved'
-        WHERE merchant_id = ${merchantId}::uuid AND chat_id = ${chatId}
-      `.catch(() => {});
     }
   }
 

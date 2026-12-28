@@ -27,6 +27,7 @@ import P from "pino";
 import { sql } from "@ace/shared/clients";
 import { getSession } from "./sessionManager.js";
 import { buildStatusCaption } from "./inventoryParser.js";
+import { markAiSentMessage, cacheMessageForRetry } from "./outboundAdapter.js";
 
 const logger = P({ level: "info" });
 
@@ -71,10 +72,12 @@ async function sendStatusPost(
     const { validateAndFetchExternalMedia } = await import("@ace/shared/security/safeUrl.js");
     imagePayload = await validateAndFetchExternalMedia(product.image_url!);
   }
-  await sock.sendMessage("status@broadcast", {
+  const sentMsg = await sock.sendMessage("status@broadcast", {
     image: imagePayload,
     caption,
   });
+  markAiSentMessage(sentMsg?.key?.id);
+  cacheMessageForRetry(sentMsg?.key?.id, sentMsg?.message);
 
   // Update last_posted_at on the product row
   await sql`
@@ -376,10 +379,12 @@ export async function processApprovedQueue(): Promise<void> {
     try {
       const { validateAndFetchExternalMedia } = await import("@ace/shared/security/safeUrl.js");
       const imageBuffer = await validateAndFetchExternalMedia(item.image_url);
-      await sock.sendMessage("status@broadcast", {
+      const sentMsg = await sock.sendMessage("status@broadcast", {
         image: imageBuffer,
         caption: item.caption,
       });
+      markAiSentMessage(sentMsg?.key?.id);
+      cacheMessageForRetry(sentMsg?.key?.id, sentMsg?.message);
 
       await sql`
         UPDATE status_post_queue

@@ -36,7 +36,20 @@ import { sendWhatsAppMessage } from "./whatsapp";
 /** How a send is billed by Meta. */
 export type SendClass = "free_session" | "billable_business_initiated";
 
-const GATEWAY_URL = process.env.BAILEYS_GATEWAY_URL ?? "http://localhost:3005";
+function normalizeGatewayUrl(raw?: string): string {
+  const base = (raw || "http://127.0.0.1:3005").trim().replace(/\/+$/, "");
+  return base.replace(/^(https?:\/\/)localhost(?=[:/]|$)/i, "$1127.0.0.1");
+}
+
+const GATEWAY_URL = normalizeGatewayUrl(process.env.BAILEYS_GATEWAY_URL);
+
+function isGraphApiConfigured(): boolean {
+  return Boolean(
+    process.env.WHATSAPP_ACCESS_TOKEN?.trim() ||
+    process.env.WHATSAPP_ACCESS_TOKEN_FALLBACK?.trim() ||
+    process.env.WHATSAPP_TOKEN?.trim()
+  );
+}
 
 function windowKey(merchantId: string, phone: string) {
   return `conv:${merchantId}:${phone}:window`;
@@ -64,11 +77,17 @@ export function consolidate(parts: Array<string | undefined | null>): string {
     .join("\n\n");
 }
 
+interface BaileysSendResult {
+  sent: boolean;
+  status?: number;
+  error?: string;
+  authError?: boolean;
+}
+
 /**
  * Try to send via the Baileys gateway's HTTP /send endpoint.
- * Returns true if sent successfully, false if no session is active.
  */
-async function tryBaileysHttpSend(msg: OutboundMessage, merchantId: string): Promise<boolean> {
+async function tryBaileysHttpSend(msg: OutboundMessage, merchantId: string): Promise<BaileysSendResult> {
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET?.trim();
@@ -79,20 +98,40 @@ async function tryBaileysHttpSend(msg: OutboundMessage, merchantId: string): Pro
       body: JSON.stringify({ ...msg, merchantId }),
       signal: AbortSignal.timeout(8000),
     });
+    if (res.ok) {
+      return { sent: true, status: res.status };
+    }
+    const rawBody = await res.text().catch(() => "");
+    let errorMsg = rawBody || "unknown error";
+    try {
+      const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+      if (parsed?.error) errorMsg = String(parsed.error);
+    } catch {}
+
     if (res.status === 503) {
-      // Gateway says no active session for this merchant — fall through to Graph API
-      return false;
+      logger.warn(`[outbound] Gateway /send returned 503 (no live session): ${errorMsg}`);
+      return { sent: false, status: 503, error: errorMsg };
     }
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({})) as Record<string, unknown>;
-      logger.warn(`[outbound] Gateway /send returned ${res.status}: ${body.error ?? "unknown error"} — falling back to Graph API`);
-      return false;
+    if (res.status === 401 || res.status === 403) {
+      logger.error(
+        `[outbound] Gateway /send AUTH ERROR (${res.status}): ${errorMsg} — verify INTERNAL_SERVICE_SECRET matches between comms-router and baileys-gateway!`,
+        { gatewayUrl: GATEWAY_URL, merchantId }
+      );
+      return { sent: false, status: res.status, error: errorMsg, authError: true };
     }
-    return true;
+    logger.warn(`[outbound] Gateway /send returned HTTP ${res.status}: ${errorMsg}`, {
+      gatewayUrl: GATEWAY_URL,
+      merchantId,
+      body: rawBody.slice(0, 300),
+    });
+    return { sent: false, status: res.status, error: errorMsg };
   } catch (err: any) {
-    // If the gateway is unreachable or down, fall through to Graph API rather than failing
-    logger.warn("[outbound] Baileys gateway unreachable — falling back to Graph API", { err: err?.message });
-    return false;
+    logger.warn("[outbound] Baileys gateway unreachable", {
+      gatewayUrl: GATEWAY_URL,
+      merchantId,
+      err: err?.message,
+    });
+    return { sent: false, error: err?.message || "gateway unreachable" };
   }
 }
 
@@ -116,8 +155,27 @@ export async function sendCustomerMessage(
   // The gateway holds live Baileys sockets in its own process memory.
   // We reach them via HTTP — never via direct function import.
   if (merchantId) {
-    const sent = await tryBaileysHttpSend(msg, merchantId!);
-    if (sent) return "free_session";
+    const gwResult = await tryBaileysHttpSend(msg, merchantId);
+    if (gwResult.sent) return "free_session";
+
+    // Do NOT silently mask a 401/403 secret mismatch behind a broken Graph API fallback
+    if (gwResult.authError && !isGraphApiConfigured()) {
+      throw new Error(
+        `Baileys gateway rejected /send with HTTP ${gwResult.status} (${gwResult.error}) and Meta Graph API is not configured. Check INTERNAL_SERVICE_SECRET.`
+      );
+    }
+
+    if (!isGraphApiConfigured()) {
+      logger.error(
+        `[outbound] Delivery failed via Baileys gateway (${gwResult.status ?? "unreachable"}: ${gwResult.error}) and no Meta Graph API token is configured`,
+        { merchantId, targetPhone, gatewayUrl: GATEWAY_URL }
+      );
+    } else {
+      logger.warn(
+        `[outbound] Falling back to Meta Graph API after gateway error (${gwResult.status ?? "unreachable"}: ${gwResult.error})`,
+        { merchantId, targetPhone }
+      );
+    }
   }
 
   // ── Meta Graph API path ──────────────────────────────────────────────────

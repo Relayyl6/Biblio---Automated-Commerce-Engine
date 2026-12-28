@@ -544,14 +544,21 @@ export class InventoryManagementService {
       }
 
       // Deduct available stock atomically (prevents overselling even without Redis lock)
-      const deducted = await sql`
-        UPDATE products
-        SET stock = COALESCE(stock, quantity, 0) - ${quantity},
-            quantity = COALESCE(quantity, stock, 0) - ${quantity},
+      const deducted = await sql<{ id: string; prev_stock: number | null; prev_quantity: number | null }[]>`
+        WITH target AS (
+          SELECT id, stock, quantity
+          FROM products
+          WHERE id = ${p[0].id}::uuid
+            AND COALESCE(stock, quantity, 0) >= ${quantity}
+          FOR UPDATE
+        )
+        UPDATE products pr
+        SET stock = COALESCE(pr.stock, pr.quantity, 0) - ${quantity},
+            quantity = COALESCE(pr.quantity, pr.stock, 0) - ${quantity},
             updated_at = now()
-        WHERE id = ${p[0].id}::uuid
-          AND COALESCE(stock, quantity, 0) >= ${quantity}
-        RETURNING id
+        FROM target t
+        WHERE pr.id = t.id
+        RETURNING pr.id, t.stock AS prev_stock, t.quantity AS prev_quantity
       `;
       if (deducted.length === 0) {
         throw new Error('Insufficient stock after concurrent update. Please retry.');
@@ -560,14 +567,38 @@ export class InventoryManagementService {
       const reservationId = `RES-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
 
-      await redis.set(
-        `inv_reservation:${reservationId}`,
-        JSON.stringify({ merchantId, sku, quantity, customerId, expiresAt }),
-        'EX',
-        ttlMinutes * 60
-      ).catch((err: any) => {
-        logger.warn('[InventoryManagementService] Could not cache reservation in Redis', { reservationId, err: err?.message });
-      });
+      try {
+        await redis.set(
+          `inv_reservation:${reservationId}`,
+          JSON.stringify({ merchantId, sku, quantity, customerId, expiresAt }),
+          'EX',
+          ttlMinutes * 60
+        );
+      } catch (err: any) {
+        logger.error('[InventoryManagementService] Could not persist reservation in Redis; rolling back stock decrement', {
+          reservationId,
+          merchantId,
+          sku,
+          quantity,
+          err: err?.message,
+        });
+        await sql`
+          UPDATE products
+          SET stock = ${deducted[0].prev_stock},
+              quantity = ${deducted[0].prev_quantity},
+              updated_at = now()
+          WHERE id = ${p[0].id}::uuid
+            AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+        `.catch((rollbackErr: any) => {
+          logger.error('[InventoryManagementService] Failed to roll back stock decrement after Redis failure', {
+            reservationId,
+            merchantId,
+            sku,
+            err: rollbackErr?.message,
+          });
+        });
+        throw new Error(`Failed to persist inventory reservation in Redis: ${err?.message || 'Redis unavailable'}`);
+      }
 
       logger.info('[InventoryManagementService] Reserved inventory', { reservationId, sku, quantity });
       return { success: true, reservationId, expiresAt };

@@ -23,7 +23,21 @@ import {
 
 const env = loadNegotiatorEnv();
 const MODEL = env.GROQ_MODEL || process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
-const LOCK_TTL_SECONDS = 120;
+
+const sessionTurnQueues = new Map<string, Promise<unknown>>();
+
+function withSessionTurnLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = sessionTurnQueues.get(key) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(fn);
+  const tail = current.catch(() => undefined);
+  sessionTurnQueues.set(key, tail);
+  void tail.finally(() => {
+    if (sessionTurnQueues.get(key) === tail) {
+      sessionTurnQueues.delete(key);
+    }
+  });
+  return current;
+}
 
 function getBiblioModelChain(): Array<{ model: LanguageModel; label: string }> {
   const specs: ModelSpec[] = [];
@@ -175,6 +189,8 @@ export async function runBiblioAgentTurn(
     return ""; // Only process inbound text from the merchant
   }
 
+  const lockKey = `${merchantId}:${options?.sessionId || "default"}`;
+  return withSessionTurnLock(lockKey, async () => {
   const userText = (lastMsg.content as any).text;
   let textToProcess = userText;
 
@@ -831,4 +847,5 @@ ${toneAndStyleRules}
     }
     return finalReplyText || BIBLIO_FALLBACK_REPLY;
   }
+  });
 }

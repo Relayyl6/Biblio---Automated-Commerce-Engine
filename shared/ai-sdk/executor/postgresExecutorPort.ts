@@ -255,37 +255,44 @@ export function createPostgresReadAndExecutePorts(): {
 
       let paymentUrl: string | undefined;
       const paystackKey = process.env.PAYSTACK_SECRET_KEY;
-      if (paystackKey && !paystackKey.includes('your_')) {
-        try {
-          paymentUrl = await executeWithProviderBreaker('paystack', async (signal) => {
-            const email = `${row.customer_id.replace(/[^a-zA-Z0-9]/g, '')}@pay.biblio.ng`;
-            const res = await fetch('https://api.paystack.co/transaction/initialize', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${paystackKey}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                email,
-                amount: policySnapshot.amountKobo,
-                currency: 'NGN',
-                reference: `retry_${orderId.slice(0, 8)}_${attemptKey.slice(0, 10)}`,
-                metadata: { orderId, attemptKey, reasonCode },
-              }),
-              signal,
-            });
-            if (!res.ok) throw new Error(`Paystack HTTP ${res.status}`);
-            const data = (await res.json()) as any;
-            return data?.data?.authorization_url as string | undefined;
+      if (!paystackKey || paystackKey.includes('your_')) {
+        await sql`
+          INSERT INTO order_attempts (order_id, merchant_id, attempt_kind, attempt_number, provider, status, error_code, error_message)
+          VALUES (${orderId}::uuid, ${row.merchant_id}::uuid, 'payment_retry', ${policySnapshot.attemptsByKind.payment_retry + 1}, 'paystack', 'failed', 'paystack_unconfigured', 'PAYSTACK_SECRET_KEY is not configured')
+          ON CONFLICT DO NOTHING
+        `;
+        return { ok: false, reason: 'paystack_unconfigured' };
+      }
+
+      try {
+        paymentUrl = await executeWithProviderBreaker('paystack', async (signal) => {
+          const email = `${row.customer_id.replace(/[^a-zA-Z0-9]/g, '')}@pay.biblio.ng`;
+          const res = await fetch('https://api.paystack.co/transaction/initialize', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${paystackKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              email,
+              amount: policySnapshot.amountKobo,
+              currency: 'NGN',
+              reference: `retry_${orderId.slice(0, 8)}_${attemptKey.slice(0, 10)}`,
+              metadata: { orderId, attemptKey, reasonCode },
+            }),
+            signal,
           });
-        } catch (err: any) {
-          await sql`
-            INSERT INTO order_attempts (order_id, merchant_id, attempt_kind, attempt_number, provider, status, error_code, error_message)
-            VALUES (${orderId}::uuid, ${row.merchant_id}::uuid, 'payment_retry', ${policySnapshot.attemptsByKind.payment_retry + 1}, 'paystack', 'failed', ${reasonCode}, ${err?.message})
-            ON CONFLICT DO NOTHING
-          `;
-          return { ok: false, reason: err?.message || 'Paystack retry initialize failed' };
-        }
+          if (!res.ok) throw new Error(`Paystack HTTP ${res.status}`);
+          const data = (await res.json()) as any;
+          return data?.data?.authorization_url as string | undefined;
+        });
+      } catch (err: any) {
+        await sql`
+          INSERT INTO order_attempts (order_id, merchant_id, attempt_kind, attempt_number, provider, status, error_code, error_message)
+          VALUES (${orderId}::uuid, ${row.merchant_id}::uuid, 'payment_retry', ${policySnapshot.attemptsByKind.payment_retry + 1}, 'paystack', 'failed', ${reasonCode}, ${err?.message})
+          ON CONFLICT DO NOTHING
+        `;
+        return { ok: false, reason: err?.message || 'Paystack retry initialize failed' };
       }
 
       await sql`

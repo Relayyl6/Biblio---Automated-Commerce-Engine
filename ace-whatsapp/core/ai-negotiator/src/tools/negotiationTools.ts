@@ -449,7 +449,6 @@ export const negotiationHandlers: Record<string, (merchantId: string, args: any)
         WHERE merchant_id = ${merchantId}::uuid AND UPPER(code) = ${code}
         RETURNING id
       `.catch(() => []);
-      await redis.hdel(`discounts:${merchantId}`, code).catch(() => {});
       if (updated.length === 0) {
         return `Promo code '${code}' not found for your store.`;
       }
@@ -460,20 +459,30 @@ export const negotiationHandlers: Record<string, (merchantId: string, args: any)
   },
   configure_negotiation_aggressiveness: async (merchantId: string, args: any) => {
     try {
-      const mode = args.mode || args.level || 'balanced';
-      const validMode = ['firm', 'balanced', 'flexible'].includes(mode) ? mode : 'balanced';
-      await sql`
-        UPDATE merchants 
-        SET business_policies = CONCAT(COALESCE(business_policies, ''), ' [Negotiation Style: ', ${validMode}::text, ']')
-        WHERE id = ${merchantId}::uuid
-      `;
-      return `Negotiation aggressiveness set to '${validMode}'.`;
+      const mode = String(args.mode || args.level || 'balanced').toLowerCase();
+      const validMode = (['firm', 'balanced', 'flexible'].includes(mode) ? mode : 'balanced') as
+        | 'firm'
+        | 'balanced'
+        | 'flexible';
+      const strategyModeMap: Record<'firm' | 'balanced' | 'flexible', 'conservative' | 'balanced' | 'aggressive'> = {
+        firm: 'conservative',
+        balanced: 'balanced',
+        flexible: 'aggressive',
+      };
+      const res = await NegotiationStrategyService.configureAggressiveness(
+        merchantId,
+        strategyModeMap[validMode],
+      );
+      return `Negotiation aggressiveness set to '${validMode}' (default discount ceiling: ${res.maxDiscountPercent}%).`;
     } catch (e) {
       return "Failed to configure negotiation style.";
     }
   },
-  enable_bundle_deals: async (merchantId: string, args: any) => {
-    return `Automated cross-sell bundle recommendations enabled.`;
+  enable_bundle_deals: async (_merchantId: string, _args: any) => {
+    return {
+      ok: false,
+      error: "Not yet wired to persistent store: global bundle-deal toggling is not implemented yet.",
+    };
   },
   review_negotiation_transcripts: async (merchantId: string, args: any) => {
     try {
@@ -494,10 +503,16 @@ export const negotiationHandlers: Record<string, (merchantId: string, args: any)
       return "Transcripts unavailable.";
     }
   },
-  approve_custom_quote: async (merchantId: string, args: any) => {
-    return `Custom quote #${args.quoteId || 'Q-01'} approved. Customer will receive final offer link.`;
+  approve_custom_quote: async (_merchantId: string, _args: any) => {
+    return {
+      ok: false,
+      error: "Not yet wired to persistent store: B2B custom quote approval is not implemented yet.",
+    };
   },
-  reject_custom_quote: async (merchantId: string, args: any) => {
-    return `Custom quote rejected.`;
+  reject_custom_quote: async (_merchantId: string, _args: any) => {
+    return {
+      ok: false,
+      error: "Not yet wired to persistent store: B2B custom quote rejection is not implemented yet.",
+    };
   },
 };

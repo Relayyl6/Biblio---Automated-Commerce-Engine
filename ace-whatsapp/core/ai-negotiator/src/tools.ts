@@ -1004,11 +1004,11 @@ async function closeDeal(
           FROM products
           WHERE id = ${agg.prodId}::uuid
             AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
-            AND COALESCE(stock, quantity, 0) >= ${agg.qty}
+            AND COALESCE(quantity, stock, 0) >= ${agg.qty}
           FOR UPDATE
         )
         UPDATE products p
-        SET stock = COALESCE(p.stock, p.quantity, 0) - ${agg.qty},
+        SET stock = COALESCE(p.quantity, p.stock, 0) - ${agg.qty},
             quantity = COALESCE(p.quantity, p.stock, 0) - ${agg.qty},
             updated_at = NOW()
         FROM target t

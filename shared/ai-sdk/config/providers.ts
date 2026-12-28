@@ -129,6 +129,8 @@ export function estimateModelCostUsd(
   const ratesPer1M: Record<string, { inUsd: number; outUsd: number }> = {
     'groq:llama-3.3-70b-versatile': { inUsd: 0.59, outUsd: 0.79 },
     'groq:llama-3.1-8b-instant': { inUsd: 0.05, outUsd: 0.08 },
+    'groq:openai/gpt-oss-120b': { inUsd: 0.33, outUsd: 0.71 },
+    'groq:openai/gpt-oss-20b': { inUsd: 0.17, outUsd: 0.36 },
     'anthropic:claude-sonnet-4-5-20250929': { inUsd: 3.0, outUsd: 15.0 },
     'anthropic:claude-haiku-4-5-20251001': { inUsd: 1.0, outUsd: 5.0 },
     'google:gemini-2.5-flash': { inUsd: 0.15, outUsd: 0.6 },

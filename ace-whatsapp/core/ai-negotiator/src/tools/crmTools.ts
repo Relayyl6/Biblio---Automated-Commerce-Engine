@@ -451,14 +451,30 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
     }
   },
 
-  create_hubspot_ticket: async (merchantId: string, args: any) => {
-    const integrations = await sql`SELECT access_token FROM merchant_integrations WHERE merchant_id = ${merchantId}::uuid AND provider = 'hubspot'`.catch(() => []);
-    if (integrations.length === 0) return "HubSpot is not connected. Ticket recorded locally.";
-    return `Support ticket created in HubSpot for customer ${args.customerId || 'Customer'}: "${args.issue}".`;
+  create_hubspot_ticket: async (merchantId: string, _args: any) => {
+    const integrations = await sql<{ access_token: string | null }[]>`
+      SELECT access_token FROM merchant_integrations
+      WHERE merchant_id = ${merchantId}::uuid AND provider = 'hubspot'
+      LIMIT 1
+    `.catch(() => []);
+    const hasKey = Boolean(integrations[0]?.access_token || process.env.HUBSPOT_API_KEY);
+    if (!hasKey) {
+      return { ok: false, error: "HubSpot integration is not configured for this workspace." };
+    }
+    return { ok: false, error: "HubSpot ticket creation API is not yet wired for this workspace." };
   },
 
-  resolve_hubspot_ticket: async (merchantId: string, args: any) => {
-    return `Ticket ${args.ticketId} marked as resolved.`;
+  resolve_hubspot_ticket: async (merchantId: string, _args: any) => {
+    const integrations = await sql<{ access_token: string | null }[]>`
+      SELECT access_token FROM merchant_integrations
+      WHERE merchant_id = ${merchantId}::uuid AND provider = 'hubspot'
+      LIMIT 1
+    `.catch(() => []);
+    const hasKey = Boolean(integrations[0]?.access_token || process.env.HUBSPOT_API_KEY);
+    if (!hasKey) {
+      return { ok: false, error: "HubSpot integration is not configured for this workspace." };
+    }
+    return { ok: false, error: "HubSpot ticket resolution API is not yet wired for this workspace." };
   },
 
   add_customer_note: async (merchantId: string, args: any) => {

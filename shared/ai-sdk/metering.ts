@@ -35,7 +35,8 @@ export async function recordLlmCall(input: LlmCallMeterInput): Promise<LlmCallMe
   const cachedTok = Math.max(0, Math.floor(input.cachedTokens || 0));
   const totalTokens = inTok + outTok;
 
-  const costUsd = estimateModelCostUsd(input.modelId, inTok, outTok);
+  const qualifiedModelKey = input.modelId.includes(":") ? input.modelId : `${input.provider}:${input.modelId}`;
+  const costUsd = estimateModelCostUsd(qualifiedModelKey, inTok, outTok);
   let costNgn = 0;
   try {
     const fxRate = await getLiveUsdNgnRate();

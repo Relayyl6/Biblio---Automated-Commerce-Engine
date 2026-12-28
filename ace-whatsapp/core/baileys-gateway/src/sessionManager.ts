@@ -76,6 +76,43 @@ const localDedupeMap = new Map<string, number>();
 function startSessionHeartbeat(vendorId: string, merchantId?: string) {
   stopSessionHeartbeat(vendorId);
   const pulse = async () => {
+    // ── Lightweight socket watchdog ─────────────────────────────────────────
+    const liveSock = sessions.get(vendorId);
+    const readyState = (liveSock as any)?.ws?.readyState;
+    const isPairingNow = (pairingActiveUntil.get(vendorId) ?? 0) > Date.now();
+    if (liveSock && !isPairingNow && (readyState === 2 || readyState === 3)) {
+      const badTicks = (unhealthySocketTicks.get(vendorId) ?? 0) + 1;
+      unhealthySocketTicks.set(vendorId, badTicks);
+      logger.warn(
+        { vendorId, readyState, badTicks },
+        "[SessionManager] Watchdog detected closing/closed WebSocket in active session map"
+      );
+      if (badTicks >= 2) {
+        unhealthySocketTicks.delete(vendorId);
+        stopSessionHeartbeat(vendorId);
+        sessions.delete(vendorId);
+        sessionConnectedAt.delete(vendorId);
+        if (merchantId) merchantToVendor.delete(merchantId);
+        try {
+          liveSock.ev.removeAllListeners("connection.update");
+          liveSock.ev.removeAllListeners("creds.update");
+          liveSock.ev.removeAllListeners("messages.upsert");
+          liveSock.ev.removeAllListeners("presence.update");
+          liveSock.end(undefined);
+        } catch {}
+        scheduleReconnect(vendorId, 1_500);
+        return;
+      }
+    } else {
+      unhealthySocketTicks.delete(vendorId);
+    }
+
+    // ── Guard against leaked staged pairing state after window expires ──────
+    if (pendingFreshKeyWipe.has(vendorId) && !isPairingNow && !liveSock?.authState?.creds?.registered) {
+      rollbackStagedPairing(vendorId, "pairing window expired (watchdog cleanup)");
+      return;
+    }
+
     const leaseKey = `lease:wa_session:${vendorId}`;
     const hbKey = `heartbeat:wa_session:${vendorId}`;
     const payload = JSON.stringify({
@@ -86,8 +123,12 @@ function startSessionHeartbeat(vendorId: string, merchantId?: string) {
       ts: Date.now(),
     });
     if (!isRedisQuotaExceeded()) {
-      await redis.set(leaseKey, WORKER_ID, "EX", SESSION_LEASE_TTL_SEC).catch(() => {});
-      await redis.set(hbKey, payload, "EX", HEARTBEAT_TTL_SEC).catch(() => {});
+      await redis.set(leaseKey, WORKER_ID, "EX", SESSION_LEASE_TTL_SEC).catch(err =>
+        logger.warn({ err, vendorId }, "[SessionManager] Heartbeat lease Redis write failed")
+      );
+      await redis.set(hbKey, payload, "EX", HEARTBEAT_TTL_SEC).catch(err =>
+        logger.warn({ err, vendorId }, "[SessionManager] Heartbeat Redis write failed")
+      );
     }
     await sql`
       UPDATE whatsapp_sessions
@@ -95,7 +136,7 @@ function startSessionHeartbeat(vendorId: string, merchantId?: string) {
           lease_expires_at = NOW() + INTERVAL '60 seconds',
           last_heartbeat_at = NOW(), updated_at = NOW()
       WHERE vendor_id = ${vendorId}::uuid
-    `.catch(() => {});
+    `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] Heartbeat DB update failed"));
   };
   void pulse();
   const timer = setInterval(() => void pulse(), HEARTBEAT_INTERVAL_MS);
@@ -117,6 +158,7 @@ import { Boom } from "@hapi/boom";
 import P from "pino";
 import { redis, sql, isRedisQuotaExceeded } from "@ace/shared/clients";
 import { classifyAndRoute } from "./messageClassifier.js";
+import { markAiSentMessage, cacheMessageForRetry, getCachedMessage } from "./outboundAdapter.js";
 
 const logger = P({ level: "info" });
 
@@ -206,7 +248,56 @@ const credsCache = new Map<string, AuthenticationCreds>();
 // Stage fresh pairing creds & Signal keys in memory until the new session reaches 'open'
 // so a transient pairing failure/timeout never destroys an existing working session.
 const pendingFreshKeyWipe = new Set<string>();
+const pendingFreshKeyWipeHadCreds = new Set<string>();
 const stagedPairingKeys = new Map<string, Record<string, Record<string, unknown>>>();
+// Watchdog & telemetry trackers per vendor
+const sessionConnectedAt = new Map<string, number>();
+const lastInboundAt = new Map<string, number>();
+const lastOutboundAt = new Map<string, number>();
+const unhealthySocketTicks = new Map<string, number>();
+
+export function recordOutboundActivity(idOrMerchantId: string): void {
+  const vendorId = merchantToVendor.get(idOrMerchantId) ?? idOrMerchantId;
+  lastOutboundAt.set(vendorId, Date.now());
+}
+
+function detachAndEndSocket(sock: WASocket | undefined): void {
+  if (!sock) return;
+  try {
+    sock.ev.removeAllListeners("connection.update");
+    sock.ev.removeAllListeners("creds.update");
+    sock.ev.removeAllListeners("messages.upsert");
+    sock.ev.removeAllListeners("presence.update");
+    sock.end(undefined);
+  } catch {}
+}
+
+function rollbackStagedPairing(vendorId: string, reason: string, merchantId?: string): void {
+  const hadCreds = pendingFreshKeyWipeHadCreds.has(vendorId);
+  pendingFreshKeyWipe.delete(vendorId);
+  pendingFreshKeyWipeHadCreds.delete(vendorId);
+  stagedPairingKeys.delete(vendorId);
+  pairingActiveUntil.delete(vendorId);
+  pendingPairingRestart.delete(vendorId);
+  lastQrCode.delete(vendorId);
+  credsCache.delete(vendorId);
+  stopSessionHeartbeat(vendorId);
+  unhealthySocketTicks.delete(vendorId);
+  const failedSock = sessions.get(vendorId);
+  if (failedSock) {
+    detachAndEndSocket(failedSock);
+    sessions.delete(vendorId);
+  }
+  sessionConnectedAt.delete(vendorId);
+  if (merchantId) {
+    merchantToVendor.delete(merchantId);
+  }
+  logger.warn({ vendorId, hadCreds, reason }, "[SessionManager] Rolled back staged pairing state");
+  if (hadCreds) {
+    statusMessages.set(vendorId, "Pairing expired — restoring previous connection...");
+    scheduleReconnect(vendorId, 2_000);
+  }
+}
 
 // Per-vendor FIFO write serializer to prevent race conditions on simultaneous session updates.
 // Automatically pruned on completion to prevent Promise closure memory leaks.
@@ -688,6 +779,10 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
   credsCache.set(vendorId, creds);
 
   if (!creds.registered && !effectiveIsPairing) {
+    if (pendingFreshKeyWipe.has(vendorId)) {
+      rollbackStagedPairing(vendorId, "unregistered session outside pairing window");
+      return null;
+    }
     logger.info({ vendorId }, "Unregistered vendor, skipping boot to prevent zombie socket.");
     return null;
   }
@@ -715,15 +810,9 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
     retryRequestDelayMs: 500,
     getMessage: async (key) => {
       // Baileys needs this to decrypt retries and polls.
+      // Checks bounded in-memory LRU first, then Redis.
       // Must return undefined on cache miss (never empty object) to avoid retry loops.
-      if (!key?.id || isRedisQuotaExceeded()) return undefined;
-      try {
-        const raw = await redis.get(`msg_cache:${key.id}`);
-        if (!raw) return undefined;
-        return JSON.parse(raw, BufferJSON.reviver);
-      } catch {
-        return undefined;
-      }
+      return getCachedMessage(key?.id);
     },
   });
 
@@ -755,6 +844,15 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
     }
 
     if (connection === "close") {
+      // Ignore late close events from a stale replaced socket
+      const activeSock = sessions.get(vendorId);
+      if (activeSock && activeSock !== sock) {
+        logger.debug({ vendorId }, "[SessionManager] Ignoring close event from stale replaced socket");
+        return;
+      }
+      sessionConnectedAt.delete(vendorId);
+      unhealthySocketTicks.delete(vendorId);
+
       const boomError = lastDisconnect?.error as Boom | undefined;
       const statusCode =
         boomError?.output?.statusCode ??
@@ -800,7 +898,7 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
           UPDATE vendors
           SET last_error = ${failureMessage}, updated_at = now()
           WHERE id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] Failed to persist last_error to DB"));
       }
 
       // Clean up socket instance and registry.
@@ -810,13 +908,7 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
       if (vendor?.merchant_id) {
         merchantToVendor.delete(vendor.merchant_id);
       }
-      try {
-        sock.ev.removeAllListeners("connection.update");
-        sock.ev.removeAllListeners("creds.update");
-        sock.ev.removeAllListeners("messages.upsert");
-        sock.ev.removeAllListeners("presence.update");
-        sock.end(undefined);
-      } catch {}
+      detachAndEndSocket(sock);
 
       // 1. CONFIRMED FATAL STATES: 401 (logged out on phone), 403 (banned/forbidden),
       //    or 405 pairing failure while unregistered.
@@ -830,6 +922,7 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
         pairingActiveUntil.delete(vendorId);
         pendingPairingRestart.delete(vendorId);
         pendingFreshKeyWipe.delete(vendorId);
+        pendingFreshKeyWipeHadCreds.delete(vendorId);
         stagedPairingKeys.delete(vendorId);
         lastQrCode.delete(vendorId);
         credsCache.delete(vendorId);
@@ -846,44 +939,47 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
         if (preserveExistingCreds) {
           const existingRows = await sql<{ auth_creds: string | null }[]>`
             SELECT auth_creds FROM vendors WHERE id = ${vendorId}::uuid LIMIT 1
-          `.catch(() => []);
+          `.catch(err => {
+            logger.warn({ err, vendorId }, "[SessionManager] Failed to check existing auth_creds on 405");
+            return [];
+          });
           if (existingRows[0]?.auth_creds) {
             logger.warn({ vendorId }, "[SessionManager] Re-pair timed out (405) — preserving existing linked credentials");
             await sql`
               UPDATE vendors
               SET session_status = 'reconnecting', updated_at = now()
               WHERE id = ${vendorId}::uuid
-            `.catch(() => {});
+            `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB update reconnecting (405 preserve) failed"));
             await sql`
               UPDATE whatsapp_sessions
               SET state = 'reconnecting', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
               WHERE vendor_id = ${vendorId}::uuid
-            `.catch(() => {});
+            `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] whatsapp_sessions update (405 preserve) failed"));
             scheduleReconnect(vendorId, 2_000);
             return;
           }
         }
 
         if (!isRedisQuotaExceeded()) {
-          await redis.del(`baileys:creds:${vendorId}`).catch(() => {});
+          await redis.del(`baileys:creds:${vendorId}`).catch(err => logger.warn({ err, vendorId }, "[SessionManager] Redis creds del failed"));
           await deleteRedisKeysByPrefix(`baileys:keys:${vendorId}:`);
         }
 
         await sql`
           DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB keys delete on fatal close failed"));
 
         const fatalDbStatus = isUnregistered405 ? "disconnected" : "logged_out";
         await sql`
           UPDATE vendors
           SET session_status = ${fatalDbStatus}, auth_creds = NULL, updated_at = now()
           WHERE id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB vendors fatal status update failed"));
         await sql`
           UPDATE whatsapp_sessions
           SET state = ${fatalDbStatus}, owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
           WHERE vendor_id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB whatsapp_sessions fatal status update failed"));
 
         if (!isUnregistered405) {
           await alertVendorReprovision(vendorId).catch(err =>
@@ -913,12 +1009,12 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
             UPDATE vendors
             SET session_status = 'disconnected', last_error = ${haltMsg}, updated_at = now()
             WHERE id = ${vendorId}::uuid
-          `.catch(() => {});
+          `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB update disconnected (500 halt) failed"));
           await sql`
             UPDATE whatsapp_sessions
             SET state = 'disconnected', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
             WHERE vendor_id = ${vendorId}::uuid
-          `.catch(() => {});
+          `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] whatsapp_sessions update disconnected (500 halt) failed"));
           return;
         }
 
@@ -928,12 +1024,12 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
           UPDATE vendors
           SET session_status = 'reconnecting', updated_at = now()
           WHERE id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB update reconnecting (500 retry) failed"));
         await sql`
           UPDATE whatsapp_sessions
           SET state = 'reconnecting', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
           WHERE vendor_id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] whatsapp_sessions update reconnecting (500 retry) failed"));
         logger.warn({ vendorId, badCount, delayMs }, "[SessionManager] Preserving creds and retrying after 500 badSession");
         scheduleReconnect(vendorId, delayMs);
         return;
@@ -951,30 +1047,32 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
           UPDATE vendors
           SET session_status = 'conflict', updated_at = now()
           WHERE id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB update conflict (440) failed"));
         await sql`
           UPDATE whatsapp_sessions
           SET state = 'conflict', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
           WHERE vendor_id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] whatsapp_sessions update conflict (440) failed"));
 
         if (conflicts > 3) {
           const conflictMsg = "Halting auto-reconnect: 3 consecutive 440 conflicts detected. Session opened elsewhere.";
           logger.error({ vendorId, conflicts }, `[SessionManager] ${conflictMsg}`);
           lastSessionError.set(vendorId, conflictMsg);
           if (!isRedisQuotaExceeded()) {
-            await redis.setex(`baileys:last_error:${vendorId}`, 3600, conflictMsg).catch(() => {});
+            await redis.setex(`baileys:last_error:${vendorId}`, 3600, conflictMsg).catch(err =>
+              logger.warn({ err, vendorId }, "[SessionManager] Redis last_error write failed (440 halt)")
+            );
           }
           await sql`
             UPDATE vendors
             SET session_status = 'conflict', last_error = ${conflictMsg}, updated_at = now()
             WHERE id = ${vendorId}::uuid
-          `.catch(() => {});
+          `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB update conflict (440 halt) failed"));
           await sql`
             UPDATE whatsapp_sessions
             SET state = 'conflict', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
             WHERE vendor_id = ${vendorId}::uuid
-          `.catch(() => {});
+          `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] whatsapp_sessions update conflict (440 halt) failed"));
           return;
         }
 
@@ -995,12 +1093,12 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
         UPDATE vendors
         SET session_status = 'reconnecting', updated_at = now()
         WHERE id = ${vendorId}::uuid
-      `.catch(() => {});
+      `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB update reconnecting failed"));
       await sql`
         UPDATE whatsapp_sessions
         SET state = 'reconnecting', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
         WHERE vendor_id = ${vendorId}::uuid
-      `.catch(() => {});
+      `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] whatsapp_sessions update reconnecting failed"));
 
       // 4. 515 (restartRequired) or Active Pairing Window: Flush creds & reconnect cleanly
       const isPairingActive = (pairingActiveUntil.get(vendorId) ?? 0) > Date.now();
@@ -1027,12 +1125,12 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
           UPDATE vendors
           SET session_status = 'disconnected', last_error = 'Connection failed repeatedly. Reconnecting gently...', updated_at = now()
           WHERE id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] DB update disconnected (backoff) failed"));
         await sql`
           UPDATE whatsapp_sessions
           SET state = 'disconnected', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
           WHERE vendor_id = ${vendorId}::uuid
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] whatsapp_sessions update disconnected (backoff) failed"));
       }
 
       logger.info({ vendorId, attempt: attempts + 1, delayMs }, "Reconnecting Baileys session");
@@ -1053,28 +1151,44 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
       }
       reconnectAttempts.set(vendorId, 0);
 
-      // Commit staged pairing credentials & Signal keys now that the new session reached 'open'
+      // Commit staged pairing credentials & Signal keys now that the new session reached 'open'.
+      // ORDERING GUARANTEE: flush any pre-pairing queued writes -> delete OLD keys from Redis/PG
+      // -> delete pendingFreshKeyWipe flag -> persist NEW staged creds & keys.
       if (pendingFreshKeyWipe.has(vendorId)) {
+        await flushCreds(vendorId);
         if (!isRedisQuotaExceeded()) {
-          await redis.del(`baileys:creds:${vendorId}`).catch(() => {});
+          await redis.del(`baileys:creds:${vendorId}`).catch(err =>
+            logger.warn({ err, vendorId }, "[SessionManager] Failed to clear old Redis creds on open")
+          );
           await deleteRedisKeysByPrefix(`baileys:keys:${vendorId}:`);
         }
         await sql`
           DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vendorId}::uuid
         `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] Failed to clear old DB Signal keys on open"));
 
-        pendingFreshKeyWipe.delete(vendorId);
         const committedCreds = credsCache.get(vendorId) ?? creds;
-        await saveCredsToRedis(vendorId, committedCreds);
         const stagedKeys = stagedPairingKeys.get(vendorId);
         stagedPairingKeys.delete(vendorId);
+        pendingFreshKeyWipe.delete(vendorId);
+        pendingFreshKeyWipeHadCreds.delete(vendorId);
+
+        await saveCredsToRedis(vendorId, committedCreds);
         if (stagedKeys && Object.keys(stagedKeys).length > 0) {
           await buildKeyStore(vendorId).set(stagedKeys);
         }
+        logger.info(
+          { vendorId, stagedKeyTypes: stagedKeys ? Object.keys(stagedKeys).length : 0 },
+          "[SessionManager] Committed fresh staged pairing creds and Signal keys after open"
+        );
       }
 
+      sessionConnectedAt.set(vendorId, Date.now());
+      unhealthySocketTicks.delete(vendorId);
       sessions.set(vendorId, sock);
-      const vendorCfg = await loadVendorConfig(vendorId).catch(() => null);
+      const vendorCfg = await loadVendorConfig(vendorId).catch(err => {
+        logger.warn({ err, vendorId }, "[SessionManager] Failed to load vendor config on open");
+        return null;
+      });
       if (vendorCfg?.merchant_id) {
         merchantToVendor.set(vendorCfg.merchant_id, vendorId);
         logger.info({ vendorId, merchantId: vendorCfg.merchant_id }, "Mapped merchantId to vendor session");
@@ -1085,14 +1199,14 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
       await sql`
         UPDATE vendors SET session_status = 'connected', last_error = NULL, updated_at = now()
         WHERE id = ${vendorId}::uuid
-      `.catch(err => logger.warn({ err }, "[SessionManager] Non-critical DB update failed"));
+      `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] Non-critical DB update failed on open"));
       if (vendorCfg?.merchant_id) {
         await sql`
           INSERT INTO whatsapp_sessions (vendor_id, merchant_id, channel_type, state, owner_worker_id, connected_at, last_heartbeat_at)
           VALUES (${vendorId}::uuid, ${vendorCfg.merchant_id}::uuid, 'baileys', 'connected', ${WORKER_ID}, NOW(), NOW())
           ON CONFLICT (vendor_id) DO UPDATE SET
             state = 'connected', owner_worker_id = ${WORKER_ID}, last_heartbeat_at = NOW(), updated_at = NOW()
-        `.catch(() => {});
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] Failed to upsert whatsapp_sessions on open"));
       }
       logger.info({ vendorId }, "Baileys session connected successfully");
 
@@ -1141,20 +1255,30 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
 
         let targetJid = "";
         if (targetPhone) {
-          let bare = targetPhone.replace(/\D/g, "");
-          if (bare.startsWith("0") && bare.length === 11) {
-            bare = `234${bare.slice(1)}`;
+          const trimmedTarget = targetPhone.trim();
+          if (trimmedTarget.endsWith("@lid") || trimmedTarget.endsWith("@g.us")) {
+            targetJid = jidNormalizedUser(trimmedTarget);
+          } else {
+            let bare = (trimmedTarget.includes("@") ? jidNormalizedUser(trimmedTarget).split("@")[0] : trimmedTarget).replace(/\D/g, "");
+            if (bare.startsWith("0") && bare.length === 11) {
+              bare = `234${bare.slice(1)}`;
+            }
+            targetJid = bare ? `${bare}@s.whatsapp.net` : "";
           }
-          targetJid = `${bare}@s.whatsapp.net`;
         } else if (sock.user?.id) {
           targetJid = jidNormalizedUser(sock.user.id);
         }
 
         if (targetJid) {
           try {
-            await sock.sendMessage(targetJid, { text: welcomeText });
+            const sentMsg = await sock.sendMessage(targetJid, { text: welcomeText });
+            markAiSentMessage(sentMsg?.key?.id);
+            cacheMessageForRetry(sentMsg?.key?.id, sentMsg?.message);
+            lastOutboundAt.set(vendorId, Date.now());
             if (!isRedisQuotaExceeded()) {
-              await redis.set(welcomeRedisKey, "1").catch(() => {});
+              await redis.set(welcomeRedisKey, "1").catch(err =>
+                logger.warn({ err, vendorId }, "[SessionManager] Failed to set welcomeRedisKey")
+              );
             }
             logger.info({ vendorId, targetJid }, "Sent one-time Biblo WhatsApp welcome message to vendor");
 
@@ -1163,7 +1287,7 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
               await sql`
                 INSERT INTO merchant_agent_transcripts (merchant_id, channel, sender_role, content, metadata)
                 VALUES (${merchantId}, 'whatsapp', 'agent', ${welcomeText}, ${JSON.stringify({ type: 'onboarding_welcome', timestamp: Date.now() })}::jsonb)
-              `.catch(() => {});
+              `.catch(err => logger.warn({ err, vendorId, merchantId }, "[SessionManager] Failed to log onboarding welcome transcript"));
 
               if (!isRedisQuotaExceeded()) {
                 await redis.publish(`agent:stream:${merchantId}`, JSON.stringify({
@@ -1171,7 +1295,7 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
                   sender_role: 'agent',
                   content: welcomeText,
                   created_at: new Date().toISOString()
-                })).catch(() => {});
+                })).catch(err => logger.warn({ err, vendorId, merchantId }, "[SessionManager] Failed to publish onboarding welcome stream"));
               }
             }
           } catch (err) {
@@ -1227,7 +1351,8 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
     logger.info({ vendorId, type, count: messages.length }, "[SessionManager] messages.upsert received");
     if (type !== "notify" && type !== "append") return;
 
-    const MAX_APPEND_AGE_MS = 30 * 60 * 1000;
+    const MAX_APPEND_LOG_AGE_MS = 2 * 60 * 60 * 1000; // Log missed DMs up to 2 hours old
+    const MAX_APPEND_REPLY_AGE_MS = 20 * 60 * 1000;   // Only auto-reply to messages < 20 min old
 
     for (const msg of messages) {
       if (!msg.message) continue;
@@ -1243,19 +1368,28 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
         continue;
       }
 
-      // On history 'append' bursts during reconnects, only process messages from the last 30 mins
+      // On history 'append' bursts during reconnects (e.g. after laptop sleep):
+      // log missed DMs up to 2h old idempotently, but only trigger AI replies for < 20m old.
+      let skipAutoReply = false;
       if (type === "append") {
         const tsMs = Number(msg.messageTimestamp || 0) * 1000;
-        if (!tsMs || Date.now() - tsMs > MAX_APPEND_AGE_MS) {
+        const ageMs = tsMs ? Date.now() - tsMs : Infinity;
+        if (!tsMs || ageMs > MAX_APPEND_LOG_AGE_MS) {
           continue;
         }
+        skipAutoReply = ageMs > MAX_APPEND_REPLY_AGE_MS;
       }
 
-      // Cache message content for getMessage() retry handling
-      if (msg.key.id && msg.message && !isRedisQuotaExceeded()) {
-        await redis
-          .setex(`msg_cache:${msg.key.id}`, 3600, JSON.stringify(msg.message, BufferJSON.replacer))
-          .catch(err => logger.warn({ err }, "[SessionManager] Failed to cache inbound message"));
+      // Update live inbound/outbound activity timestamps
+      if (msg.key.fromMe) {
+        lastOutboundAt.set(vendorId, Date.now());
+      } else {
+        lastInboundAt.set(vendorId, Date.now());
+      }
+
+      // Cache message content in bounded local LRU + Redis for getMessage() retry handling
+      if (msg.key.id && msg.message) {
+        cacheMessageForRetry(msg.key.id, msg.message);
       }
 
       // Deduplicate — Baileys can re-deliver the same message ID on reconnect (in-memory fallback if Redis quota exhausted)
@@ -1284,18 +1418,40 @@ export async function createSession(vendorId: string, isPairing = false, forceFr
         }
       }
       if (!isNew) {
-        logger.debug({ msgId: msg.key.id }, "Duplicate Baileys message — skipping");
+        logger.debug({ msgId: msg.key.id, vendorId }, "Duplicate Baileys message — skipping");
+        continue;
+      }
+
+      let loadedVendor: VendorConfig;
+      try {
+        loadedVendor = await withRetry(
+          () => loadVendorConfig(vendorId),
+          `loadVendorConfig:${vendorId}`
+        );
+      } catch (err) {
+        logger.error({ err, vendorId, msgId: msg.key.id }, "[SessionManager] Failed to load vendor config for message");
         continue;
       }
 
       try {
-        const vendor = await withRetry(
-          () => loadVendorConfig(vendorId),
-          `loadVendorConfig:${vendorId}`
+        const route = await classifyAndRoute(msg, loadedVendor, sock, { skipAutoReply });
+        logger.info(
+          {
+            vendorId,
+            merchantId: loadedVendor.merchant_id,
+            msgId: msg.key.id,
+            fromMe: Boolean(msg.key.fromMe),
+            upsertType: type,
+            skipAutoReply,
+            route,
+          },
+          "[SessionManager] Message classified and routed"
         );
-        await classifyAndRoute(msg, vendor, sock);
       } catch (err) {
-        logger.error({ err, vendorId, msgId: msg.key.id }, "Error routing message after retries");
+        logger.error(
+          { err, vendorId, merchantId: loadedVendor.merchant_id, msgId: msg.key.id, fromMe: Boolean(msg.key.fromMe) },
+          "[SessionManager] classifyAndRoute failed"
+        );
       }
     }
   });
@@ -1343,21 +1499,21 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
   // Snapshot whether durable creds exist so a transient pairing failure/timeout never destroys a working session
   const existingCredRows = await sql<{ auth_creds: string | null }[]>`
     SELECT auth_creds FROM vendors WHERE id = ${effectiveVendorId}::uuid LIMIT 1
-  `.catch(() => []);
+  `.catch(err => {
+    logger.warn({ err, vendorId: effectiveVendorId }, "[SessionManager] Failed to snapshot existing auth_creds before pairing");
+    return [];
+  });
   const hadExistingCreds = Boolean(existingCredRows[0]?.auth_creds);
 
+  stopSessionHeartbeat(effectiveVendorId);
+  unhealthySocketTicks.delete(effectiveVendorId);
+  sessionConnectedAt.delete(effectiveVendorId);
   credsCache.delete(effectiveVendorId);
   lastSessionError.delete(effectiveVendorId);
   stagedPairingKeys.delete(effectiveVendorId);
   if (sessions.has(effectiveVendorId)) {
     const oldSock = sessions.get(effectiveVendorId)!;
-    try {
-      oldSock.ev.removeAllListeners("connection.update");
-      oldSock.ev.removeAllListeners("creds.update");
-      oldSock.ev.removeAllListeners("messages.upsert");
-      oldSock.ev.removeAllListeners("presence.update");
-      oldSock.end(undefined);
-    } catch {}
+    detachAndEndSocket(oldSock);
     sessions.delete(effectiveVendorId);
   }
   if (vendor?.merchant_id) {
@@ -1367,32 +1523,16 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
   // Stage fresh pairing in memory — old durable auth_creds / vendor_baileys_keys / Redis keys are only
   // wiped once the new session actually reaches 'open' (or on explicit disconnect).
   pendingFreshKeyWipe.add(effectiveVendorId);
+  if (hadExistingCreds) {
+    pendingFreshKeyWipeHadCreds.add(effectiveVendorId);
+  } else {
+    pendingFreshKeyWipeHadCreds.delete(effectiveVendorId);
+  }
   pairingActiveUntil.set(effectiveVendorId, Date.now() + 120_000);
   pendingPairingRestart.add(effectiveVendorId);
 
   const cleanupFailedPair = () => {
-    pendingFreshKeyWipe.delete(effectiveVendorId);
-    stagedPairingKeys.delete(effectiveVendorId);
-    pairingActiveUntil.delete(effectiveVendorId);
-    pendingPairingRestart.delete(effectiveVendorId);
-    credsCache.delete(effectiveVendorId);
-    const failedSock = sessions.get(effectiveVendorId);
-    if (failedSock) {
-      try {
-        failedSock.ev.removeAllListeners("connection.update");
-        failedSock.ev.removeAllListeners("creds.update");
-        failedSock.ev.removeAllListeners("messages.upsert");
-        failedSock.ev.removeAllListeners("presence.update");
-        failedSock.end(undefined);
-      } catch {}
-      sessions.delete(effectiveVendorId);
-    }
-    if (vendor?.merchant_id) {
-      merchantToVendor.delete(vendor.merchant_id);
-    }
-    if (hadExistingCreds) {
-      scheduleReconnect(effectiveVendorId, 2_000);
-    }
+    rollbackStagedPairing(effectiveVendorId, "pairVendorNumber failed or timed out", vendor?.merchant_id);
   };
 
   let sock: WASocket | null;
@@ -1415,6 +1555,13 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
           clearTimeout(timeout);
           logger.info({ vendorId: effectiveVendorId }, "Socket ready, proceeding to request pairing code");
           resolve();
+        } else if (update.connection === "close") {
+          const code = update.lastDisconnect?.error?.output?.statusCode ?? update.lastDisconnect?.error?.statusCode;
+          // 515 restartRequired is part of the normal handshake flow — keep waiting
+          if (code === DisconnectReason.restartRequired || code === 515) return;
+          sock!.ev.off("connection.update", handler);
+          clearTimeout(timeout);
+          reject(new Error(`Socket closed during pairing handshake (code ${code ?? "unknown"})`));
         }
       };
 
@@ -1426,7 +1573,9 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
       logger.info({ vendorId: effectiveVendorId, phone: normalised }, "Requesting pairing code from WhatsApp servers");
       const code = await sock.requestPairingCode(normalised);
       if (!isRedisQuotaExceeded()) {
-        await redis.del(`baileys:last_error:${effectiveVendorId}`).catch(() => {});
+        await redis.del(`baileys:last_error:${effectiveVendorId}`).catch(err =>
+          logger.warn({ err, vendorId: effectiveVendorId }, "[SessionManager] Failed to clear last_error in Redis")
+        );
       }
       await sql`
         UPDATE vendors
@@ -1435,7 +1584,7 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
             last_error = NULL,
             updated_at = now()
         WHERE id = ${effectiveVendorId}::uuid
-      `.catch(err => logger.warn({ err }, "[SessionManager] DB update failed"));
+      `.catch(err => logger.warn({ err, vendorId: effectiveVendorId }, "[SessionManager] DB update failed"));
       statusMessages.set(effectiveVendorId, "Code ready — enter it on WhatsApp Linked Devices");
       logger.info({ vendorId: effectiveVendorId, codeIssued: true }, "Pairing code issued successfully");
       return {
@@ -1447,8 +1596,7 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
       };
     }
 
-    pendingFreshKeyWipe.delete(effectiveVendorId);
-    stagedPairingKeys.delete(effectiveVendorId);
+    // Do NOT delete pendingFreshKeyWipe/stagedPairingKeys here — let the `open` handler commit them atomically
     return {
       code: "already_registered",
       qr: null,
@@ -1474,7 +1622,10 @@ export async function disconnectVendorSession(idOrMerchantId: string): Promise<v
   pairingActiveUntil.delete(vendorId);
   pendingPairingRestart.delete(vendorId);
   pendingFreshKeyWipe.delete(vendorId);
+  pendingFreshKeyWipeHadCreds.delete(vendorId);
   stagedPairingKeys.delete(vendorId);
+  sessionConnectedAt.delete(vendorId);
+  unhealthySocketTicks.delete(vendorId);
   lastQrCode.delete(vendorId);
   lastSessionError.delete(vendorId);
   consecutiveConflictCount.delete(vendorId);
@@ -1486,12 +1637,8 @@ export async function disconnectVendorSession(idOrMerchantId: string): Promise<v
   if (sock) {
     try {
       await sock.logout().catch(() => {});
-      sock.ev.removeAllListeners("connection.update");
-      sock.ev.removeAllListeners("creds.update");
-      sock.ev.removeAllListeners("messages.upsert");
-      sock.ev.removeAllListeners("presence.update");
-      sock.end(undefined);
     } catch {}
+    detachAndEndSocket(sock);
     sessions.delete(vendorId);
   }
   if (vendor?.merchant_id) {
@@ -1506,17 +1653,19 @@ export async function disconnectVendorSession(idOrMerchantId: string): Promise<v
     ]);
   }
 
-  await sql`DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vendorId}::uuid`.catch(() => {});
+  await sql`DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vendorId}::uuid`.catch(err =>
+    logger.warn({ err, vendorId }, "[SessionManager] Failed to delete DB keys on disconnect")
+  );
   await sql`
     UPDATE vendors
     SET session_status = 'logged_out', auth_creds = NULL, last_error = NULL, updated_at = now()
     WHERE id = ${vendorId}::uuid OR merchant_id = ${idOrMerchantId}::uuid
-  `.catch(() => {});
+  `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] Failed to mark vendor logged_out on disconnect"));
   await sql`
     UPDATE whatsapp_sessions
     SET state = 'logged_out', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
     WHERE vendor_id = ${vendorId}::uuid OR merchant_id = ${idOrMerchantId}::uuid
-  `.catch(() => {});
+  `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] Failed to mark whatsapp_sessions logged_out on disconnect"));
 }
 
 // ─── Public accessors ─────────────────────────────────────────────────────────
@@ -1540,20 +1689,47 @@ export async function getSessionStatus(vendorId: string) {
   if (!lastError && !isRedisQuotaExceeded()) {
     lastError = (await redis.get(`baileys:last_error:${resolvedId}`).catch(() => null)) ?? undefined;
   }
-  const rows = await sql<{ session_status: string; last_error: string | null }[]>`
-    SELECT session_status, last_error FROM vendors WHERE id = ${vendorId}::uuid OR merchant_id = ${vendorId}::uuid LIMIT 1
-  `.catch(() => []);
+  const rows = await sql<{ id: string; session_status: string; last_error: string | null; has_db_creds: boolean }[]>`
+    SELECT id, session_status, last_error, (auth_creds IS NOT NULL) AS has_db_creds
+    FROM vendors
+    WHERE id = ${vendorId}::uuid OR merchant_id = ${vendorId}::uuid
+    LIMIT 1
+  `.catch(err => {
+    logger.warn({ err, vendorId }, "[SessionManager] Failed to query vendor session status");
+    return [];
+  });
+
+  const targetVendorId = rows[0]?.id ?? resolvedId;
+  const keyCountRows = await sql<{ count: number }[]>`
+    SELECT COUNT(*)::int AS count FROM vendor_baileys_keys WHERE vendor_id = ${targetVendorId}::uuid
+  `.catch(err => {
+    logger.warn({ err, vendorId: targetVendorId }, "[SessionManager] Failed to count signal keys");
+    return [{ count: 0 }];
+  });
 
   const dbStatus = rows[0]?.session_status ?? (active ? "connected" : "unknown");
   // Report real live socket state — never lie with a stale DB 'connected' row when no socket is open.
   const isConnected = active && !isPairing && dbStatus !== "logged_out" && dbStatus !== "conflict";
 
+  const connectedAtMs = sessionConnectedAt.get(resolvedId);
+  const uptimeSec = isConnected && connectedAtMs ? Math.max(0, Math.floor((Date.now() - connectedAtMs) / 1000)) : 0;
+  const inMs = lastInboundAt.get(resolvedId) ?? lastInboundAt.get(targetVendorId) ?? 0;
+  const outMs = lastOutboundAt.get(resolvedId) ?? lastOutboundAt.get(targetVendorId) ?? 0;
+  const lastMsgMs = Math.max(inMs, outMs);
+
   return {
-    vendorId: resolvedId,
+    vendorId: targetVendorId,
     connected: isConnected,
     inMemory: active,
     dbStatus,
     isPairing,
+    hasDbCreds: Boolean(rows[0]?.has_db_creds),
+    signalKeyCount: keyCountRows[0]?.count ?? 0,
+    lastMessageAt: lastMsgMs > 0 ? new Date(lastMsgMs).toISOString() : null,
+    lastInboundAt: inMs > 0 ? new Date(inMs).toISOString() : null,
+    lastOutboundAt: outMs > 0 ? new Date(outMs).toISOString() : null,
+    reconnectAttempt: reconnectAttempts.get(resolvedId) ?? reconnectAttempts.get(targetVendorId) ?? 0,
+    uptimeSec,
     qr: isPairing ? (lastQrCode.get(resolvedId) ?? null) : null,
     statusMessage:
       statusMessages.get(resolvedId) ??

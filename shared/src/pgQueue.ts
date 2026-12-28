@@ -135,73 +135,79 @@ export interface WorkerLike<T = any> extends EventEmitter {
 
 // ─── Lazy schema bootstrap (runs once per process) ──────────────────────────
 
+const PG_JOBS_DDL_LOCK_KEY = 88442211;
 let ensureTablePromise: Promise<void> | null = null;
 
 export function ensurePgJobsTable(): Promise<void> {
   if (!ensureTablePromise) {
     ensureTablePromise = (async () => {
-      await sql`
-        CREATE TABLE IF NOT EXISTS pg_jobs (
-          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          queue_name TEXT NOT NULL,
-          job_name TEXT NOT NULL,
-          payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-          status TEXT NOT NULL DEFAULT 'waiting',
-          attempts INT NOT NULL DEFAULT 0,
-          max_attempts INT NOT NULL DEFAULT 3,
-          backoff_ms INT NOT NULL DEFAULT 2000,
-          backoff_type TEXT NOT NULL DEFAULT 'exponential',
-          run_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          locked_at TIMESTAMPTZ,
-          last_error TEXT,
-          dedupe_key TEXT,
-          repeat_pattern TEXT,
-          repeat_every_ms INT,
-          remove_on_complete BOOLEAN NOT NULL DEFAULT true,
-          remove_on_fail BOOLEAN NOT NULL DEFAULT false,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          UNIQUE (queue_name, dedupe_key)
-        )
-      `;
-      await sql`
-        ALTER TABLE pg_jobs
-        ADD COLUMN IF NOT EXISTS repeat_every_ms INT
-      `;
-      await sql`
-        ALTER TABLE pg_jobs
-        ADD COLUMN IF NOT EXISTS remove_on_fail BOOLEAN NOT NULL DEFAULT false
-      `;
-      // Migrate legacy global UNIQUE(dedupe_key) to per-queue UNIQUE(queue_name, dedupe_key)
-      await sql`
-        DO $$
-        BEGIN
-          IF EXISTS (
-            SELECT 1 FROM pg_constraint
-            WHERE conrelid = 'pg_jobs'::regclass
-              AND conname = 'pg_jobs_dedupe_key_key'
-          ) THEN
-            ALTER TABLE pg_jobs DROP CONSTRAINT pg_jobs_dedupe_key_key;
-          END IF;
-          IF NOT EXISTS (
-            SELECT 1 FROM pg_constraint
-            WHERE conrelid = 'pg_jobs'::regclass
-              AND conname = 'pg_jobs_queue_dedupe_key'
-          ) THEN
-            ALTER TABLE pg_jobs ADD CONSTRAINT pg_jobs_queue_dedupe_key UNIQUE (queue_name, dedupe_key);
-          END IF;
-        END $$;
-      `;
-      await sql`
-        CREATE INDEX IF NOT EXISTS idx_pg_jobs_waiting
-        ON pg_jobs (queue_name, run_at)
-        WHERE status = 'waiting'
-      `;
-      await sql`
-        CREATE INDEX IF NOT EXISTS idx_pg_jobs_active
-        ON pg_jobs (queue_name, locked_at)
-        WHERE status = 'active'
-      `;
+      // Use a transaction-scoped advisory lock (PgBouncer/Neon transaction-mode safe)
+      // so concurrent service boots never deadlock on ALTER TABLE / CREATE INDEX.
+      await sql.begin(async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(${PG_JOBS_DDL_LOCK_KEY})`;
+        await tx`
+          CREATE TABLE IF NOT EXISTS pg_jobs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            queue_name TEXT NOT NULL,
+            job_name TEXT NOT NULL,
+            payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+            status TEXT NOT NULL DEFAULT 'waiting',
+            attempts INT NOT NULL DEFAULT 0,
+            max_attempts INT NOT NULL DEFAULT 3,
+            backoff_ms INT NOT NULL DEFAULT 2000,
+            backoff_type TEXT NOT NULL DEFAULT 'exponential',
+            run_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            locked_at TIMESTAMPTZ,
+            last_error TEXT,
+            dedupe_key TEXT,
+            repeat_pattern TEXT,
+            repeat_every_ms INT,
+            remove_on_complete BOOLEAN NOT NULL DEFAULT true,
+            remove_on_fail BOOLEAN NOT NULL DEFAULT false,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (queue_name, dedupe_key)
+          )
+        `;
+        await tx`
+          ALTER TABLE pg_jobs
+          ADD COLUMN IF NOT EXISTS repeat_every_ms INT
+        `;
+        await tx`
+          ALTER TABLE pg_jobs
+          ADD COLUMN IF NOT EXISTS remove_on_fail BOOLEAN NOT NULL DEFAULT false
+        `;
+        // Migrate legacy global UNIQUE(dedupe_key) to per-queue UNIQUE(queue_name, dedupe_key)
+        await tx`
+          DO $$
+          BEGIN
+            IF EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'pg_jobs'::regclass
+                AND conname = 'pg_jobs_dedupe_key_key'
+            ) THEN
+              ALTER TABLE pg_jobs DROP CONSTRAINT pg_jobs_dedupe_key_key;
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'pg_jobs'::regclass
+                AND conname = 'pg_jobs_queue_dedupe_key'
+            ) THEN
+              ALTER TABLE pg_jobs ADD CONSTRAINT pg_jobs_queue_dedupe_key UNIQUE (queue_name, dedupe_key);
+            END IF;
+          END $$;
+        `;
+        await tx`
+          CREATE INDEX IF NOT EXISTS idx_pg_jobs_waiting
+          ON pg_jobs (queue_name, run_at)
+          WHERE status = 'waiting'
+        `;
+        await tx`
+          CREATE INDEX IF NOT EXISTS idx_pg_jobs_active
+          ON pg_jobs (queue_name, locked_at)
+          WHERE status = 'active'
+        `;
+      });
     })().catch((err) => {
       // Allow retry on transient DB connectivity errors
       ensureTablePromise = null;
@@ -473,9 +479,9 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
 
     const payloadJson = jsonb(data ?? {});
 
-    try {
-      const inserted = delayMs > 0
-        ? await sql<PgJobRow[]>`
+    const tryInsert = () =>
+      delayMs > 0
+        ? sql<PgJobRow[]>`
             INSERT INTO pg_jobs (
               queue_name,
               job_name,
@@ -511,7 +517,7 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
             ON CONFLICT (queue_name, dedupe_key) DO NOTHING
             RETURNING *
           `
-        : await sql<PgJobRow[]>`
+        : sql<PgJobRow[]>`
             INSERT INTO pg_jobs (
               queue_name,
               job_name,
@@ -548,6 +554,8 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
             RETURNING *
           `;
 
+    try {
+      const inserted = await tryInsert();
       if (inserted.length > 0) {
         return buildHandleFromRow<T>(inserted[0]);
       }
@@ -562,6 +570,21 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
         `;
         if (existing.length > 0) {
           return buildHandleFromRow<T>(existing[0]);
+        }
+
+        // Guard against concurrent delete between INSERT ... ON CONFLICT DO NOTHING and SELECT.
+        const retried = await tryInsert();
+        if (retried.length > 0) {
+          return buildHandleFromRow<T>(retried[0]);
+        }
+        const existingAfterRetry = await sql<PgJobRow[]>`
+          SELECT * FROM pg_jobs
+          WHERE queue_name = ${this.name}
+            AND dedupe_key = ${dedupeKey}
+          LIMIT 1
+        `;
+        if (existingAfterRetry.length > 0) {
+          return buildHandleFromRow<T>(existingAfterRetry[0]);
         }
       }
 
@@ -665,6 +688,7 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
       FROM pg_jobs
       WHERE queue_name = ${this.name}
         AND (repeat_pattern IS NOT NULL OR repeat_every_ms IS NOT NULL)
+        AND status IN ('waiting', 'active', 'delayed')
       ORDER BY run_at ASC
     `;
     return rows.map((r) => ({

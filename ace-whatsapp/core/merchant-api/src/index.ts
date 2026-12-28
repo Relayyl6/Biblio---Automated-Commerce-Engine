@@ -112,6 +112,29 @@ function normalizeChatKey(raw: string): string {
   return bareUser;
 }
 
+const BAILEYS_DIAGNOSTIC_KEYS = [
+  "statusMessage",
+  "lastError",
+  "inMemory",
+  "hasDbCreds",
+  "signalKeyCount",
+  "lastInboundAt",
+  "lastOutboundAt",
+] as const;
+
+function pickBaileysDiagnostics(
+  data?: Record<string, unknown>
+): Record<string, unknown> {
+  if (!data) return {};
+  const out: Record<string, unknown> = {};
+  for (const key of BAILEYS_DIAGNOSTIC_KEYS) {
+    if (data[key] !== undefined) {
+      out[key] = data[key];
+    }
+  }
+  return out;
+}
+
 async function fetchLiveBaileysConnected(vendorId: string): Promise<{
   reachable: boolean;
   connected: boolean;
@@ -2813,19 +2836,49 @@ app.post("/vendors/:vendorId/pair", async (req, reply) => {
     WHERE id = ${vendorId}::uuid
   `;
 
-  // Forward to the Baileys gateway — it manages the WebSocket sessions
+  // Forward to the Baileys gateway — it manages the WebSocket sessions.
+  // Never wipe DB auth_creds on pairing failure or timeout.
   try {
     const res = await fetch(`${BAILEYS_GATEWAY_URL}/pair`, {
       method: "POST",
       headers: getBaileysInternalHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ vendorId, phoneNumber: cleanPhone }),
+      signal: AbortSignal.timeout(40_000),
     });
-    const data = await res.json() as Record<string, unknown>;
-    if (!res.ok) return reply.code(502).send(data);
+    const rawText = await res.text();
+    let data: Record<string, unknown> = {};
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        data = {};
+      }
+    }
+    if (!res.ok) {
+      const errorText =
+        (typeof data.error === "string" && data.error.trim()) ||
+        (typeof data.message === "string" && data.message.trim()) ||
+        (rawText && rawText.trim().slice(0, 300)) ||
+        `Baileys gateway returned HTTP ${res.status} while requesting pairing code.`;
+      return reply.code(res.status >= 400 && res.status < 600 ? 502 : 502).send({
+        ...data,
+        ok: false,
+        error: errorText,
+      });
+    }
     return reply.send(data);
-  } catch (err) {
+  } catch (err: any) {
+    const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError";
+    if (isTimeout) {
+      return reply.code(504).send({
+        ok: false,
+        error: "Pairing request timed out after 40s waiting for the Baileys gateway. Existing credentials were preserved — please retry.",
+      });
+    }
+    const detail = typeof err?.message === "string" && err.message.trim() ? ` (${err.message.trim()})` : "";
     return reply.code(502).send({
-      error: "Baileys gateway unavailable — is it running? (npm run baileys-gateway)",
+      ok: false,
+      error: `Baileys gateway unavailable${detail} — is it running? (npm run baileys-gateway). Existing credentials were preserved.`,
     });
   }
 });
@@ -2889,14 +2942,16 @@ app.get("/vendors/:vendorId/status", async (req, reply) => {
   const live = await fetchLiveBaileysConnected(activeVendorId);
   const gatewayStatus = live.data ?? {};
   const { vendorId: _gwVendorId, ...gatewayRest } = gatewayStatus;
+  const diagnostics = pickBaileysDiagnostics(live.data);
 
   return reply.send({
+    ...gatewayRest,
+    ...diagnostics,
     businessLineNumber: rows[0].business_line_number,
     dbStatus: rows[0].session_status,
-    lastError: gatewayStatus.lastError || rows[0].last_error || null,
+    lastError: diagnostics.lastError || rows[0].last_error || null,
     connected: live.connected,
     inMemory: live.inMemory,
-    ...gatewayRest,
     vendorId,
   });
 });
@@ -6525,7 +6580,7 @@ app.post("/merchants/:id/presence-simulation", async (req, reply) => {
   const { chatId, typing, readReceiptAgoSec, inboundAgoSec } = req.body as any;
   try {
     if (typing) {
-      await redis.set(`presence:vendor:${id}:chat:${chatId}`, typing);
+      await redis.set(`presence:vendor:${id}:chat:${chatId}`, typing, "EX", 3600);
     } else if (typing === null) {
       await redis.del(`presence:vendor:${id}:chat:${chatId}`);
     }
@@ -6534,7 +6589,7 @@ app.post("/merchants/:id/presence-simulation", async (req, reply) => {
       if (readReceiptAgoSec === null) {
         await redis.del(`presence:read:${id}:${chatId}`);
       } else {
-        await redis.set(`presence:read:${id}:${chatId}`, String(Date.now() - readReceiptAgoSec * 1000));
+        await redis.set(`presence:read:${id}:${chatId}`, String(Date.now() - readReceiptAgoSec * 1000), "EX", 3600);
       }
     }
 
@@ -6542,7 +6597,7 @@ app.post("/merchants/:id/presence-simulation", async (req, reply) => {
       if (inboundAgoSec === null) {
         await redis.del(`last_inbound_time:${id}:${chatId}`);
       } else {
-        await redis.set(`last_inbound_time:${id}:${chatId}`, String(Date.now() - inboundAgoSec * 1000));
+        await redis.set(`last_inbound_time:${id}:${chatId}`, String(Date.now() - inboundAgoSec * 1000), "EX", 3600);
       }
     }
 
@@ -7628,11 +7683,15 @@ app.get("/merchants/:id/channels", async (req, reply) => {
 
   const isOfficialWa = Boolean(mRow.whatsapp_catalog_id) || waSession?.connection_mode === "official";
   let waStatus = waSession?.status || "not_connected";
+  let waDiagnostics: Record<string, unknown> = {};
   if (isOfficialWa) {
     waStatus = waSession?.status === "connected" ? "connected" : waStatus;
   } else if (vendorRows[0]?.id) {
     const live = await fetchLiveBaileysConnected(vendorRows[0].id);
     waStatus = live.connected ? "connected" : (waSession?.status === "connected" ? "disconnected" : waStatus);
+    if (live.reachable) {
+      waDiagnostics = pickBaileysDiagnostics(live.data);
+    }
   } else {
     waStatus = waSession?.status === "connected" ? "disconnected" : waStatus;
   }
@@ -7641,6 +7700,7 @@ app.get("/merchants/:id/channels", async (req, reply) => {
     merchantId: id,
     channels: [
       {
+        ...waDiagnostics,
         id: "whatsapp",
         name: "WhatsApp",
         mode: isOfficialWa ? "official" : "quick_connect",

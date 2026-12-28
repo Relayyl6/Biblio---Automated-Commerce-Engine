@@ -66,7 +66,11 @@ app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) =
     }
 
     const digitsOnly = fromPhone.replace(/\D/g, "");
-    const variants = new Set([rawFrom, fromPhone, digitsOnly, `+${digitsOnly}`]);
+    const normalizedFromPhone =
+      digitsOnly.startsWith("0") && digitsOnly.length === 11
+        ? `234${digitsOnly.slice(1)}`
+        : digitsOnly || fromPhone;
+    const variants = new Set([rawFrom, fromPhone, digitsOnly, `+${digitsOnly}`, normalizedFromPhone, `+${normalizedFromPhone}`]);
     if (digitsOnly.startsWith("234") && digitsOnly.length === 13) {
       variants.add(`0${digitsOnly.slice(3)}`);
       variants.add(digitsOnly.slice(3));
@@ -115,7 +119,7 @@ app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) =
       const { enqueueInboundMessage } = await import("./debounce.js");
       await enqueueInboundMessage({
         waMessageId: crypto.randomUUID(),
-        fromPhone: fromPhone,
+        fromPhone: normalizedFromPhone,
         toPhoneNumberId: customerMatch.merchant_id,
         merchantId: customerMatch.merchant_id,
         timestamp: Date.now(),
