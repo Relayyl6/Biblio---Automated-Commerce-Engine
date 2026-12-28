@@ -9,6 +9,7 @@ export interface StructuredOutputRequest<T> {
   system?: string;
   imageBase64?: string;
   role?: ModelRole;
+  maxOutputTokens?: number;
   schemaName?: string;
   schemaDescription?: string;
   overrideModel?: LanguageModel;
@@ -41,7 +42,9 @@ export async function generateStructuredObject<T>(
     fallbackRole: 'supervisor_fallback',
     overridePrimary: request.overrideModel,
     overrideFallback: request.overrideFallback,
-    execute: async (model) => {
+    execute: async (model, modelId) => {
+      const resolvedMaxOutputTokens =
+        request.maxOutputTokens ?? (/gpt-oss/i.test(modelId) ? 2048 : undefined);
       const cleanImage = request.imageBase64
         ? request.imageBase64.startsWith('data:')
           ? request.imageBase64
@@ -61,6 +64,7 @@ export async function generateStructuredObject<T>(
                 ],
               },
             ],
+            ...(resolvedMaxOutputTokens !== undefined ? { maxOutputTokens: resolvedMaxOutputTokens } : {}),
             output: Output.object({
               schema: request.schema,
               name: request.schemaName,
@@ -75,6 +79,7 @@ export async function generateStructuredObject<T>(
             model,
             system: request.system,
             prompt: request.prompt,
+            ...(resolvedMaxOutputTokens !== undefined ? { maxOutputTokens: resolvedMaxOutputTokens } : {}),
             output: Output.object({
               schema: request.schema,
               name: request.schemaName,
@@ -96,11 +101,12 @@ export async function generateStructuredObject<T>(
   });
 
   if (request.metering?.merchantId) {
+    const provider = result.modelUsed.split(':')[0] || 'unknown';
     await recordLlmCall({
       merchantId: request.metering.merchantId,
       conversationId: request.metering.conversationId ?? null,
       feature: request.metering.feature,
-      provider: result.usedFallback ? 'fallback' : 'groq',
+      provider,
       modelId: result.modelUsed,
       inputTokens: result.inputTokens,
       outputTokens: result.outputTokens,

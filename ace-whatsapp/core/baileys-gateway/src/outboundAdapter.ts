@@ -17,7 +17,7 @@
 
 import { jidNormalizedUser, BufferJSON, type WASocket } from "@whiskeysockets/baileys";
 import P from "pino";
-import { redis } from "@ace/shared/clients.js";
+import { redis, isRedisQuotaExceeded } from "@ace/shared/clients.js";
 import { getSession } from "./sessionManager.js";
 import type { OutboundMessage } from "@ace/shared/types";
 
@@ -159,7 +159,7 @@ export async function sendViaBaileys(
     sock.sendPresenceUpdate("paused", recipientJid).catch(() => {});
 
     // Cache sent message in Redis for Baileys getMessage() retry handling
-    if (sentMsg?.key?.id && sentMsg?.message) {
+    if (sentMsg?.key?.id && sentMsg?.message && !isRedisQuotaExceeded()) {
       await redis
         .setex(`msg_cache:${sentMsg.key.id}`, 3600, JSON.stringify(sentMsg.message, BufferJSON.replacer))
         .catch(err => logger.warn({ err }, "[OutboundAdapter] Failed to cache sent message in Redis"));
@@ -214,10 +214,10 @@ export async function markMessageAsRead(
 // ─── JID helper ───────────────────────────────────────────────────────────────
 
 function toJid(phone: string): string {
-  if (phone.endsWith("@lid") || phone.endsWith("@g.us")) {
-    return phone;
-  }
   const normalized = phone.includes("@") ? jidNormalizedUser(phone) : phone;
+  if (normalized.endsWith("@lid") || normalized.endsWith("@g.us")) {
+    return normalized;
+  }
   let bare = normalized.split("@")[0].replace(/\D/g, "");
   if (bare.startsWith("0") && bare.length === 11) {
     bare = `234${bare.slice(1)}`;

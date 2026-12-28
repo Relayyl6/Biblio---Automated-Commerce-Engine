@@ -541,9 +541,12 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
 
       if (!email) {
         const rows = await sql<{ email: string }[]>`
-          SELECT verified_profile->>'email' as email
-          FROM customers
-          WHERE (phone_hash = ${customerId} OR global_buyer_id::text = ${customerId})
+          SELECT c.verified_profile->>'email' as email
+          FROM customer_merchant_links l
+          INNER JOIN customers c
+            ON (c.phone_hash = l.customer_id OR c.global_buyer_id::text = l.customer_id)
+          WHERE l.merchant_id = ${merchantId}::uuid
+            AND l.customer_id = ${customerId}
           LIMIT 1
         `.catch(() => []);
         email = rows[0]?.email;

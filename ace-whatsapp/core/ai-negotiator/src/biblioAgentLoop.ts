@@ -31,7 +31,6 @@ function getBiblioModelChain(): Array<{ model: LanguageModel; label: string }> {
     const groqCandidates = [
       MODEL,
       "openai/gpt-oss-20b",
-      "qwen/qwen3.8-27b",
       "openai/gpt-oss-120b",
     ];
     const seen = new Set<string>();
@@ -54,6 +53,17 @@ function getBiblioModelChain(): Array<{ model: LanguageModel; label: string }> {
     label: `${spec.provider}:${spec.modelId}`,
   }));
 }
+
+function parseModelLabel(label: string): { provider: string; modelId: string } {
+  const idx = label.indexOf(":");
+  if (idx > 0) {
+    return { provider: label.slice(0, idx), modelId: label.slice(idx + 1) };
+  }
+  return { provider: "unknown", modelId: label || MODEL };
+}
+
+const BIBLIO_FALLBACK_REPLY =
+  "I hit a quick snag processing that request. Please try again in a moment or rephrase what you need.";
 
 function normalizeJsonSchema(node: any): any {
   if (!node || typeof node !== "object") {
@@ -105,6 +115,8 @@ async function runGenerateTextWithChain<T extends Record<string, any>>(params: {
 
   for (const candidate of candidates) {
     try {
+      const { modelId } = parseModelLabel(candidate.label);
+      const isReasoning = /^openai\/gpt-oss/i.test(modelId);
       const res = await generateText({
         model: candidate.model,
         system: params.system,
@@ -112,7 +124,7 @@ async function runGenerateTextWithChain<T extends Record<string, any>>(params: {
         tools: params.tools,
         maxRetries: 1,
         ...(params.maxSteps ? { stopWhen: isStepCount(params.maxSteps) } : {}),
-        maxOutputTokens: 700,
+        maxOutputTokens: isReasoning ? 2048 : 700,
         temperature: params.temperature ?? 0.2,
       });
       return { res, modelLabel: candidate.label };
@@ -586,13 +598,14 @@ ADDRESSING & IDENTITY RULES:
     let routerTokens = 0;
 
     try {
-      const { res: routerRes } = await runGenerateTextWithChain({
+      const { res: routerRes, modelLabel: routerModelLabel } = await runGenerateTextWithChain({
         chain: modelChain,
         system: routerSystemPrompt,
         prompt: textToProcess,
         tools: routerToolSet,
         temperature: 0.1,
       });
+      const routerMeta = parseModelLabel(routerModelLabel);
       routerTokens = Number(routerRes.totalUsage?.totalTokens ?? routerRes.usage?.totalTokens ?? 0);
       const routerIn = Number(routerRes.totalUsage?.inputTokens ?? routerRes.usage?.inputTokens ?? Math.round(routerTokens * 0.75));
       const routerOut = Number(routerRes.totalUsage?.outputTokens ?? routerRes.usage?.outputTokens ?? Math.max(0, routerTokens - routerIn));
@@ -613,8 +626,8 @@ ADDRESSING & IDENTITY RULES:
               merchantId,
               conversationId: `${merchantId}:biblio_assistant`,
               feature: "biblio_assistant_router",
-              provider: "groq",
-              modelId: MODEL,
+              provider: routerMeta.provider,
+              modelId: routerMeta.modelId,
               inputTokens: routerIn,
               outputTokens: routerOut,
               metadata: { stage: "router", routeName: routeName || "direct" },
@@ -637,17 +650,14 @@ ADDRESSING & IDENTITY RULES:
 
     if (!routeName) {
       await completeStep("thinking", "Analyzed your request");
-      if (routerFallbackText) {
-        await dispatchReply(routerFallbackText);
-      } else {
-        await syncProgress(true);
-      }
+      await dispatchReply(routerFallbackText.trim() || BIBLIO_FALLBACK_REPLY);
       return finalReplyText;
     }
 
     if (routeName === "direct_reply") {
       await completeStep("thinking", "Analyzed your request");
-      await dispatchReply(directReplyArg || routerFallbackText || "");
+      const text = (directReplyArg || routerFallbackText || "").trim() || BIBLIO_FALLBACK_REPLY;
+      await dispatchReply(text);
       return finalReplyText;
     }
 
@@ -658,9 +668,9 @@ ADDRESSING & IDENTITY RULES:
         routeName = ownedBy;
       } else {
         await completeStep("thinking", "Analyzed your request");
-        await syncProgress(true);
         await logger.error(`[BiblioAgent] Unknown route ${routeName}`, { merchantId });
-        return "";
+        await dispatchReply("I wasn't sure which store tool to use for that. Could you rephrase what you'd like me to do?");
+        return finalReplyText;
       }
     }
 
@@ -749,7 +759,7 @@ ${toneAndStyleRules}
 
     let finalReplyContent = "";
     try {
-      const { res: subRes } = await runGenerateTextWithChain({
+      const { res: subRes, modelLabel: subModelLabel } = await runGenerateTextWithChain({
         chain: modelChain,
         system: subAgentSystemPrompt,
         prompt: textToProcess,
@@ -757,6 +767,7 @@ ${toneAndStyleRules}
         maxSteps: 5,
         temperature: 0.2,
       });
+      const subMeta = parseModelLabel(subModelLabel);
 
       const subTokens = Number(subRes.totalUsage?.totalTokens ?? subRes.usage?.totalTokens ?? 0);
       if (subTokens > 0) {
@@ -768,8 +779,8 @@ ${toneAndStyleRules}
               merchantId,
               conversationId: `${merchantId}:biblio_assistant`,
               feature: "biblio_assistant_subagent",
-              provider: "groq",
-              modelId: MODEL,
+              provider: subMeta.provider,
+              modelId: subMeta.modelId,
               inputTokens: subIn,
               outputTokens: subOut,
               metadata: { stage: "sub_agent", route: routeName },
@@ -806,14 +817,18 @@ ${toneAndStyleRules}
     } else if (completedToolSummaries.length > 0) {
       await dispatchReply(completedToolSummaries.join("\n"));
     } else {
-      await syncProgress(true);
+      await dispatchReply(BIBLIO_FALLBACK_REPLY);
     }
 
     return finalReplyText;
 
   } catch (err) {
-    await syncProgress(true);
     await logger.error(`[biblioAgentLoop] Error running agent turn:`, { merchantId, err });
-    return "";
+    try {
+      await dispatchReply(BIBLIO_FALLBACK_REPLY);
+    } catch {
+      await syncProgress(true);
+    }
+    return finalReplyText || BIBLIO_FALLBACK_REPLY;
   }
 }

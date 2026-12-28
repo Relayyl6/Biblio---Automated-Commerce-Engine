@@ -709,10 +709,15 @@ Extract structured JSON strictly with:
           model: GROQ_MODEL,
           messages: [{ role: 'system', content: systemPrompt }],
           response_format: { type: 'json_object' },
+          max_tokens: 2048,
           temperature: 0.1,
         }),
       );
-      extracted = JSON.parse(completion.choices[0]?.message?.content || '{}');
+      const rawContent = completion.choices[0]?.message?.content?.trim();
+      if (!rawContent) {
+        throw new Error('Empty JSON completion from Groq in extractAndEnrichProduct');
+      }
+      extracted = JSON.parse(rawContent);
     } catch {
       extracted = {
         title: rawText.slice(0, 50),
@@ -798,11 +803,16 @@ Extract structured JSON strictly with:
           model: GROQ_MODEL,
           messages: [{ role: 'system', content: prompt }],
           response_format: { type: 'json_object' },
+          max_tokens: 2048,
           temperature: 0.3,
         }),
       );
 
-      const parsed = JSON.parse(completion.choices[0]?.message?.content || '{}');
+      const rawContent = completion.choices[0]?.message?.content?.trim();
+      if (!rawContent) {
+        throw new Error('Empty JSON completion from Groq in enrichCatalogWithAI');
+      }
+      const parsed = JSON.parse(rawContent);
       return {
         description: parsed.description || defaultDesc,
         tags: Array.isArray(parsed.tags) ? parsed.tags : defaultTags,

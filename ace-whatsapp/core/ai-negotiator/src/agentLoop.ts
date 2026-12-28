@@ -61,7 +61,7 @@ const env = loadNegotiatorEnv();
 const groq = new Groq({ apiKey: env.GROQ_API_KEY || process.env.GROQ_API_KEY || "" });
 const MODEL = env.GROQ_MODEL || process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
 const MAX_ITERATIONS = 8;
-const LOCK_TTL_SECONDS = 300;
+const LOCK_TTL_SECONDS = 90;
 const TURN_TIMEOUT_MS = 45_000; // hard ceiling; well above p99 for an 8-iteration turn
 const MAX_MODEL_RETRIES = 3;
 
@@ -91,40 +91,56 @@ const groqTools: Groq.Chat.ChatCompletionTool[] = toolDefinitions.map((t) => ({
 // ─── Main Entry Point ─────────────────────────────────────────────────────────
 
 export async function runNegotiatorTurn(turn: ConversationTurn): Promise<void> {
-  // Check if human merchant has actively taken over this conversation (1h manual override OR 5m vendor-chat typing/reply cooldown)
-  const isHumanOverride = await redis.get(`human_override:${turn.merchantId}:${turn.customerId}`).catch(() => null);
-  if (isHumanOverride) {
-    logger.info(`[negotiator] Human override active for customer ${turn.customerId} — suppressing autonomous AI turn`);
+  // Align gate with comms-router/src/debounce.ts: killswitches always block; cover_me overrides presence locks.
+  const [globalKillswitch, chatKillswitch, coverMe, isHumanOverride, chatPresence, globalVendorPresence] =
+    await Promise.all([
+      redis.get(`killswitch:global:${turn.merchantId}`).catch(() => null),
+      redis.get(`killswitch:chat:${turn.merchantId}:${turn.customerId}`).catch(() => null),
+      redis.get(`vendor:cover_me:${turn.merchantId}`).catch(() => null),
+      redis.get(`human_override:${turn.merchantId}:${turn.customerId}`).catch(() => null),
+      redis.get(`presence:vendor:${turn.merchantId}:chat:${turn.customerId}`).catch(() => null),
+      redis.get(`presence:vendor:${turn.merchantId}:global`).catch(() => null),
+    ]);
+
+  if (globalKillswitch || chatKillswitch) {
+    logger.info(`[negotiator] Killswitch active (${globalKillswitch ? "global" : "chat"}) for merchant ${turn.merchantId} / customer ${turn.customerId} — suppressing autonomous AI turn`);
     return;
   }
 
-  const [chatPresence, globalVendorPresence] = await Promise.all([
-    redis.get(`presence:vendor:${turn.merchantId}:chat:${turn.customerId}`).catch(() => null),
-    redis.get(`presence:vendor:${turn.merchantId}:global`).catch(() => null),
-  ]);
-  if (chatPresence === "typing" || chatPresence === "recording" || chatPresence === "replied" || globalVendorPresence === "active") {
-    logger.info(`[negotiator] Vendor chat active (${chatPresence || globalVendorPresence}) for merchant ${turn.merchantId} / customer ${turn.customerId} — yielding turn`);
-    return;
+  if (coverMe !== "1") {
+    if (isHumanOverride) {
+      logger.info(`[negotiator] Human override active for customer ${turn.customerId} — suppressing autonomous AI turn`);
+      return;
+    }
+    if (chatPresence === "typing" || chatPresence === "recording" || chatPresence === "replied" || globalVendorPresence === "active") {
+      logger.info(`[negotiator] Vendor chat active (${chatPresence || globalVendorPresence}) for merchant ${turn.merchantId} / customer ${turn.customerId} — yielding turn`);
+      return;
+    }
   }
 
-  // Best-effort Redis lock so Upstash 500k quota exhaustion never drops live customer turns
+  // Best-effort Redis lock so Upstash quota exhaustion never drops live customer turns
   const lockKey = `lock:negotiation:${turn.merchantId}:${turn.customerId}`;
   const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   let acquiredRedisLock = false;
   try {
     const lockAcquired = await redis.set(lockKey, lockToken, "EX", LOCK_TTL_SECONDS, "NX");
     if (!lockAcquired) {
-      logger.warn(`[negotiator] lock contention for merchant ${turn.merchantId} / customer ${turn.customerId} — dropping duplicate turn`);
-      return;
+      logger.warn(`[negotiator] lock contention for merchant ${turn.merchantId} / customer ${turn.customerId} — throwing for retry`);
+      throw new Error(`Negotiation lock busy for customer ${turn.customerId}`);
     }
     acquiredRedisLock = true;
   } catch (lockErr: any) {
+    if (String(lockErr?.message || "").startsWith("Negotiation lock busy")) {
+      throw lockErr;
+    }
     logger.warn(`[negotiator] Redis lock unavailable (${lockErr?.message}); continuing turn with PG state`);
   }
 
+  const abortController = new AbortController();
   try {
-    await withTimeout(_runTurn(turn), TURN_TIMEOUT_MS);
+    await withTimeout(_runTurn(turn, abortController.signal), TURN_TIMEOUT_MS, abortController);
   } catch (err) {
+    abortController.abort();
     logger.error(`[negotiator] turn failed for customer ${turn.customerId}:`, err);
     await safeEscalate(turn, `Unhandled error in negotiator turn: ${(err as Error).message}`);
   } finally {
@@ -141,9 +157,12 @@ export async function runNegotiatorTurn(turn: ConversationTurn): Promise<void> {
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, ms: number, abortController?: AbortController): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`turn exceeded ${ms}ms timeout`)), ms);
+    const timer = setTimeout(() => {
+      abortController?.abort();
+      reject(new Error(`turn exceeded ${ms}ms timeout`));
+    }, ms);
     promise.then(
       (v) => { clearTimeout(timer); resolve(v); },
       (e) => { clearTimeout(timer); reject(e); },
@@ -224,7 +243,70 @@ function scanInboundTurnForInjection(messages: ConversationTurn["messages"]): { 
   return null;
 }
 
-async function _runTurn(turn: ConversationTurn): Promise<void> {
+async function describeImageWithAnthropic(mimeType: string, base64: string): Promise<string | null> {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return null;
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({
+        model: "claude-sonnet-4-5-20250929",
+        max_tokens: 250,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image", source: { type: "base64", media_type: mimeType || "image/jpeg", data: base64 } },
+              { type: "text", text: "Briefly describe what the customer sent in this image for a retail sales assistant (product details, color, size, or if it looks like a payment receipt, summarize amount/bank/reference)." },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
+    const text = data.content?.find((b) => b.type === "text")?.text?.trim();
+    return text || null;
+  } catch {
+    return null;
+  }
+}
+
+async function fallbackReplyWithAnthropic(systemPrompt: string, userText: string): Promise<string | null> {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return null;
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({
+        model: "claude-haiku-4-5-20251001",
+        max_tokens: 600,
+        system: systemPrompt,
+        messages: [{ role: "user", content: userText || "Customer sent a message." }],
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
+    const text = data.content?.find((b) => b.type === "text")?.text?.trim();
+    return text || null;
+  } catch {
+    return null;
+  }
+}
+
+async function _runTurn(turn: ConversationTurn, signal?: AbortSignal): Promise<void> {
   // ── BIBLO Flaw 3: Deterministic turn-entry injection scan BEFORE LLM sees raw bytes ──
   const injectionHit = scanInboundTurnForInjection(turn.messages);
   if (injectionHit) {
@@ -353,7 +435,34 @@ async function _runTurn(turn: ConversationTurn): Promise<void> {
   const exemplarsBlock = exemplarStore.formatExemplarsForPrompt(exemplars);
 
   const systemPrompt = buildSystemPrompt(turn, currentArc, merchant, exemplarsBlock, banditPricingHint);
-  const userContent = buildUserContent(turn);
+  let userContent = buildUserContent(turn);
+
+  // Text-only Groq models (e.g. openai/gpt-oss-120b) return HTTP 400 on raw image_url parts.
+  // Pre-describe images with Anthropic Claude Vision when available, else substitute clear text.
+  const isTextOnlyGroqModel = /^openai\/gpt-oss|^llama-3\.3|^llama-3\.1/i.test(MODEL);
+  if (isTextOnlyGroqModel && Array.isArray(userContent) && userContent.some((p: any) => p?.type === "image_url")) {
+    const normalizedParts: any[] = [];
+    for (const part of userContent as any[]) {
+      if (part?.type === "image_url") {
+        const dataUrl = String(part?.image_url?.url || "");
+        const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+        const desc = m ? await describeImageWithAnthropic(m[1], m[2]) : null;
+        normalizedParts.push({
+          type: "text",
+          text: desc
+            ? `[Customer image description]: ${desc}`
+            : "[Customer sent an image — visual inspection unavailable right now. Ask briefly what item or payment confirmation they sent.]",
+        });
+      } else {
+        normalizedParts.push(part);
+      }
+    }
+    userContent = normalizedParts as any;
+  }
+
+  const plainUserText = Array.isArray(userContent)
+    ? (userContent as any[]).filter((p) => p?.type === "text").map((p) => p.text).join("\n")
+    : String(userContent || "");
 
   const messages: Groq.Chat.ChatCompletionMessageParam[] = [
     { role: "system", content: systemPrompt },
@@ -361,19 +470,28 @@ async function _runTurn(turn: ConversationTurn): Promise<void> {
   ];
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
+    if (signal?.aborted) {
+      logger.warn("[AgentLoop] Aborting turn before LLM iteration due to timeout", { customerId: turn.customerId });
+      return;
+    }
     let response;
     const isReasoningModel = /^openai\/gpt-oss/i.test(MODEL);
     try {
       response = await createMessageWithRetry({
-      model: MODEL,
-      max_tokens: isReasoningModel ? 2048 : 1024,
-      temperature: 0.3,
-      messages,
-      tools: groqTools,
-      tool_choice: "auto",
-    });
+        model: MODEL,
+        max_tokens: isReasoningModel ? 2048 : 1024,
+        temperature: 0.3,
+        messages,
+        tools: groqTools,
+        tool_choice: "auto",
+      });
     } catch (err) {
       console.error("[AgentLoop] Groq API Failed:", err);
+      const fallbackReply = i === 0 ? await fallbackReplyWithAnthropic(systemPrompt, plainUserText) : null;
+      if (fallbackReply && !signal?.aborted) {
+        await finalizeTurn(turn, currentOrderState, currentArc, fallbackReply, banditArm, customerStats, signal);
+        return;
+      }
       await safeEscalate(turn, "AI service temporarily unavailable. Escalating to human.");
       return;
     }
@@ -387,24 +505,32 @@ async function _runTurn(turn: ConversationTurn): Promise<void> {
     const toolCalls = assistantMsg.tool_calls;
 
     if (!toolCalls || toolCalls.length === 0) {
-      const replyText = (assistantMsg.content || "").trim();
+      let replyText = (assistantMsg.content || "").trim();
       if (!replyText) {
-        logger.warn("[AgentLoop] Empty completion from model — escalating instead of sending silence", {
+        logger.warn("[AgentLoop] Empty completion from model — trying Anthropic fallback before escalating", {
           model: MODEL,
           finishReason: choice.finish_reason,
           customerId: turn.customerId,
           merchantId: turn.merchantId,
         });
-        await safeEscalate(turn, "Model returned empty reply. Escalating to human.");
-        return;
+        replyText = (await fallbackReplyWithAnthropic(systemPrompt, plainUserText)) || "";
+        if (!replyText) {
+          await safeEscalate(turn, "Model returned empty reply. Escalating to human.");
+          return;
+        }
       }
-      await finalizeTurn(turn, currentOrderState, currentArc, replyText, banditArm, customerStats);
+      if (signal?.aborted) return;
+      await finalizeTurn(turn, currentOrderState, currentArc, replyText, banditArm, customerStats, signal);
       return;
     }
 
     messages.push(assistantMsg as any);
 
     for (const call of toolCalls) {
+      if (signal?.aborted) {
+        logger.warn("[AgentLoop] Aborting tool execution due to timeout", { customerId: turn.customerId, tool: call.function.name });
+        return;
+      }
       ctx.orderState = currentOrderState;
       ctx.arc = currentArc;
 
@@ -949,6 +1075,7 @@ async function finalizeTurn(
   replyText: string,
   banditArm: BanditArm | null = null,
   customerStats?: { ltv: number; orderCount: number },
+  signal?: AbortSignal,
 ): Promise<void> {
   if (finalOrderState !== turn.orderState && finalOrderState.status !== "no_order") {
     const rawItems = (finalOrderState as any).items || [];
@@ -985,43 +1112,10 @@ async function finalizeTurn(
       ? lastMsg.content.text
       : "Customer message";
 
-  // banditArm is the LinUCB arm that was active this turn (null on fresh sessions
-  // before check_inventory has primed the arc). When non-null it is stored in
-  // the conversation_outcomes row so recordOrderOutcome can backdate the reward.
-  await interactionFeedback.recordInteraction({
-    merchantId: turn.merchantId,
-    customerId: turn.customerId,
-    sessionId: finalArc.sessionId,
-    contextSnapshot: {
-      orderState: finalOrderState,
-      arcStage: finalArc.stage,
-      productSku: finalArc.productSku,
-      tier: finalArc.tier,
-      anchorPrice: finalArc.anchorPrice,
-      floor: finalArc.floor,
-      productMargin: finalArc.anchorPrice > 0 && finalArc.floor > 0
-        ? (finalArc.anchorPrice - finalArc.floor) / finalArc.anchorPrice
-        : undefined,
-      customerLtv: customerStats?.ltv,
-      orderCount: customerStats?.orderCount,
-      tacticsDeployed: finalArc.tacticsDeployed,
-      customerMessage: lastCustomerText,
-    },
-    aiDraft: replyText,
-    merchantAction: "sent_as_is",
-    customerResponse: "replied_positive",
-    dialect: finalArc.dialect || "pidgin",
-    customerTier: finalArc.tier,
-    scenarioType: "price_negotiation",
-    discountOffered: finalArc.anchorPrice > 0 && finalArc.agentLastOffer
-      ? (finalArc.anchorPrice - finalArc.agentLastOffer) / finalArc.anchorPrice
-      : 0,
-    banditArm: banditArm !== null ? banditArm : undefined,
-  }).catch((err) => logger.warn("[AgentLoop] Non-fatal interaction logging warning:", err));
-
+  let outboundSucceeded = false;
   if (replyText.trim().length > 0) {
     const phoneNumberId = replyPhoneNumberId(turn);
-    
+
     // Split text into chunks by sentence boundaries (periods, exclamation marks, question marks)
     // or by newlines, keeping them as manageable chat bubbles.
     const chunks = replyText
@@ -1031,6 +1125,10 @@ async function finalizeTurn(
       .filter(c => c.length > 0);
 
     for (const chunk of chunks) {
+      if (signal?.aborted) {
+        logger.warn("[AgentLoop] Aborting remaining reply chunks due to timeout", { customerId: turn.customerId });
+        break;
+      }
       let textChunk = chunk;
       let mediaUrl: string | undefined;
 
@@ -1046,22 +1144,58 @@ async function finalizeTurn(
 
       // Trigger typing indicator
       await setTypingIndicator(turn.customerId, turn.merchantId, "composing");
-      
+
       // Artificial delay to simulate human typing
       const delayMs = Math.min(Math.max(textChunk.length * 40, 750), 3000);
       await new Promise(r => setTimeout(r, delayMs));
-      
+      if (signal?.aborted) break;
+
       // Send the chunk
       await sendCustomerMessage(
         { toPhone: turn.customerId, text: textChunk || "Attached image", mediaUrl },
         phoneNumberId,
         turn.merchantId,
       );
-      
+      outboundSucceeded = true;
+
       // Pause typing and add a small gap before next chunk
       await setTypingIndicator(turn.customerId, turn.merchantId, "paused");
       await new Promise(r => setTimeout(r, 600));
     }
+  }
+
+  // Only record positive interaction outcome after outbound dispatch completes
+  if (outboundSucceeded) {
+    await interactionFeedback.recordInteraction({
+      merchantId: turn.merchantId,
+      customerId: turn.customerId,
+      sessionId: finalArc.sessionId,
+      contextSnapshot: {
+        orderState: finalOrderState,
+        arcStage: finalArc.stage,
+        productSku: finalArc.productSku,
+        tier: finalArc.tier,
+        anchorPrice: finalArc.anchorPrice,
+        floor: finalArc.floor,
+        productMargin: finalArc.anchorPrice > 0 && finalArc.floor > 0
+          ? (finalArc.anchorPrice - finalArc.floor) / finalArc.anchorPrice
+          : undefined,
+        customerLtv: customerStats?.ltv,
+        orderCount: customerStats?.orderCount,
+        tacticsDeployed: finalArc.tacticsDeployed,
+        customerMessage: lastCustomerText,
+      },
+      aiDraft: replyText,
+      merchantAction: "sent_as_is",
+      customerResponse: "replied_positive",
+      dialect: finalArc.dialect || "pidgin",
+      customerTier: finalArc.tier,
+      scenarioType: "price_negotiation",
+      discountOffered: finalArc.anchorPrice > 0 && finalArc.agentLastOffer
+        ? (finalArc.anchorPrice - finalArc.agentLastOffer) / finalArc.anchorPrice
+        : 0,
+      banditArm: banditArm !== null ? banditArm : undefined,
+    }).catch((err) => logger.warn("[AgentLoop] Non-fatal interaction logging warning:", err));
   }
 }
 
@@ -1142,11 +1276,18 @@ async function escalateToHuman(
     )
   `;
   const phoneNumberId = replyPhoneNumberId(turn);
-  await sendCustomerMessage(
-    { toPhone: turn.customerId, text: "Let me check on this and get back to you shortly!" },
-    phoneNumberId,
-    turn.merchantId,
-  );
+  try {
+    await sendCustomerMessage(
+      { toPhone: turn.customerId, text: "Let me check on this and get back to you shortly!" },
+      phoneNumberId,
+      turn.merchantId,
+    );
+  } catch (sendErr) {
+    logger.warn("[AgentLoop] Failed to send escalation notice to customer — still notifying vendor", {
+      customerId: turn.customerId,
+      err: (sendErr as Error)?.message,
+    });
+  }
 
   const merchantPhone = await loadMerchantNotificationPhone(turn.merchantId);
   await vendorCommunique.dispatchEscalation(
@@ -1293,7 +1434,7 @@ async function loadCustomerStats(
         COUNT(*)::int AS order_count,
         COALESCE(SUM(
           CASE WHEN state->>'status' IN ('delivered', 'payment_verified')
-               THEN (state->'quote'->>'agreedPrice')::numeric
+               THEN COALESCE(total_amount, 0)
                ELSE 0 END
         ), 0) AS lifetime_value,
         MAX(updated_at) AS last_order_at

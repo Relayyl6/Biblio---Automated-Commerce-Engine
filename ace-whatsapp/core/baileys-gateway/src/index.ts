@@ -20,11 +20,13 @@
 //
 // PORT: 3005 (configurable via BAILEYS_GATEWAY_PORT)
 
+import os from "node:os";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
 import P from "pino";
 import { sql } from "@ace/shared/clients";
+import { timingSafeSecretMatch } from "@ace/shared/auth/otpSecurity.js";
 import { createSession, getSession, getAllActiveSessions, pairVendorNumber, getSessionStatus, disconnectVendorSession } from "./sessionManager.js";
 import { startStatusCron, runStatusCron, getStatusCandidates, postProductToStatusBySku } from "./statusPoster.js";
 import { sendViaBaileys, canSendViaBaileys } from "./outboundAdapter.js";
@@ -62,7 +64,6 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? "http://localhost:3000,ht
       return;
     }
     const provided = String(request.headers["x-internal-secret"] || "").trim();
-    const { timingSafeSecretMatch } = await import("@ace/shared/auth/otpSecurity.js");
     if (!timingSafeSecretMatch(provided, expected)) {
       return reply.code(401).send({ error: "Unauthorized internal service call" });
     }
@@ -253,37 +254,83 @@ async function boot() {
 
   // Drain queued status-posts jobs produced by marketingTools / inventoryParser
   const { createWorker } = await import("@ace/shared/pgQueue.js");
-  const { getSession } = await import("./sessionManager.js");
   const { postProductToStatus } = await import("./statusPoster.js");
-  const statusPostsWorker = createWorker("status-posts", async (job: any) => {
+  statusPostsWorker = createWorker("status-posts", async (job: any) => {
     const d = job.data || {};
-    const merchantId = d.merchantId;
-    if (!merchantId) return;
-    const vRows = await sql<{ id: string }[]>`
-      SELECT id FROM vendors WHERE merchant_id = ${merchantId}::uuid AND session_status = 'connected' LIMIT 1
-    `.catch(() => []);
-    const vendorId = d.vendorId || vRows[0]?.id;
+    let merchantId: string | undefined = d.merchantId;
+    let vendorId: string | undefined = d.vendorId;
+
+    if (!merchantId && vendorId) {
+      const mRows = await sql<{ merchant_id: string }[]>`
+        SELECT merchant_id FROM vendors WHERE id = ${vendorId}::uuid LIMIT 1
+      `.catch(() => []);
+      merchantId = mRows[0]?.merchant_id;
+    }
+
+    if (!vendorId && merchantId) {
+      const vRows = await sql<{ id: string }[]>`
+        SELECT id FROM vendors WHERE merchant_id = ${merchantId}::uuid AND session_status = 'connected' LIMIT 1
+      `.catch(() => []);
+      vendorId = vRows[0]?.id;
+    }
+
     if (!vendorId) {
-      logger.warn({ merchantId }, "[status-posts] No connected vendor session found — skipping");
+      logger.warn({ merchantId, jobId: job.id }, "[status-posts] No connected vendor session found — skipping");
       return;
     }
     const sock = getSession(vendorId);
     if (!sock) {
       throw new Error(`Baileys socket not ready for vendor ${vendorId}`);
     }
-    const imageUrl = d.imageUrl || d.image_url;
+
+    let imageUrl: string | undefined = d.imageUrl || d.image_url;
+    let productName: string = String(d.caption || d.productName || d.title || "Featured Item");
+    let price: number | null = typeof d.price === "number" ? d.price : (Number(d.price) || null);
+    let businessPhone: string | undefined = d.businessPhone || undefined;
+
+    if ((!imageUrl || !merchantId) && d.sku) {
+      const pRows = merchantId
+        ? await sql<{ name: string; price: number | null; image_url: string | null; merchant_id: string; business_line_number: string | null }[]>`
+            SELECT p.name, p.price, p.image_url, p.merchant_id, v.business_line_number
+            FROM products p
+            LEFT JOIN vendors v ON v.id = ${vendorId}::uuid
+            WHERE p.sku = ${String(d.sku)} AND p.merchant_id = ${merchantId}::uuid
+            LIMIT 1
+          `.catch(() => [])
+        : await sql<{ name: string; price: number | null; image_url: string | null; merchant_id: string; business_line_number: string | null }[]>`
+            SELECT p.name, p.price, p.image_url, p.merchant_id, v.business_line_number
+            FROM products p
+            JOIN vendors v ON v.merchant_id = p.merchant_id
+            WHERE v.id = ${vendorId}::uuid AND p.sku = ${String(d.sku)}
+            LIMIT 1
+          `.catch(() => []);
+      if (pRows[0]) {
+        imageUrl = imageUrl || pRows[0].image_url || undefined;
+        merchantId = merchantId || pRows[0].merchant_id;
+        if (!d.caption && !d.productName && !d.title && pRows[0].name) {
+          productName = pRows[0].name;
+        }
+        if (price === null && pRows[0].price !== null) {
+          price = Number(pRows[0].price);
+        }
+        if (!businessPhone && pRows[0].business_line_number) {
+          businessPhone = pRows[0].business_line_number;
+        }
+      }
+    }
+
     if (!imageUrl) {
-      logger.warn({ jobId: job.id, merchantId }, "[status-posts] Missing imageUrl — skipping");
+      logger.warn({ jobId: job.id, merchantId, vendorId, sku: d.sku }, "[status-posts] Missing imageUrl — skipping");
       return;
     }
     await postProductToStatus(
       sock,
       {
         sku: String(d.sku || `POST-${job.id}`),
-        product_name: String(d.caption || d.productName || d.title || "Featured Item"),
-        price: typeof d.price === "number" ? d.price : (Number(d.price) || null),
+        product_name: productName,
+        price,
         image_url: String(imageUrl),
-        business_phone: d.businessPhone || undefined,
+        business_phone: businessPhone,
       },
       vendorId
     );
@@ -295,6 +342,39 @@ async function boot() {
   await app.listen({ port, host: "0.0.0.0" });
   logger.info({ port }, "baileys-gateway listening");
 }
+
+const WORKER_ID = `${os.hostname()}-${process.pid}`;
+let statusPostsWorker: { close(): Promise<void>; on(event: string, listener: (...args: any[]) => void): unknown } | null = null;
+let shuttingDown = false;
+
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info({ signal, workerId: WORKER_ID }, "[baileys-gateway] Graceful shutdown started");
+  try {
+    if (statusPostsWorker) {
+      await statusPostsWorker.close();
+    }
+  } catch (err) {
+    logger.warn({ err }, "[baileys-gateway] Error closing statusPostsWorker");
+  }
+  await sql`
+    UPDATE whatsapp_sessions
+    SET state = 'disconnected',
+        owner_worker_id = NULL,
+        lease_expires_at = NULL,
+        updated_at = NOW()
+    WHERE state = 'connected'
+      AND owner_worker_id = ${WORKER_ID}
+  `.catch((err) => {
+    logger.warn({ err }, "[baileys-gateway] Error marking sessions disconnected on shutdown");
+  });
+  await app.close().catch(() => {});
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
 
 // Guard against transient Baileys internal socket/retry rejections (e.g. Boom 400 bad-request
 // emitted from sendPeerDataOperationMessage / sendRetryRequest right after pairing) so one

@@ -9,7 +9,7 @@ export async function handleLowStockEvent(merchantId: string, sku: string, quant
     SELECT COALESCE(SUM((item->>'quantity')::int), 0) as recent_sales
     FROM orders o, jsonb_array_elements(CASE WHEN jsonb_typeof(o.items) = 'array' THEN o.items ELSE '[]'::jsonb END) as item
     WHERE item->>'sku' = ${sku}
-      AND (o.tenant_id = ${merchantId}::uuid OR o.supplier_id = ${merchantId}::uuid)
+      AND (o.merchant_id = ${merchantId}::uuid OR o.tenant_id = ${merchantId}::uuid OR o.supplier_id = ${merchantId}::uuid)
       AND o.created_at >= NOW() - INTERVAL '30 days'
   `.catch(() => [{ recent_sales: 0 }]);
   

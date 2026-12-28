@@ -1,4 +1,4 @@
-import { sql, redis } from "@ace/shared/clients";
+import { sql, redis, isRedisQuotaExceeded } from "@ace/shared/clients";
 import crypto from "crypto";
 
 export interface DeletionReceipt {
@@ -132,6 +132,10 @@ export class AccountDeletionService {
     })();
 
     const redisPurgeTask = (async () => {
+      if (isRedisQuotaExceeded()) {
+        errors.push("Redis cache purge skipped: Redis quota exceeded");
+        return;
+      }
       try {
         const patterns = new Set<string>([`*${merchantId}*`]);
         for (const vid of vendorIds) {
@@ -142,13 +146,27 @@ export class AccountDeletionService {
           patterns.add(`*${digits}*`);
         }
 
+        const scanPattern = async (pat: string): Promise<string[]> => {
+          const matched: string[] = [];
+          let cursor = "0";
+          do {
+            if (isRedisQuotaExceeded()) break;
+            const [nextCursor, keys] = await redis.scan(cursor, "MATCH", pat, "COUNT", 100);
+            cursor = nextCursor;
+            if (Array.isArray(keys) && keys.length > 0) {
+              matched.push(...keys);
+            }
+          } while (cursor !== "0");
+          return matched;
+        };
+
         const keySets = await withTimeout(
-          Promise.all(Array.from(patterns).map((pat) => redis.keys(pat))),
+          Promise.all(Array.from(patterns).map((pat) => scanPattern(pat))),
           2500,
           "Redis key scan"
         );
         const allKeys = Array.from(new Set(keySets.flat()));
-        if (allKeys.length > 0) {
+        if (allKeys.length > 0 && !isRedisQuotaExceeded()) {
           await withTimeout(redis.del(...allKeys), 2500, "Redis key delete");
           redisKeysCleared += allKeys.length;
         }

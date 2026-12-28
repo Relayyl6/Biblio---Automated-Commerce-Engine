@@ -91,7 +91,7 @@ function startSessionHeartbeat(vendorId: string, merchantId?: string) {
     }
     await sql`
       UPDATE whatsapp_sessions
-      SET state = 'connected', owner_worker_id = ${WORKER_ID},
+      SET state = ${sessions.has(vendorId) ? "connected" : "reconnecting"}, owner_worker_id = ${WORKER_ID},
           lease_expires_at = NOW() + INTERVAL '60 seconds',
           last_heartbeat_at = NOW(), updated_at = NOW()
       WHERE vendor_id = ${vendorId}::uuid
@@ -203,6 +203,10 @@ const statusMessages = new Map<string, string>();
 const lastSessionError = new Map<string, string>();
 // In-memory creds mirror
 const credsCache = new Map<string, AuthenticationCreds>();
+// Stage fresh pairing creds & Signal keys in memory until the new session reaches 'open'
+// so a transient pairing failure/timeout never destroys an existing working session.
+const pendingFreshKeyWipe = new Set<string>();
+const stagedPairingKeys = new Map<string, Record<string, Record<string, unknown>>>();
 
 // Per-vendor FIFO write serializer to prevent race conditions on simultaneous session updates.
 // Automatically pruned on completion to prevent Promise closure memory leaks.
@@ -299,6 +303,10 @@ async function loadCredsFromRedis(vendorId: string): Promise<AuthenticationCreds
 }
 
 async function saveCredsToRedis(vendorId: string, creds: AuthenticationCreds): Promise<void> {
+  if (pendingFreshKeyWipe.has(vendorId)) {
+    // Keep new pairing creds staged in memory until connection reaches 'open'
+    return;
+  }
   return serializeVendorWrite(vendorId, async () => {
     const serialized = JSON.stringify(creds, BufferJSON.replacer);
     const encrypted = encryptTenantSecret(vendorId, serialized);
@@ -323,6 +331,17 @@ function buildKeyStore(vendorId: string) {
   return {
     async get(type: string, ids: string[]): Promise<Record<string, unknown>> {
       const results: Record<string, unknown> = {};
+      if (pendingFreshKeyWipe.has(vendorId)) {
+        const bucket = stagedPairingKeys.get(vendorId)?.[type];
+        if (bucket) {
+          for (const id of ids) {
+            if (bucket[id] !== undefined && bucket[id] !== null) {
+              results[id] = bucket[id];
+            }
+          }
+        }
+        return results;
+      }
       const missingIds: string[] = [];
 
       // 1. Batch fetch from Redis using a pipeline (skip immediately when quota is exhausted)
@@ -387,6 +406,24 @@ function buildKeyStore(vendorId: string) {
     },
 
     async set(data: Record<string, Record<string, unknown>>): Promise<void> {
+      if (pendingFreshKeyWipe.has(vendorId)) {
+        let vendorBucket = stagedPairingKeys.get(vendorId);
+        if (!vendorBucket) {
+          vendorBucket = {};
+          stagedPairingKeys.set(vendorId, vendorBucket);
+        }
+        for (const [type, entries] of Object.entries(data)) {
+          if (!vendorBucket[type]) vendorBucket[type] = {};
+          for (const [id, value] of Object.entries(entries)) {
+            if (value == null) {
+              delete vendorBucket[type][id];
+            } else {
+              vendorBucket[type][id] = value;
+            }
+          }
+        }
+        return;
+      }
       return serializeVendorWrite(vendorId, async () => {
         // 1. Write to Redis (skip when quota is exhausted)
         if (!isRedisQuotaExceeded()) try {
@@ -436,7 +473,7 @@ function buildKeyStore(vendorId: string) {
               WHERE k.vendor_id = ${vendorId}::uuid
                 AND k.key_type = d.k_type
                 AND k.key_id = d.k_id
-            `.catch(() => {});
+            `.catch(err => logger.warn({ err, vendorId, count: chunk.length }, "[SessionManager] PostgreSQL key delete failed"));
           }
 
           for (let i = 0; i < toUpsert.length; i += CHUNK_SIZE) {
@@ -450,7 +487,7 @@ function buildKeyStore(vendorId: string) {
               FROM UNNEST(${types}::text[], ${ids}::text[], ${datas}::text[]) AS u(k_type, k_id, k_data)
               ON CONFLICT (vendor_id, key_type, key_id)
               DO UPDATE SET key_data = EXCLUDED.key_data, updated_at = now()
-            `.catch(() => {});
+            `.catch(err => logger.warn({ err, vendorId, count: chunk.length }, "[SessionManager] PostgreSQL key upsert failed"));
           }
         } catch (err) {
           logger.warn({ err, vendorId }, "[SessionManager] PostgreSQL key write failed");
@@ -616,7 +653,7 @@ async function getCachedBaileysVersion(): Promise<{ version: [number, number, nu
   }
 }
 
-export async function createSession(vendorId: string, isPairing = false): Promise<WASocket | null> {
+export async function createSession(vendorId: string, isPairing = false, forceFreshCreds = false): Promise<WASocket | null> {
   if (sessions.has(vendorId)) {
     return sessions.get(vendorId)!;
   }
@@ -637,12 +674,15 @@ export async function createSession(vendorId: string, isPairing = false): Promis
   const isPairingWindow = (pairingActiveUntil.get(vendorId) ?? 0) > Date.now();
   const effectiveIsPairing = isPairing || isPairingWindow || pendingPairingRestart.has(vendorId);
 
-  let existingCreds = credsCache.get(vendorId);
-  if (!existingCreds) {
-    existingCreds = await loadCredsFromRedis(vendorId);
-  }
-  if (existingCreds && !existingCreds.noiseKey) {
-    existingCreds = undefined;
+  let existingCreds: AuthenticationCreds | undefined;
+  if (!forceFreshCreds) {
+    existingCreds = credsCache.get(vendorId);
+    if (!existingCreds && !pendingFreshKeyWipe.has(vendorId)) {
+      existingCreds = await loadCredsFromRedis(vendorId);
+    }
+    if (existingCreds && !existingCreds.noiseKey) {
+      existingCreds = undefined;
+    }
   }
   const creds = existingCreds || initAuthCreds();
   credsCache.set(vendorId, creds);
@@ -753,7 +793,9 @@ export async function createSession(vendorId: string, isPairing = false): Promis
 
       if (failureMessage) {
         lastSessionError.set(vendorId, failureMessage);
-        await redis.setex(`baileys:last_error:${vendorId}`, 3600, failureMessage).catch(() => {});
+        if (!isRedisQuotaExceeded()) {
+          await redis.setex(`baileys:last_error:${vendorId}`, 3600, failureMessage).catch(() => {});
+        }
         await sql`
           UPDATE vendors
           SET last_error = ${failureMessage}, updated_at = now()
@@ -779,11 +821,16 @@ export async function createSession(vendorId: string, isPairing = false): Promis
       // 1. CONFIRMED FATAL STATES: 401 (logged out on phone), 403 (banned/forbidden),
       //    or 405 pairing failure while unregistered.
       //    NOTE: Never wipe auth_creds/Signal keys on a single transient 500 (badSession).
-      const isUnregistered405 = statusCode === 405 && !credsCache.get(vendorId)?.registered;
+      const isUnregistered405 =
+        statusCode === 405 &&
+        (creds.registered === false || sock.authState?.creds?.registered === false);
       if (isLoggedOut || isForbidden || isUnregistered405) {
+        const wasFreshRepair = pendingFreshKeyWipe.has(vendorId);
         stopSessionHeartbeat(vendorId);
         pairingActiveUntil.delete(vendorId);
         pendingPairingRestart.delete(vendorId);
+        pendingFreshKeyWipe.delete(vendorId);
+        stagedPairingKeys.delete(vendorId);
         lastQrCode.delete(vendorId);
         credsCache.delete(vendorId);
         reconnectAttempts.delete(vendorId);
@@ -794,8 +841,33 @@ export async function createSession(vendorId: string, isPairing = false): Promis
           isUnregistered405 ? "Pairing expired. Request a new code to try again." : "WhatsApp unlinked."
         );
 
-        await redis.del(`baileys:creds:${vendorId}`).catch(() => {});
-        await deleteRedisKeysByPrefix(`baileys:keys:${vendorId}:`);
+        // If a re-pair attempt failed with 405 before reaching 'open', preserve any existing working DB creds
+        const preserveExistingCreds = isUnregistered405 && wasFreshRepair;
+        if (preserveExistingCreds) {
+          const existingRows = await sql<{ auth_creds: string | null }[]>`
+            SELECT auth_creds FROM vendors WHERE id = ${vendorId}::uuid LIMIT 1
+          `.catch(() => []);
+          if (existingRows[0]?.auth_creds) {
+            logger.warn({ vendorId }, "[SessionManager] Re-pair timed out (405) — preserving existing linked credentials");
+            await sql`
+              UPDATE vendors
+              SET session_status = 'reconnecting', updated_at = now()
+              WHERE id = ${vendorId}::uuid
+            `.catch(() => {});
+            await sql`
+              UPDATE whatsapp_sessions
+              SET state = 'reconnecting', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+              WHERE vendor_id = ${vendorId}::uuid
+            `.catch(() => {});
+            scheduleReconnect(vendorId, 2_000);
+            return;
+          }
+        }
+
+        if (!isRedisQuotaExceeded()) {
+          await redis.del(`baileys:creds:${vendorId}`).catch(() => {});
+          await deleteRedisKeysByPrefix(`baileys:keys:${vendorId}:`);
+        }
 
         await sql`
           DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vendorId}::uuid
@@ -834,7 +906,9 @@ export async function createSession(vendorId: string, isPairing = false): Promis
           logger.error({ vendorId, badCount }, `[SessionManager] ${haltMsg}`);
           lastSessionError.set(vendorId, haltMsg);
           statusMessages.set(vendorId, "Needs re-link (500)");
-          await redis.setex(`baileys:last_error:${vendorId}`, 3600, haltMsg).catch(() => {});
+          if (!isRedisQuotaExceeded()) {
+            await redis.setex(`baileys:last_error:${vendorId}`, 3600, haltMsg).catch(() => {});
+          }
           await sql`
             UPDATE vendors
             SET session_status = 'disconnected', last_error = ${haltMsg}, updated_at = now()
@@ -867,6 +941,7 @@ export async function createSession(vendorId: string, isPairing = false): Promis
 
       // 2. 440 CONFLICT (connectionReplaced): Anti-Thrashing Guard
       if (isConnectionReplaced) {
+        stopSessionHeartbeat(vendorId);
         const conflicts = (consecutiveConflictCount.get(vendorId) ?? 0) + 1;
         consecutiveConflictCount.set(vendorId, conflicts);
         lastQrCode.delete(vendorId);
@@ -877,16 +952,28 @@ export async function createSession(vendorId: string, isPairing = false): Promis
           SET session_status = 'conflict', updated_at = now()
           WHERE id = ${vendorId}::uuid
         `.catch(() => {});
+        await sql`
+          UPDATE whatsapp_sessions
+          SET state = 'conflict', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+          WHERE vendor_id = ${vendorId}::uuid
+        `.catch(() => {});
 
         if (conflicts > 3) {
           const conflictMsg = "Halting auto-reconnect: 3 consecutive 440 conflicts detected. Session opened elsewhere.";
           logger.error({ vendorId, conflicts }, `[SessionManager] ${conflictMsg}`);
           lastSessionError.set(vendorId, conflictMsg);
-          await redis.setex(`baileys:last_error:${vendorId}`, 3600, conflictMsg).catch(() => {});
+          if (!isRedisQuotaExceeded()) {
+            await redis.setex(`baileys:last_error:${vendorId}`, 3600, conflictMsg).catch(() => {});
+          }
           await sql`
             UPDATE vendors
             SET session_status = 'conflict', last_error = ${conflictMsg}, updated_at = now()
             WHERE id = ${vendorId}::uuid
+          `.catch(() => {});
+          await sql`
+            UPDATE whatsapp_sessions
+            SET state = 'conflict', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+            WHERE vendor_id = ${vendorId}::uuid
           `.catch(() => {});
           return;
         }
@@ -941,6 +1028,11 @@ export async function createSession(vendorId: string, isPairing = false): Promis
           SET session_status = 'disconnected', last_error = 'Connection failed repeatedly. Reconnecting gently...', updated_at = now()
           WHERE id = ${vendorId}::uuid
         `.catch(() => {});
+        await sql`
+          UPDATE whatsapp_sessions
+          SET state = 'disconnected', owner_worker_id = NULL, lease_expires_at = NULL, updated_at = now()
+          WHERE vendor_id = ${vendorId}::uuid
+        `.catch(() => {});
       }
 
       logger.info({ vendorId, attempt: attempts + 1, delayMs }, "Reconnecting Baileys session");
@@ -956,8 +1048,30 @@ export async function createSession(vendorId: string, isPairing = false): Promis
       lastQrCode.delete(vendorId);
       lastSessionError.delete(vendorId);
       statusMessages.set(vendorId, "Connected");
-      await redis.del(`baileys:last_error:${vendorId}`).catch(() => {});
+      if (!isRedisQuotaExceeded()) {
+        await redis.del(`baileys:last_error:${vendorId}`).catch(() => {});
+      }
       reconnectAttempts.set(vendorId, 0);
+
+      // Commit staged pairing credentials & Signal keys now that the new session reached 'open'
+      if (pendingFreshKeyWipe.has(vendorId)) {
+        if (!isRedisQuotaExceeded()) {
+          await redis.del(`baileys:creds:${vendorId}`).catch(() => {});
+          await deleteRedisKeysByPrefix(`baileys:keys:${vendorId}:`);
+        }
+        await sql`
+          DELETE FROM vendor_baileys_keys WHERE vendor_id = ${vendorId}::uuid
+        `.catch(err => logger.warn({ err, vendorId }, "[SessionManager] Failed to clear old DB Signal keys on open"));
+
+        pendingFreshKeyWipe.delete(vendorId);
+        const committedCreds = credsCache.get(vendorId) ?? creds;
+        await saveCredsToRedis(vendorId, committedCreds);
+        const stagedKeys = stagedPairingKeys.get(vendorId);
+        stagedPairingKeys.delete(vendorId);
+        if (stagedKeys && Object.keys(stagedKeys).length > 0) {
+          await buildKeyStore(vendorId).set(stagedKeys);
+        }
+      }
 
       sessions.set(vendorId, sock);
       const vendorCfg = await loadVendorConfig(vendorId).catch(() => null);
@@ -994,8 +1108,10 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         `;
         shouldSendWelcome = claimed.length > 0;
       } catch {
-        const nx = await redis.set(welcomeRedisKey, "1", "NX").catch(() => null);
-        shouldSendWelcome = Boolean(nx);
+        if (!isRedisQuotaExceeded()) {
+          const nx = await redis.set(welcomeRedisKey, "1", "NX").catch(() => null);
+          shouldSendWelcome = Boolean(nx);
+        }
       }
 
       if (shouldSendWelcome) {
@@ -1037,7 +1153,9 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         if (targetJid) {
           try {
             await sock.sendMessage(targetJid, { text: welcomeText });
-            await redis.set(welcomeRedisKey, "1").catch(() => {});
+            if (!isRedisQuotaExceeded()) {
+              await redis.set(welcomeRedisKey, "1").catch(() => {});
+            }
             logger.info({ vendorId, targetJid }, "Sent one-time Biblo WhatsApp welcome message to vendor");
 
             const merchantId = vendorCfg?.merchant_id;
@@ -1047,12 +1165,14 @@ export async function createSession(vendorId: string, isPairing = false): Promis
                 VALUES (${merchantId}, 'whatsapp', 'agent', ${welcomeText}, ${JSON.stringify({ type: 'onboarding_welcome', timestamp: Date.now() })}::jsonb)
               `.catch(() => {});
 
-              await redis.publish(`agent:stream:${merchantId}`, JSON.stringify({
-                channel: 'whatsapp',
-                sender_role: 'agent',
-                content: welcomeText,
-                created_at: new Date().toISOString()
-              })).catch(() => {});
+              if (!isRedisQuotaExceeded()) {
+                await redis.publish(`agent:stream:${merchantId}`, JSON.stringify({
+                  channel: 'whatsapp',
+                  sender_role: 'agent',
+                  content: welcomeText,
+                  created_at: new Date().toISOString()
+                })).catch(() => {});
+              }
             }
           } catch (err) {
             logger.error({ err, vendorId, targetJid }, "Failed to send onboarding message");
@@ -1066,9 +1186,12 @@ export async function createSession(vendorId: string, isPairing = false): Promis
   sock.ev.on("presence.update", async ({ id, presences }) => {
     try {
       const myJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
-      if (!myJid) return;
+      const myLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : null;
+      if (!myJid && !myLid) return;
 
-      const vendorPresence = presences[myJid];
+      const vendorPresence =
+        (myJid ? presences[myJid] : undefined) ??
+        (myLid ? presences[myLid] : undefined);
       if (
         vendorPresence &&
         (vendorPresence.lastKnownPresence === "composing" ||
@@ -1079,9 +1202,15 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         const customerKey = normalizedChat.endsWith("@lid")
           ? normalizedChat
           : normalizedChat.split("@")[0];
-        const scopeKey = vendor?.merchant_id || vendorId;
-        await redis.set(`presence:vendor:${scopeKey}:chat:${customerKey}`, "typing", "EX", 35).catch(() => {});
-        await redis.set(`presence:vendor:${scopeKey}:global`, "active", "EX", 300).catch(() => {});
+        let scopeKey = vendor?.merchant_id;
+        if (!scopeKey) {
+          const loaded = await loadVendorConfig(vendorId).catch(() => null);
+          scopeKey = loaded?.merchant_id || vendorId;
+        }
+        if (!isRedisQuotaExceeded()) {
+          await redis.set(`presence:vendor:${scopeKey}:chat:${customerKey}`, "typing", "EX", 35).catch(() => {});
+          await redis.set(`presence:vendor:${scopeKey}:global`, "active", "EX", 300).catch(() => {});
+        }
 
         logger.info(
           { vendorId, scopeKey, customerKey, presence: vendorPresence.lastKnownPresence },
@@ -1123,7 +1252,7 @@ export async function createSession(vendorId: string, isPairing = false): Promis
       }
 
       // Cache message content for getMessage() retry handling
-      if (msg.key.id && msg.message) {
+      if (msg.key.id && msg.message && !isRedisQuotaExceeded()) {
         await redis
           .setex(`msg_cache:${msg.key.id}`, 3600, JSON.stringify(msg.message, BufferJSON.replacer))
           .catch(err => logger.warn({ err }, "[SessionManager] Failed to cache inbound message"));
@@ -1132,9 +1261,14 @@ export async function createSession(vendorId: string, isPairing = false): Promis
       // Deduplicate — Baileys can re-deliver the same message ID on reconnect (in-memory fallback if Redis quota exhausted)
       const dedupeKey = `idempotency:baileys:${msg.key.id}`;
       let isNew: unknown = null;
-      try {
-        isNew = await redis.set(dedupeKey, "1", "EX", 60 * 60 * 24, "NX");
-      } catch {
+      if (!isRedisQuotaExceeded()) {
+        try {
+          isNew = await redis.set(dedupeKey, "1", "EX", 60 * 60 * 24, "NX");
+        } catch {
+          isNew = undefined;
+        }
+      }
+      if (isNew === undefined || isRedisQuotaExceeded()) {
         // Fall back to bounded in-memory dedupe set so inbound messages are never dropped when Upstash is at 500k
         const memKey = msg.key.id || "";
         const now = Date.now();
@@ -1145,6 +1279,8 @@ export async function createSession(vendorId: string, isPairing = false): Promis
         if (!prevExp || prevExp < now) {
           localDedupeMap.set(memKey, now + 60 * 60 * 1000);
           isNew = "OK";
+        } else {
+          isNew = null;
         }
       }
       if (!isNew) {
@@ -1204,22 +1340,15 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
   clearReconnectTimer(effectiveVendorId);
   consecutiveConflictCount.delete(effectiveVendorId);
 
-  await sql`
-    UPDATE vendors 
-    SET business_line_number = ${normalised},
-        session_status = 'pairing',
-        last_error = NULL,
-        auth_creds = NULL,
-        updated_at = now()
-    WHERE id = ${effectiveVendorId}::uuid
-  `.catch(err => logger.warn({ err }, "[SessionManager] DB update failed"));
-
-  await sql`
-    DELETE FROM vendor_baileys_keys WHERE vendor_id = ${effectiveVendorId}::uuid
-  `.catch(err => logger.warn({ err }, "[SessionManager] Failed to clear DB Signal keys"));
+  // Snapshot whether durable creds exist so a transient pairing failure/timeout never destroys a working session
+  const existingCredRows = await sql<{ auth_creds: string | null }[]>`
+    SELECT auth_creds FROM vendors WHERE id = ${effectiveVendorId}::uuid LIMIT 1
+  `.catch(() => []);
+  const hadExistingCreds = Boolean(existingCredRows[0]?.auth_creds);
 
   credsCache.delete(effectiveVendorId);
   lastSessionError.delete(effectiveVendorId);
+  stagedPairingKeys.delete(effectiveVendorId);
   if (sessions.has(effectiveVendorId)) {
     const oldSock = sessions.get(effectiveVendorId)!;
     try {
@@ -1235,64 +1364,102 @@ export async function pairVendorNumber(phoneNumber: string, vendorId?: string, m
     merchantToVendor.delete(vendor.merchant_id);
   }
 
-  if (!isRedisQuotaExceeded()) {
-    await Promise.allSettled([
-      redis.del(`baileys:creds:${effectiveVendorId}`),
-      redis.del(`baileys:last_error:${effectiveVendorId}`),
-      redis.keys(`baileys:keys:${effectiveVendorId}:*`).then((keys) =>
-        keys.length > 0 ? redis.del(...keys) : undefined
-      ),
-    ]);
-  }
-
+  // Stage fresh pairing in memory — old durable auth_creds / vendor_baileys_keys / Redis keys are only
+  // wiped once the new session actually reaches 'open' (or on explicit disconnect).
+  pendingFreshKeyWipe.add(effectiveVendorId);
   pairingActiveUntil.set(effectiveVendorId, Date.now() + 120_000);
   pendingPairingRestart.add(effectiveVendorId);
 
-  const sock = await createSession(effectiveVendorId, true);
-  if (!sock) throw new Error("Failed to create session");
-  logger.info({ vendorId: effectiveVendorId }, "Socket created, waiting for connection handshake...");
+  const cleanupFailedPair = () => {
+    pendingFreshKeyWipe.delete(effectiveVendorId);
+    stagedPairingKeys.delete(effectiveVendorId);
+    pairingActiveUntil.delete(effectiveVendorId);
+    pendingPairingRestart.delete(effectiveVendorId);
+    credsCache.delete(effectiveVendorId);
+    const failedSock = sessions.get(effectiveVendorId);
+    if (failedSock) {
+      try {
+        failedSock.ev.removeAllListeners("connection.update");
+        failedSock.ev.removeAllListeners("creds.update");
+        failedSock.ev.removeAllListeners("messages.upsert");
+        failedSock.ev.removeAllListeners("presence.update");
+        failedSock.end(undefined);
+      } catch {}
+      sessions.delete(effectiveVendorId);
+    }
+    if (vendor?.merchant_id) {
+      merchantToVendor.delete(vendor.merchant_id);
+    }
+    if (hadExistingCreds) {
+      scheduleReconnect(effectiveVendorId, 2_000);
+    }
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      logger.error({ vendorId: effectiveVendorId }, "Timeout waiting for socket to reach pairing state");
-      reject(new Error("Socket did not reach pairing state in time"));
-    }, 15_000);
+  let sock: WASocket | null;
+  try {
+    sock = await createSession(effectiveVendorId, true, true);
+    if (!sock) throw new Error("Failed to create session");
+    logger.info({ vendorId: effectiveVendorId }, "Socket created, waiting for connection handshake...");
 
-    const handler = (update: any) => {
-      logger.debug({ vendorId: effectiveVendorId, update }, "Pairing connection update");
-      if (update.qr || update.connection === "open") {
-        sock.ev.off("connection.update", handler);
-        clearTimeout(timeout);
-        logger.info({ vendorId: effectiveVendorId }, "Socket ready, proceeding to request pairing code");
-        resolve();
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        sock!.ev.off("connection.update", handler);
+        logger.error({ vendorId: effectiveVendorId }, "Timeout waiting for socket to reach pairing state");
+        reject(new Error("Socket did not reach pairing state in time"));
+      }, 15_000);
+
+      const handler = (update: any) => {
+        logger.debug({ vendorId: effectiveVendorId, update }, "Pairing connection update");
+        if (update.qr || update.connection === "open") {
+          sock!.ev.off("connection.update", handler);
+          clearTimeout(timeout);
+          logger.info({ vendorId: effectiveVendorId }, "Socket ready, proceeding to request pairing code");
+          resolve();
+        }
+      };
+
+      sock!.ev.on("connection.update", handler);
+    });
+
+    if (!sock.authState.creds.registered) {
+      pendingPairingRestart.add(effectiveVendorId);
+      logger.info({ vendorId: effectiveVendorId, phone: normalised }, "Requesting pairing code from WhatsApp servers");
+      const code = await sock.requestPairingCode(normalised);
+      if (!isRedisQuotaExceeded()) {
+        await redis.del(`baileys:last_error:${effectiveVendorId}`).catch(() => {});
       }
-    };
+      await sql`
+        UPDATE vendors
+        SET business_line_number = ${normalised},
+            session_status = 'pairing',
+            last_error = NULL,
+            updated_at = now()
+        WHERE id = ${effectiveVendorId}::uuid
+      `.catch(err => logger.warn({ err }, "[SessionManager] DB update failed"));
+      statusMessages.set(effectiveVendorId, "Code ready — enter it on WhatsApp Linked Devices");
+      logger.info({ vendorId: effectiveVendorId, codeIssued: true }, "Pairing code issued successfully");
+      return {
+        code,
+        qr: lastQrCode.get(effectiveVendorId) ?? null,
+        statusMessage: statusMessages.get(effectiveVendorId) ?? null,
+        vendorId: effectiveVendorId,
+        merchantId: vendor.merchant_id,
+      };
+    }
 
-    sock.ev.on("connection.update", handler);
-  });
-
-  if (!sock.authState.creds.registered) {
-    pendingPairingRestart.add(effectiveVendorId);
-    logger.info({ vendorId: effectiveVendorId, phone: normalised }, "Requesting pairing code from WhatsApp servers");
-    const code = await sock.requestPairingCode(normalised);
-    statusMessages.set(effectiveVendorId, "Code ready — enter it on WhatsApp Linked Devices");
-    logger.info({ vendorId: effectiveVendorId, codeIssued: true }, "Pairing code issued successfully");
+    pendingFreshKeyWipe.delete(effectiveVendorId);
+    stagedPairingKeys.delete(effectiveVendorId);
     return {
-      code,
-      qr: lastQrCode.get(effectiveVendorId) ?? null,
-      statusMessage: statusMessages.get(effectiveVendorId) ?? null,
+      code: "already_registered",
+      qr: null,
+      statusMessage: "Connected",
       vendorId: effectiveVendorId,
       merchantId: vendor.merchant_id,
     };
+  } catch (err) {
+    cleanupFailedPair();
+    throw err;
   }
-
-  return {
-    code: "already_registered",
-    qr: null,
-    statusMessage: "Connected",
-    vendorId: effectiveVendorId,
-    merchantId: vendor.merchant_id,
-  };
 }
 
 /**
@@ -1306,6 +1473,8 @@ export async function disconnectVendorSession(idOrMerchantId: string): Promise<v
   stopSessionHeartbeat(vendorId);
   pairingActiveUntil.delete(vendorId);
   pendingPairingRestart.delete(vendorId);
+  pendingFreshKeyWipe.delete(vendorId);
+  stagedPairingKeys.delete(vendorId);
   lastQrCode.delete(vendorId);
   lastSessionError.delete(vendorId);
   consecutiveConflictCount.delete(vendorId);
@@ -1364,11 +1533,12 @@ export function getAllActiveSessions(): string[] {
 }
 
 export async function getSessionStatus(vendorId: string) {
-  const active = sessions.has(vendorId);
-  const isPairing = (pairingActiveUntil.get(vendorId) ?? 0) > Date.now();
-  let lastError = lastSessionError.get(vendorId);
+  const resolvedId = merchantToVendor.get(vendorId) ?? vendorId;
+  const active = sessions.has(resolvedId);
+  const isPairing = (pairingActiveUntil.get(resolvedId) ?? 0) > Date.now();
+  let lastError = lastSessionError.get(resolvedId);
   if (!lastError && !isRedisQuotaExceeded()) {
-    lastError = (await redis.get(`baileys:last_error:${vendorId}`).catch(() => null)) ?? undefined;
+    lastError = (await redis.get(`baileys:last_error:${resolvedId}`).catch(() => null)) ?? undefined;
   }
   const rows = await sql<{ session_status: string; last_error: string | null }[]>`
     SELECT session_status, last_error FROM vendors WHERE id = ${vendorId}::uuid OR merchant_id = ${vendorId}::uuid LIMIT 1
@@ -1379,14 +1549,14 @@ export async function getSessionStatus(vendorId: string) {
   const isConnected = active && !isPairing && dbStatus !== "logged_out" && dbStatus !== "conflict";
 
   return {
-    vendorId,
+    vendorId: resolvedId,
     connected: isConnected,
     inMemory: active,
     dbStatus,
     isPairing,
-    qr: isPairing ? (lastQrCode.get(vendorId) ?? null) : null,
+    qr: isPairing ? (lastQrCode.get(resolvedId) ?? null) : null,
     statusMessage:
-      statusMessages.get(vendorId) ??
+      statusMessages.get(resolvedId) ??
       (isConnected
         ? "Connected"
         : isPairing

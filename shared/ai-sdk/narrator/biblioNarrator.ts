@@ -34,11 +34,12 @@ export async function narrateLiveBiblioStep(input: NarrateStepInput): Promise<st
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 1400);
       try {
+        const isReasoningModel = /gpt-oss/i.test(spec.modelId);
         const res = await generateText({
           model,
           system: BIBLIO_NARRATOR_SYSTEM_PROMPT,
           prompt: wrapUntrustedUserData('biblio_live_step', contextPayload),
-          maxOutputTokens: 30,
+          maxOutputTokens: isReasoningModel ? 512 : 60,
           temperature: 0.2,
           abortSignal: controller.signal,
           telemetry: {

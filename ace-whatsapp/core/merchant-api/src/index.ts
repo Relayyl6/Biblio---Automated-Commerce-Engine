@@ -27,6 +27,7 @@ import { identityEngine } from "@ace/shared/identity-resolution/index.js";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import { interactionFeedback } from "@ace/shared/feedback/interactionFeedback.js";
 import { runBiblioAgentTurn } from "../../ai-negotiator/src/biblioAgentLoop.js";
+import { enqueueInboundMessage } from "../../comms-router/src/debounce.js";
 import { processAudioMultimodal, processImageMultimodal, transcribeAudioWithGroqWhisper } from "../../ai-negotiator/src/services/multimodalService.js";
 import {
   ensureSessionsAndMemorySchema,
@@ -93,6 +94,52 @@ const BAILEYS_GATEWAY_URL =
 function getBaileysInternalHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const secret = process.env.INTERNAL_SERVICE_SECRET?.trim();
   return secret ? { ...extra, "x-internal-secret": secret } : extra;
+}
+
+/**
+ * Normalize a chat identifier to match Baileys `jidToPhone`:
+ * - Preserves `@lid` privacy IDs (stripping any device suffix)
+ * - Strips `@s.whatsapp.net` (or other domains), device suffix `:N`, and leading `+`
+ */
+function normalizeChatKey(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  const [userPart, domain] = trimmed.split("@");
+  const bareUser = userPart.split(":")[0].replace(/^\+/, "").trim();
+  if (domain === "lid") {
+    return `${bareUser}@lid`;
+  }
+  return bareUser;
+}
+
+async function fetchLiveBaileysConnected(vendorId: string): Promise<{
+  reachable: boolean;
+  connected: boolean;
+  inMemory: boolean;
+  data?: Record<string, unknown>;
+}> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
+  try {
+    const res = await fetch(`${BAILEYS_GATEWAY_URL}/sessions/${vendorId}`, {
+      headers: getBaileysInternalHeaders(),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { reachable: false, connected: false, inMemory: false };
+    }
+    const data = (await res.json()) as Record<string, unknown>;
+    return {
+      reachable: true,
+      connected: data.connected === true,
+      inMemory: data.inMemory === true,
+      data,
+    };
+  } catch {
+    return { reachable: false, connected: false, inMemory: false };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function isAuthorizedAdminKey(req: any): boolean {
@@ -416,8 +463,8 @@ app.get("/telemetry/dashboard", async (req, reply) => {
           AND COALESCE(quantity, stock, 0) <= 5
         LIMIT 5
       `,
-      sql<{phone_number_id: string, name: string}[]>`
-        SELECT phone_number_id, name FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
+      sql<{phone_number_id: string, name: string, whatsapp_catalog_id: string | null}[]>`
+        SELECT phone_number_id, name, whatsapp_catalog_id FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
       `,
       sql<{id: string, session_status: string, business_line_number: string | null}[]>`
         SELECT id, session_status, business_line_number
@@ -542,25 +589,17 @@ app.get("/telemetry/dashboard", async (req, reply) => {
 
     const supplier_outflow = Number(supplierLedgerRows[0]?.total ?? 0);
 
-    // Verify real WhatsApp session connection (Baileys gateway live state + vendors.session_status),
-    // never assuming connected solely from phone_number_id on the merchants profile.
+    // Verify real WhatsApp session connection (Baileys gateway live state),
+    // never trusting stale DB session_status === 'connected' unless explicitly Meta Cloud API.
     const vendorRow = vendorRows[0];
-    let liveWhatsappConnected = vendorRow?.session_status === 'connected';
+    const isMetaCloudApi = Boolean(merchantRows[0]?.whatsapp_catalog_id);
+    let liveWhatsappConnected = isMetaCloudApi;
     if (vendorRow?.id) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 800);
-        const gwRes = await fetch(`${BAILEYS_GATEWAY_URL}/sessions/${vendorRow.id}`, {
-          headers: getBaileysInternalHeaders(),
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        if (gwRes.ok) {
-          const gwData = (await gwRes.json()) as { connected?: boolean; dbStatus?: string };
-          liveWhatsappConnected = gwData.connected === true;
-        }
-      } catch {
-        // Keep DB session_status when gateway is temporarily unreachable
+      const live = await fetchLiveBaileysConnected(vendorRow.id);
+      if (live.reachable) {
+        liveWhatsappConnected = live.connected;
+      } else if (!isMetaCloudApi) {
+        liveWhatsappConnected = false;
       }
     }
 
@@ -576,7 +615,9 @@ app.get("/telemetry/dashboard", async (req, reply) => {
       market_pulse,
       supplier_outflow,
       whatsapp_connected: liveWhatsappConnected,
-      whatsapp_status: liveWhatsappConnected ? 'connected' : (vendorRow?.session_status || 'disconnected'),
+      whatsapp_status: liveWhatsappConnected
+        ? 'connected'
+        : (vendorRow?.session_status === 'connected' ? 'disconnected' : (vendorRow?.session_status || 'disconnected')),
       business_phone: vendorRow?.business_line_number || merchantRows[0]?.phone_number_id || null,
     });
   } catch (err: any) {
@@ -1703,8 +1744,8 @@ app.post("/merchants/:id/email-change/verify-otp", { config: { rateLimit: { max:
 // ─── Active Sessions & Device Security ──────────────────────────────────────
 app.get("/merchants/:id/sessions", async (req, reply) => {
   const { id } = req.params as { id: string };
-  const [m] = await sql<{ settings_preferences: any; support_email: string | null; email_verified: boolean; phone_number_id: string | null; updated_at: any }[]>`
-    SELECT settings_preferences, support_email, email_verified, phone_number_id, updated_at
+  const [m] = await sql<{ settings_preferences: any; support_email: string | null; email_verified: boolean; phone_number_id: string | null; whatsapp_catalog_id: string | null; updated_at: any }[]>`
+    SELECT settings_preferences, support_email, email_verified, phone_number_id, whatsapp_catalog_id, updated_at
     FROM merchants WHERE id = ${id}::uuid LIMIT 1
   `;
   if (!m) return reply.code(404).send({ error: "Merchant not found" });
@@ -1714,9 +1755,25 @@ app.get("/merchants/:id/sessions", async (req, reply) => {
   const sessionVersion = Number(security.sessionVersion || 1);
   const lastRevokedAt = security.lastRevokedAt || null;
 
-  const waRows = await sql<{ status: string; updated_at: any; phone_number: string | null }[]>`
-    SELECT state AS status, updated_at, phone_number FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
-  `.catch(() => []);
+  const [waRows, vendorRows] = await Promise.all([
+    sql<{ status: string; channel_type: string | null; updated_at: any; phone_number: string | null }[]>`
+      SELECT state AS status, channel_type, updated_at, phone_number FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
+    `.catch(() => []),
+    sql<{ id: string }[]>`
+      SELECT id FROM vendors WHERE merchant_id = ${id}::uuid OR id = ${id}::uuid LIMIT 1
+    `.catch(() => []),
+  ]);
+
+  const isOfficialWa = Boolean(m.whatsapp_catalog_id) || waRows[0]?.channel_type === 'official';
+  let waConnected = false;
+  if (waRows[0]) {
+    if (isOfficialWa) {
+      waConnected = waRows[0].status === 'connected';
+    } else if (vendorRows[0]?.id) {
+      const live = await fetchLiveBaileysConnected(vendorRows[0].id);
+      waConnected = live.connected;
+    }
+  }
 
   const ua = String(req.headers['user-agent'] || 'Biblio Mobile App').slice(0, 100);
   const ip = String(req.ip || 'unknown');
@@ -1732,7 +1789,7 @@ app.get("/merchants/:id/sessions", async (req, reply) => {
       ipMasked: maskedIp,
       lastActiveAt: new Date().toISOString(),
     },
-    ...(waRows[0] && waRows[0].status === 'connected'
+    ...(waRows[0] && waConnected
       ? [{
           id: 'whatsapp_companion',
           device: `WhatsApp Companion${waRows[0].phone_number ? ` (${waRows[0].phone_number})` : ''}`,
@@ -2786,15 +2843,26 @@ app.post("/vendors/:vendorId/disconnect", async (req, reply) => {
     const res = await fetch(`${BAILEYS_GATEWAY_URL}/sessions/${targetVendorId}/disconnect`, {
       method: "POST",
       headers: getBaileysInternalHeaders(),
+      signal: AbortSignal.timeout(5000),
     });
+    if (res.status === 404) {
+      await sql`
+        UPDATE vendors SET session_status = 'logged_out', auth_creds = NULL, updated_at = now()
+        WHERE id = ${targetVendorId}::uuid OR merchant_id = ${vendorId}::uuid
+      `.catch(() => {});
+      return reply.send({ ok: true, message: "No active session on gateway; DB state cleared" });
+    }
     const data = await res.json().catch(() => ({ ok: res.ok })) as Record<string, unknown>;
     return reply.status(res.ok ? 200 : 502).send(data);
-  } catch {
-    await sql`
-      UPDATE vendors SET session_status = 'logged_out', auth_creds = NULL, updated_at = now()
-      WHERE id = ${targetVendorId}::uuid OR merchant_id = ${vendorId}::uuid
-    `.catch(() => {});
-    return reply.send({ ok: true, message: "WhatsApp session cleared" });
+  } catch (err: any) {
+    app.log.error(
+      { err: err?.message, vendorId, targetVendorId },
+      "[merchant-api] Gateway unreachable during disconnect — preserving auth_creds"
+    );
+    return reply.status(503).send({
+      ok: false,
+      error: "WhatsApp gateway unreachable — session credentials preserved. Please retry.",
+    });
   }
 });
 
@@ -2816,24 +2884,20 @@ app.get("/vendors/:vendorId/status", async (req, reply) => {
     });
   }
 
-  // Also check live status from the Baileys gateway
-  let gatewayStatus: Record<string, unknown> = {};
+  // Check live status from the Baileys gateway; never lie when unreachable/non-OK
   const activeVendorId = rows[0].id;
-  try {
-    const res = await fetch(`${BAILEYS_GATEWAY_URL}/sessions/${activeVendorId}`, {
-      headers: getBaileysInternalHeaders(),
-    });
-    if (res.ok) gatewayStatus = await res.json() as Record<string, unknown>;
-  } catch {
-    // Gateway may not be running — return DB status only
-  }
+  const live = await fetchLiveBaileysConnected(activeVendorId);
+  const gatewayStatus = live.data ?? {};
+  const { vendorId: _gwVendorId, ...gatewayRest } = gatewayStatus;
 
   return reply.send({
-    vendorId,
     businessLineNumber: rows[0].business_line_number,
     dbStatus: rows[0].session_status,
     lastError: gatewayStatus.lastError || rows[0].last_error || null,
-    ...gatewayStatus,
+    connected: live.connected,
+    inMemory: live.inMemory,
+    ...gatewayRest,
+    vendorId,
   });
 });
 
@@ -2851,7 +2915,7 @@ app.patch("/vendors/:vendorId/settings", async (req, reply) => {
       margin_weight           = COALESCE(${num(b.marginWeight)}, margin_weight),
       velocity_weight         = COALESCE(${num(b.velocityWeight)}, velocity_weight),
       updated_at = now()
-    WHERE id = ${vendorId}::uuid
+    WHERE id = ${vendorId}::uuid OR merchant_id = ${vendorId}::uuid
     RETURNING id
   `;
   if (!rows[0]) return reply.code(404).send({ error: "vendor not found" });
@@ -2898,7 +2962,19 @@ app.get("/merchants/:merchantId/status-settings", async (req, reply) => {
       },
     });
   }
-  return reply.send({ ok: true, exists: true, settings: rows[0] });
+  const live = await fetchLiveBaileysConnected(rows[0].id);
+  const effectiveSessionStatus = live.connected
+    ? "connected"
+    : (rows[0].session_status === "connected" ? "disconnected" : rows[0].session_status);
+  return reply.send({
+    ok: true,
+    exists: true,
+    settings: {
+      ...rows[0],
+      session_status: effectiveSessionStatus,
+      connected: live.connected,
+    },
+  });
 });
 
 app.patch("/merchants/:merchantId/status-settings", async (req, reply) => {
@@ -3850,6 +3926,7 @@ app.get('/merchants/:id/search', async (req, reply) => {
 
 app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
+  const chatKey = normalizeChatKey(customerId);
   
   // 1. Check if human override or 5-min vendor typing/reply takeover is active
   let isHumanOverride = false;
@@ -3860,10 +3937,10 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
   let chatMeta: any = {};
   let customerNotes: Array<{ note: string; createdAt: string | null }> = [];
   try {
-    const overrideKey = `human_override:${id}:${customerId}`;
-    const chatPresenceKey = `presence:vendor:${id}:chat:${customerId}`;
+    const overrideKey = `human_override:${id}:${chatKey}`;
+    const chatPresenceKey = `presence:vendor:${id}:chat:${chatKey}`;
     const globalPresenceKey = `presence:vendor:${id}:global`;
-    const draftKey = `biblio:chat_draft:${id}:${customerId}`;
+    const draftKey = `biblio:chat_draft:${id}:${chatKey}`;
     const [overrideVal, chatPresenceVal, chatTtl, globalVal, globalTtl, draftVal, dbOverrideRows, rawMeta, rawNotes] = await Promise.all([
       redis.get(overrideKey).catch(() => null),
       redis.get(chatPresenceKey).catch(() => null),
@@ -3873,19 +3950,19 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
       redis.get(draftKey).catch(() => null),
       sql<{ hands_off: boolean }[]>`
         SELECT hands_off FROM chat_overrides
-        WHERE merchant_id = ${id}::uuid AND chat_id = ${customerId}
+        WHERE merchant_id = ${id}::uuid AND chat_id = ${chatKey}
         LIMIT 1
       `.catch(() => []),
-      redis.hget(`chat_meta:${id}`, customerId).catch(() => null),
-      redis.lrange(`customer_notes:${id}:${customerId}`, -10, -1).catch(() => []),
+      redis.hget(`chat_meta:${id}`, chatKey).catch(() => null),
+      redis.lrange(`customer_notes:${id}:${chatKey}`, -10, -1).catch(() => []),
     ]);
     const dbHandsOff = Boolean(dbOverrideRows[0]?.hands_off);
     isHumanOverride = !!overrideVal || !!chatPresenceVal || globalVal === "active" || dbHandsOff;
     vendorChatActive = !!chatPresenceVal || globalVal === "active";
     vendorTakeoverRemainingSec = Math.max(0, chatTtl > 0 ? chatTtl : 0, globalTtl > 0 ? globalTtl : 0);
-    let chatMeta: any = {};
+    chatMeta = {};
     if (rawMeta) { try { chatMeta = JSON.parse(rawMeta); } catch {} }
-    const customerNotes = (Array.isArray(rawNotes) ? rawNotes : []).map((n: string) => {
+    customerNotes = (Array.isArray(rawNotes) ? rawNotes : []).map((n: string) => {
       try { return JSON.parse(n); } catch { return { note: n, createdAt: null }; }
     }).reverse();
     if (draftVal && !vendorChatActive) {
@@ -3953,18 +4030,22 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
 
 app.post("/merchants/:id/chats/:customerId/takeover", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
+  const chatKey = normalizeChatKey(customerId);
   try {
-    const overrideKey = `human_override:${id}:${customerId}`;
-    await redis.set(overrideKey, "1", "EX", 3600).catch(() => {});
+    const overrideKey = `human_override:${id}:${chatKey}`;
+    await Promise.all([
+      redis.set(overrideKey, "1", "EX", 3600).catch(() => {}),
+      redis.set(`killswitch:chat:${id}:${chatKey}`, "1", "EX", 3600).catch(() => {}),
+    ]);
     await sql`
       INSERT INTO chat_overrides (merchant_id, chat_id, hands_off, updated_at)
-      VALUES (${id}::uuid, ${customerId}, true, NOW())
+      VALUES (${id}::uuid, ${chatKey}, true, NOW())
       ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = true, updated_at = NOW()
     `.catch(() => {});
-    app.log.info(`[merchant-api] Human took over chat for merchant ${id} customer ${customerId}. Lock set for 1h.`);
+    app.log.info(`[merchant-api] Human took over chat for merchant ${id} customer ${chatKey}. Lock set for 1h.`);
     return reply.send({ ok: true, isHumanOverride: true, message: "Human override active." });
   } catch (e: any) {
-    app.log.error({ err: e, customerId }, "[merchant-api] Failed to persist human_override");
+    app.log.error({ err: e, customerId: chatKey }, "[merchant-api] Failed to persist human_override");
     return reply.status(500).send({ ok: false, error: "Failed to set human override" });
   }
 });
@@ -3972,6 +4053,7 @@ app.post("/merchants/:id/chats/:customerId/takeover", async (req, reply) => {
 // Chat metadata (pin, mute, archive, custom label / rename, mark read)
 app.patch("/merchants/:id/chats/:customerId/meta", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
+  const chatKey = normalizeChatKey(customerId);
   const body = (req.body || {}) as {
     pinned?: boolean;
     muted?: boolean;
@@ -3980,7 +4062,7 @@ app.patch("/merchants/:id/chats/:customerId/meta", async (req, reply) => {
     read?: boolean;
   };
   try {
-    const rawExisting = await redis.hget(`chat_meta:${id}`, customerId).catch(() => null);
+    const rawExisting = await redis.hget(`chat_meta:${id}`, chatKey).catch(() => null);
     let existing: Record<string, any> = {};
     if (rawExisting) {
       try { existing = JSON.parse(rawExisting); } catch {}
@@ -3995,10 +4077,10 @@ app.patch("/merchants/:id/chats/:customerId/meta", async (req, reply) => {
         : {}),
       ...(body.read ? { lastReadMs: Date.now() } : {}),
     };
-    await redis.hset(`chat_meta:${id}`, customerId, JSON.stringify(next)).catch(() => {});
+    await redis.hset(`chat_meta:${id}`, chatKey, JSON.stringify(next)).catch(() => {});
     return reply.send({ ok: true, meta: next });
   } catch (err: any) {
-    app.log.error({ err, customerId }, "[merchant-api] Failed to update chat meta");
+    app.log.error({ err, customerId: chatKey }, "[merchant-api] Failed to update chat meta");
     return reply.status(500).send({ ok: false, error: "Failed to update chat settings" });
   }
 });
@@ -4006,11 +4088,12 @@ app.patch("/merchants/:id/chats/:customerId/meta", async (req, reply) => {
 // Private merchant notes on a chat thread
 app.post("/merchants/:id/chats/:customerId/notes", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
+  const chatKey = normalizeChatKey(customerId);
   const body = (req.body || {}) as { note?: string };
   const note = String(body.note || "").trim();
   if (!note) return reply.code(400).send({ ok: false, error: "Note text is required" });
   const entry = { note: note.slice(0, 500), createdAt: new Date().toISOString() };
-  await redis.rpush(`customer_notes:${id}:${customerId}`, JSON.stringify(entry)).catch(() => {});
+  await redis.rpush(`customer_notes:${id}:${chatKey}`, JSON.stringify(entry)).catch(() => {});
   return reply.send({ ok: true, entry });
 });
 
@@ -4061,53 +4144,58 @@ app.post("/merchants/:id/chats/:customerId/ai-draft", async (req, reply) => {
 });
 
 app.post("/merchants/:id/chats/:customerId/release-takeover", async (req, reply) => {
-  // Release both explicit 1h override and 5-minute typing presence so Biblo resumes immediately
+  // Release explicit 1h override, killswitch, and 5-minute typing presence so Biblio resumes immediately
   const { id, customerId } = req.params as { id: string; customerId: string };
+  const chatKey = normalizeChatKey(customerId);
   try {
     await Promise.all([
-      redis.del(`human_override:${id}:${customerId}`).catch(() => {}),
-      redis.del(`presence:vendor:${id}:chat:${customerId}`).catch(() => {}),
+      redis.del(`human_override:${id}:${chatKey}`).catch(() => {}),
+      redis.del(`killswitch:chat:${id}:${chatKey}`).catch(() => {}),
+      redis.del(`presence:vendor:${id}:chat:${chatKey}`).catch(() => {}),
       redis.del(`presence:vendor:${id}:global`).catch(() => {}),
       sql`
         INSERT INTO chat_overrides (merchant_id, chat_id, hands_off, updated_at)
-        VALUES (${id}::uuid, ${customerId}, false, NOW())
+        VALUES (${id}::uuid, ${chatKey}, false, NOW())
         ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = false, updated_at = NOW()
       `.catch(() => {}),
     ]);
-    app.log.info(`[merchant-api] Human released takeover for merchant ${id} customer ${customerId}. Biblo AI resumed.`);
+    app.log.info(`[merchant-api] Human released takeover for merchant ${id} customer ${chatKey}. Biblio AI resumed.`);
     return reply.send({ ok: true, message: "Biblo AI autopilot resumed." });
   } catch (e: any) {
-    app.log.error({ err: e, customerId }, "[merchant-api] Failed to remove human_override");
+    app.log.error({ err: e, customerId: chatKey }, "[merchant-api] Failed to remove human_override");
     return reply.status(500).send({ ok: false, error: "Failed to release human override" });
   }
 });
 
 app.delete("/merchants/:id/chats/:customerId/takeover", async (req, reply) => {
-  // Release both explicit 1h override and 5-minute typing presence so Biblo resumes immediately
+  // Release explicit 1h override, killswitch, and 5-minute typing presence so Biblio resumes immediately
   const { id, customerId } = req.params as { id: string; customerId: string };
+  const chatKey = normalizeChatKey(customerId);
   try {
     await Promise.all([
-      redis.del(`human_override:${id}:${customerId}`).catch(() => {}),
-      redis.del(`presence:vendor:${id}:chat:${customerId}`).catch(() => {}),
+      redis.del(`human_override:${id}:${chatKey}`).catch(() => {}),
+      redis.del(`killswitch:chat:${id}:${chatKey}`).catch(() => {}),
+      redis.del(`presence:vendor:${id}:chat:${chatKey}`).catch(() => {}),
       redis.del(`presence:vendor:${id}:global`).catch(() => {}),
       sql`
         INSERT INTO chat_overrides (merchant_id, chat_id, hands_off, updated_at)
-        VALUES (${id}::uuid, ${customerId}, false, NOW())
+        VALUES (${id}::uuid, ${chatKey}, false, NOW())
         ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = false, updated_at = NOW()
       `.catch(() => {}),
     ]);
-    app.log.info(`[merchant-api] Human released takeover for merchant ${id} customer ${customerId}. Biblo AI resumed.`);
+    app.log.info(`[merchant-api] Human released takeover for merchant ${id} customer ${chatKey}. Biblio AI resumed.`);
     return reply.send({ ok: true, message: "Biblo AI autopilot resumed." });
   } catch (e: any) {
-    app.log.error({ err: e, customerId }, "[merchant-api] Failed to remove human_override");
+    app.log.error({ err: e, customerId: chatKey }, "[merchant-api] Failed to remove human_override");
     return reply.status(500).send({ ok: false, error: "Failed to release human override" });
   }
 });
 
 app.post("/merchants/:id/chats/:customerId/send", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
+  const chatKey = normalizeChatKey(customerId);
   const { text } = (req.body || {}) as { text: string };
-  if (!customerId || typeof customerId !== 'string' || !customerId.trim()) {
+  if (!chatKey) {
     return reply.code(400).send({ error: "customerId is required", code: "INVALID_CUSTOMER_ID" });
   }
   if (!text || typeof text !== 'string' || !text.trim()) {
@@ -4117,11 +4205,11 @@ app.post("/merchants/:id/chats/:customerId/send", async (req, reply) => {
   // 1. Insert message into DB as human + refresh 5-minute vendor presence cooldown (EX 300)
   try {
     await Promise.all([
-      redis.set(`presence:vendor:${id}:chat:${customerId}`, "replied", "EX", 300).catch(() => {}),
+      redis.set(`presence:vendor:${id}:chat:${chatKey}`, "replied", "EX", 300).catch(() => {}),
       redis.set(`presence:vendor:${id}:global`, "active", "EX", 300).catch(() => {}),
       sql`
         INSERT INTO conversation_messages (id, merchant_id, customer_id, source, content, metadata, created_at)
-        VALUES (gen_random_uuid(), ${id}::uuid, ${customerId}, 'human', ${text}, ${jsonb({})}, now())
+        VALUES (gen_random_uuid(), ${id}::uuid, ${chatKey}, 'human', ${text}, ${jsonb({})}, now())
       `,
     ]);
   } catch (err: any) {
@@ -4131,35 +4219,39 @@ app.post("/merchants/:id/chats/:customerId/send", async (req, reply) => {
   // 2. Dispatch to actual WhatsApp via comms-router
   try {
     const { sendCustomerMessage } = await import("../../comms-router/src/outbound.js");
-    await sendCustomerMessage({ toPhone: customerId, text }, undefined, id);
-    app.log.info(`[merchant-api] Successfully dispatched manual override message to ${customerId}`);
+    await sendCustomerMessage({ toPhone: chatKey, text }, undefined, id);
+    app.log.info(`[merchant-api] Successfully dispatched manual override message to ${chatKey}`);
   } catch (err: any) {
     app.log.error(`[merchant-api] Failed to dispatch override message: ${err.message}`);
+    return reply.status(502).send({
+      ok: false,
+      dispatched: false,
+      vendorTakeoverRemainingSec: 300,
+      error: err?.message || "Failed to dispatch WhatsApp message",
+    });
   }
   
-  return reply.send({ ok: true, vendorTakeoverRemainingSec: 300 });
+  return reply.send({ ok: true, dispatched: true, vendorTakeoverRemainingSec: 300 });
 });
 
 // Signal live vendor typing in a customer chat -> pauses Biblo AI for 5 minutes (300s)
 app.post("/merchants/:id/chats/:customerId/vendor-typing", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
+  const chatKey = normalizeChatKey(customerId);
   const body = (req.body || {}) as { active?: boolean };
   try {
     if (body.active === false) {
-      await Promise.all([
-        redis.del(`presence:vendor:${id}:chat:${customerId}`).catch(() => {}),
-        redis.del(`presence:vendor:${id}:global`).catch(() => {}),
-      ]);
+      await redis.del(`presence:vendor:${id}:chat:${chatKey}`).catch(() => {});
       return reply.send({ ok: true, vendorChatActive: false, timeoutSeconds: 0 });
     }
     await Promise.all([
-      redis.set(`presence:vendor:${id}:chat:${customerId}`, "typing", "EX", 300).catch(() => {}),
+      redis.set(`presence:vendor:${id}:chat:${chatKey}`, "typing", "EX", 300).catch(() => {}),
       redis.set(`presence:vendor:${id}:global`, "active", "EX", 300).catch(() => {}),
-      redis.del(`biblio:chat_draft:${id}:${customerId}`).catch(() => {}),
+      redis.del(`biblio:chat_draft:${id}:${chatKey}`).catch(() => {}),
     ]);
     return reply.send({ ok: true, vendorChatActive: true, timeoutSeconds: 300 });
   } catch (err: any) {
-    app.log.error({ err, customerId }, "[merchant-api] Failed to record vendor typing presence");
+    app.log.error({ err, customerId: chatKey }, "[merchant-api] Failed to record vendor typing presence");
     return reply.status(500).send({ ok: false, error: "Failed to set vendor typing presence" });
   }
 });
@@ -4168,17 +4260,19 @@ app.post("/merchants/:id/chats/:customerId/vendor-typing", async (req, reply) =>
 app.post("/merchants/:id/vendor-typing", async (req, reply) => {
   const { id } = req.params as { id: string };
   const body = (req.body || {}) as { active?: boolean; chatId?: string };
+  const chatKey = body.chatId ? normalizeChatKey(body.chatId) : "";
   try {
     if (body.active === false) {
-      await redis.del(`presence:vendor:${id}:global`).catch(() => {});
-      if (body.chatId) {
-        await redis.del(`presence:vendor:${id}:chat:${body.chatId}`).catch(() => {});
+      if (chatKey) {
+        await redis.del(`presence:vendor:${id}:chat:${chatKey}`).catch(() => {});
+      } else {
+        await redis.del(`presence:vendor:${id}:global`).catch(() => {});
       }
       return reply.send({ ok: true, vendorChatActive: false, remainingSeconds: 0 });
     }
     await redis.set(`presence:vendor:${id}:global`, "active", "EX", 300).catch(() => {});
-    if (body.chatId) {
-      await redis.set(`presence:vendor:${id}:chat:${body.chatId}`, "typing", "EX", 300).catch(() => {});
+    if (chatKey) {
+      await redis.set(`presence:vendor:${id}:chat:${chatKey}`, "typing", "EX", 300).catch(() => {});
     }
     return reply.send({ ok: true, vendorChatActive: true, remainingSeconds: 300 });
   } catch (err: any) {
@@ -4252,12 +4346,23 @@ app.post("/merchants/:id/inbox/:cardId/execute", async (req, reply) => {
     if (cardId.startsWith('w_')) {
       const dbId = dbIdRaw;
       if (action === 'approve') {
+        let dispatched = false;
+        let dispatchError: string | undefined;
         try {
           const { RetentionApprovalGate } = await import('../../retention-engine/src/gate.js');
           const retentionGate = new RetentionApprovalGate();
-          await retentionGate.approveAndSend(dbId, id);
+          dispatched = await retentionGate.approveAndSend(dbId, id);
+          if (!dispatched) {
+            dispatchError = 'RetentionApprovalGate failed to dispatch winback draft';
+          }
         } catch (gateErr: any) {
-          req.log.warn({ gateErr, dbId }, "RetentionApprovalGate approveAndSend warning");
+          dispatchError = gateErr?.message || 'RetentionApprovalGate approveAndSend failed';
+          req.log.error({ gateErr, dbId }, "RetentionApprovalGate approveAndSend failed");
+        }
+        if (!dispatched) {
+          const exists = await sql`SELECT id FROM winback_drafts WHERE id = ${dbId} AND merchant_id = ${id}::uuid LIMIT 1`;
+          if (exists.length === 0) return reply.code(404).send({ error: "Draft not found" });
+          return reply.code(502).send({ success: false, dispatched: false, error: dispatchError || 'Failed to dispatch winback draft' });
         }
         const updated = await sql`UPDATE winback_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid RETURNING id`;
         if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
@@ -4278,12 +4383,23 @@ app.post("/merchants/:id/inbox/:cardId/execute", async (req, reply) => {
     } else if (cardId.startsWith('r_')) {
       const dbId = dbIdRaw;
       if (action === 'approve') {
+        let dispatched = false;
+        let dispatchError: string | undefined;
         try {
           const { ApprovalGate: SupplierGate } = await import('../../supplier-integration/src/gate.js');
           const supplierGate = new SupplierGate();
-          await supplierGate.approveAndSend(dbId, id);
+          dispatched = await supplierGate.approveAndSend(dbId, id);
+          if (!dispatched) {
+            dispatchError = 'SupplierGate failed to dispatch restock draft';
+          }
         } catch (gateErr: any) {
-          req.log.warn({ gateErr, dbId }, "SupplierGate approveAndSend warning");
+          dispatchError = gateErr?.message || 'SupplierGate approveAndSend failed';
+          req.log.error({ gateErr, dbId }, "SupplierGate approveAndSend failed");
+        }
+        if (!dispatched) {
+          const exists = await sql`SELECT id FROM restock_drafts WHERE id = ${dbId} AND merchant_id = ${id}::uuid LIMIT 1`;
+          if (exists.length === 0) return reply.code(404).send({ error: "Draft not found" });
+          return reply.code(502).send({ success: false, dispatched: false, error: dispatchError || 'Failed to dispatch restock draft' });
         }
         const updated = await sql`UPDATE restock_drafts SET status = 'approved', updated_at = NOW() WHERE id = ${dbId} AND merchant_id = ${id}::uuid RETURNING id`;
         if (updated.length === 0) return reply.code(404).send({ error: "Draft not found" });
@@ -5926,37 +6042,23 @@ app.post("/merchants/:id/quarantine/:quarantineId/resolve", async (req, reply) =
         ON CONFLICT (customer_id, merchant_id) DO NOTHING
       `;
 
-      // 2. Backfill trigger message into business transcripts & conversation messages
-      await sql`
-        INSERT INTO merchant_agent_transcripts (merchant_id, channel, sender_role, content, metadata)
-        VALUES (${id}, 'whatsapp', 'customer', ${record.trigger_message}, ${JSON.stringify({ phone: record.contact_raw_phone })})
-      `;
-
+      // 2. Backfill trigger message into conversation messages
       await sql`
         INSERT INTO conversation_messages (id, merchant_id, customer_id, source, content, metadata, created_at)
         VALUES (gen_random_uuid(), ${id}::uuid, ${record.contact_raw_phone}, 'customer', ${record.trigger_message}, ${JSON.stringify({ quarantined_promoted: true })}, NOW())
       `;
 
       if (action === "reply_as_biblio") {
-        const turn = {
-          customerId: record.contact_raw_phone,
+        await enqueueInboundMessage({
+          waMessageId: `quarantine_${quarantineId}`,
+          fromPhone: record.contact_raw_phone,
+          toPhoneNumberId: id,
           merchantId: id,
-          messages: [{ content: { text: record.trigger_message } } as any],
-          orderState: { status: "no_order" as const }
-        };
-        const replyText = await runBiblioAgentTurn(turn, "whatsapp");
+          timestamp: Date.now(),
+          content: { type: "text", text: record.trigger_message },
+        });
 
-        await sql`
-          INSERT INTO merchant_agent_transcripts (merchant_id, channel, sender_role, content, metadata)
-          VALUES (${id}, 'whatsapp', 'agent', ${replyText}, ${JSON.stringify({ phone: record.contact_raw_phone, auto_promoted: true })})
-        `;
-
-        await sql`
-          INSERT INTO conversation_messages (id, merchant_id, customer_id, source, content, metadata, created_at)
-          VALUES (gen_random_uuid(), ${id}::uuid, ${record.contact_raw_phone}, 'ai', ${replyText}, ${JSON.stringify({ quarantined_promoted: true })}, NOW())
-        `;
-
-        return reply.send({ ok: true, status: "promoted", reply: replyText });
+        return reply.send({ ok: true, status: "promoted", queued: true });
       }
 
       const resolvedDraft = (typeof draftText === "string" && draftText.trim())
@@ -7112,18 +7214,31 @@ app.post("/merchants/:id/send-welcome", async (request, reply) => {
     let dispatchedToBaileys = false;
     if (targetPhone) {
       try {
-        const resp = await fetch(`${BAILEYS_GATEWAY_URL}/messages/send`, {
+        const resp = await fetch(`${BAILEYS_GATEWAY_URL}/send`, {
           method: "POST",
           headers: getBaileysInternalHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             merchantId: id,
-            to: targetPhone,
-            message: welcomeText,
+            toPhone: targetPhone,
+            text: welcomeText,
           }),
+          signal: AbortSignal.timeout(5000),
         });
-        dispatchedToBaileys = resp.ok;
-      } catch (e) {
-        // Gateway may be offline or in pairing mode
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => "");
+          app.log.error(
+            { merchantId: id, status: resp.status, body: errText },
+            "[merchant-api] send-welcome Baileys /send failed"
+          );
+          dispatchedToBaileys = false;
+        } else {
+          dispatchedToBaileys = true;
+        }
+      } catch (e: any) {
+        app.log.error(
+          { merchantId: id, err: e?.message },
+          "[merchant-api] send-welcome Baileys /send request error"
+        );
       }
     }
 
@@ -7495,18 +7610,32 @@ app.get("/merchants/:id/channels", async (req, reply) => {
   `;
   if (!mRow) return reply.code(404).send({ error: "Merchant not found" });
 
-  const [waSession] = await sql<any[]>`
-    SELECT state AS status, channel_type AS connection_mode, phone_number AS business_line_number, last_heartbeat_at, last_disconnect_reason, updated_at
-    FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
-  `.catch(() => []);
-
-  const [emailConn] = await sql<any[]>`
-    SELECT provider, email_address, forwarding_alias, status, exclude_senders, include_labels, last_error, last_synced_at, consent_version
-    FROM email_connections WHERE merchant_id = ${id}::uuid LIMIT 1
-  `.catch(() => []);
+  const [waSessionRows, vendorRows, emailConnRows] = await Promise.all([
+    sql<any[]>`
+      SELECT state AS status, channel_type AS connection_mode, phone_number AS business_line_number, last_heartbeat_at, last_disconnect_reason, updated_at
+      FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
+    `.catch(() => []),
+    sql<{ id: string }[]>`
+      SELECT id FROM vendors WHERE merchant_id = ${id}::uuid OR id = ${id}::uuid LIMIT 1
+    `.catch(() => []),
+    sql<any[]>`
+      SELECT provider, email_address, forwarding_alias, status, exclude_senders, include_labels, last_error, last_synced_at, consent_version
+      FROM email_connections WHERE merchant_id = ${id}::uuid LIMIT 1
+    `.catch(() => []),
+  ]);
+  const waSession = waSessionRows[0];
+  const emailConn = emailConnRows[0];
 
   const isOfficialWa = Boolean(mRow.whatsapp_catalog_id) || waSession?.connection_mode === "official";
-  const waStatus = waSession?.status === "connected" ? "connected" : (waSession?.status || "not_connected");
+  let waStatus = waSession?.status || "not_connected";
+  if (isOfficialWa) {
+    waStatus = waSession?.status === "connected" ? "connected" : waStatus;
+  } else if (vendorRows[0]?.id) {
+    const live = await fetchLiveBaileysConnected(vendorRows[0].id);
+    waStatus = live.connected ? "connected" : (waSession?.status === "connected" ? "disconnected" : waStatus);
+  } else {
+    waStatus = waSession?.status === "connected" ? "disconnected" : waStatus;
+  }
 
   return reply.send({
     merchantId: id,
@@ -7792,11 +7921,11 @@ app.get("/merchants/:id/widgets/summary", async (req, reply) => {
         AND COALESCE(available, active, true) = true
         AND COALESCE(quantity, stock, 0) <= 3
     `.catch(() => [{ count: 0 }]),
-    sql<{ status: string }[]>`
-      SELECT state AS status FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
+    sql<{ status: string; channel_type: string | null }[]>`
+      SELECT state AS status, channel_type FROM whatsapp_sessions WHERE merchant_id = ${id}::uuid LIMIT 1
     `.catch(() => []),
-    sql<{ session_status: string }[]>`
-      SELECT session_status FROM vendors WHERE merchant_id = ${id}::uuid LIMIT 1
+    sql<{ id: string; session_status: string }[]>`
+      SELECT id, session_status FROM vendors WHERE merchant_id = ${id}::uuid OR id = ${id}::uuid LIMIT 1
     `.catch(() => []),
     sql<{ count: number; revenue: number }[]>`
       SELECT
@@ -7806,14 +7935,19 @@ app.get("/merchants/:id/widgets/summary", async (req, reply) => {
       WHERE merchant_id = ${id}::uuid
         AND created_at >= date_trunc('day', now())
     `.catch(() => [{ count: 0, revenue: 0 }]),
-    sql<{ name: string }[]>`
-      SELECT name FROM merchants WHERE id = ${id}::uuid LIMIT 1
+    sql<{ name: string; whatsapp_catalog_id: string | null }[]>`
+      SELECT name, whatsapp_catalog_id FROM merchants WHERE id = ${id}::uuid LIMIT 1
     `.catch(() => []),
   ]);
 
-  const channelHealthy =
-    sessionRow[0]?.status === "connected" ||
-    vendorRow[0]?.session_status === "connected";
+  const isOfficialWa = Boolean(merchantRow[0]?.whatsapp_catalog_id) || sessionRow[0]?.channel_type === "official";
+  let channelHealthy = false;
+  if (isOfficialWa) {
+    channelHealthy = sessionRow[0]?.status === "connected";
+  } else if (vendorRow[0]?.id) {
+    const live = await fetchLiveBaileysConnected(vendorRow[0].id);
+    channelHealthy = live.connected;
+  }
 
   return reply.send({
     unansweredCustomersCount: (waRows[0]?.count ?? 0) + (leadRows[0]?.count ?? 0),

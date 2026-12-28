@@ -652,7 +652,7 @@ async function getCustomerProfile(customerId: string, merchantId: string) {
     order_count: number;
   }[]>`
     select
-      coalesce(sum((o.state->>'total')::numeric), 0) as total_spent,
+      coalesce(sum(coalesce(o.total_amount, 0)), 0) as total_spent,
       count(o.id) as order_count
     from merchants m
     left join orders o
@@ -761,12 +761,29 @@ async function deployTactic(input: any, ctx: ToolContext): Promise<ToolResult> {
     };
   }
 
-  if (tactic === "bundle_pivot" && input.bundleDetails && ctx.authorizedRange) {
+  if (tactic === "bundle_pivot") {
+    if (
+      !input.bundleDetails ||
+      !Number.isFinite(Number(input.bundleDetails.bundlePrice)) ||
+      !Number.isFinite(Number(input.bundleDetails.addedItemsValue))
+    ) {
+      return {
+        output: {
+          ok: false,
+          error: "bundleDetails (bundlePrice and addedItemsValue) are required when deploying 'bundle_pivot'.",
+        },
+      };
+    }
+    if (!ctx.authorizedRange) {
+      return {
+        output: { ok: false, error: "Call check_inventory before deploying 'bundle_pivot'." },
+      };
+    }
     const bundleValidation = validateBundlePivot(
       {
         baseItemPrice: ctx.arc.anchorPrice,
-        bundlePrice: input.bundleDetails.bundlePrice,
-        addedItemsValue: input.bundleDetails.addedItemsValue,
+        bundlePrice: Number(input.bundleDetails.bundlePrice),
+        addedItemsValue: Number(input.bundleDetails.addedItemsValue),
       },
       ctx.authorizedRange,
     );
@@ -897,7 +914,7 @@ async function closeDeal(
       metadata: any;
       stock: number;
     }[]>`
-      SELECT id, sku, name, price, metadata, COALESCE(stock, quantity, 0) as stock
+      SELECT id, sku, name, price, metadata, COALESCE(quantity, stock, 0) as stock
       FROM products
       WHERE (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
         AND (sku = ${it.sku} OR id::text = ${it.sku})
@@ -911,7 +928,7 @@ async function closeDeal(
 
     const prod = prodRows[0];
     const basePrice = Number(prod.price) || 0;
-    const rawMetaFloor = Number(prod.metadata?.floor ?? prod.metadata?.min_price ?? 0);
+    const rawMetaFloor = Number(prod.metadata?.floor ?? prod.metadata?.floor_price ?? prod.metadata?.min_price ?? 0);
     const productFloor = Number.isFinite(rawMetaFloor) && rawMetaFloor > 0 ? rawMetaFloor : 0;
 
     let unitFloor = Math.max(globalAbsFloor, productFloor);
@@ -1591,15 +1608,19 @@ Output ONLY valid JSON in the format: { "matches": ["id1", "id2"] }`;
         messages: [{ role: "user", content: prompt }],
         model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
         response_format: { type: "json_object" },
+        max_tokens: 2048,
         temperature: 0,
       }),
     );
 
-    const resultText = completion.choices[0]?.message?.content || '{"matches":[]}';
-    const parsed = JSON.parse(resultText) as { matches: string[] };
-    
-    if (parsed.matches && Array.isArray(parsed.matches)) {
-      matchedSources = sources.filter(s => parsed.matches.includes(s.id));
+    const resultText = completion.choices[0]?.message?.content?.trim();
+    if (resultText) {
+      const parsed = JSON.parse(resultText) as { matches: string[] };
+      if (parsed.matches && Array.isArray(parsed.matches)) {
+        matchedSources = sources.filter(s => parsed.matches.includes(s.id));
+      }
+    } else {
+      logger.warn("[sourcePrice] Empty LLM routing response; falling back to default sources.");
     }
   } catch (err) {
     logger.error("[sourcePrice] Semantic routing failed, falling back to default sources.", err);
@@ -1814,9 +1835,12 @@ async function bookAppointment(merchantId: string, customerId: string, serviceId
     const formattedDateTime = new Date(startTime).toLocaleString("en-GB", { timeZone: "Africa/Lagos", dateStyle: "medium", timeStyle: "short" });
     const msgText = `✅ *Appointment Confirmed!*\n\n📅 *${serviceName}*\n🕐 ${formattedDateTime}\n🔖 Ref: ${shortId}\n\nWe'll send you a reminder 30 minutes before. See you then! 🙌`;
     
-    const cust = await sql<{phone: string}[]>`SELECT phone FROM customers WHERE id = ${customerId} LIMIT 1`;
-    if (cust.length && cust[0].phone) {
-       await sendCustomerMessage({ toPhone: cust[0].phone, text: msgText }, undefined, merchantId);
+    if (customerId) {
+      try {
+        await sendCustomerMessage({ toPhone: customerId, text: msgText }, undefined, merchantId);
+      } catch (sendErr) {
+        logger.warn(`[bookAppointment] Failed to send WhatsApp confirmation to ${customerId}:`, sendErr);
+      }
     }
 
     // 6. BullMQ delayed job

@@ -164,8 +164,12 @@ async function handleAddSource(
       type = "self";
       contact = null;
     } else {
-      // Phone number — strip + and spaces
-      contact = contactRaw.replace(/^\+/, "").replace(/[\s\-()]/g, "");
+      // Phone number — strip non-digits and normalize Nigerian 0... (11 digits) -> 234...
+      let digits = contactRaw.replace(/\D/g, "");
+      if (digits.startsWith("0") && digits.length === 11) {
+        digits = `234${digits.slice(1)}`;
+      }
+      contact = digits || contactRaw.replace(/^\+/, "").replace(/[\s\-()]/g, "");
     }
   }
 

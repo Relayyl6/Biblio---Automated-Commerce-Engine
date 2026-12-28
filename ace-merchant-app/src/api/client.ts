@@ -883,7 +883,7 @@ export const useSupportTickets = () => {
     queryFn: async () => {
       try {
         const res = await api.get(`/merchants/${merchantId}/support-tickets`);
-        return Array.isArray(res.data) ? res.data : [];
+        return Array.isArray(res.data?.tickets) ? res.data.tickets : Array.isArray(res.data) ? res.data : [];
       } catch (e) {
         return [];
       }

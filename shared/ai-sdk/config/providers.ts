@@ -69,15 +69,19 @@ export function getModelRegistry(): Record<ModelRole, ModelSpec> {
     fast: parseModelEnv(
       process.env.AI_FAST_MODEL,
       supervisorPrimary.provider === 'groq'
-        ? { provider: 'groq', modelId: 'openai/gpt-oss-20b' }
+        ? { provider: 'groq', modelId: 'llama-3.1-8b-instant' }
+        : supervisorPrimary.provider === 'anthropic'
+        ? { provider: 'anthropic', modelId: 'claude-haiku-4-5-20251001' }
         : supervisorPrimary,
     ),
     structured: parseModelEnv(process.env.AI_STRUCTURED_MODEL, supervisorPrimary),
     negotiator: parseModelEnv(process.env.AI_NEGOTIATOR_MODEL, supervisorPrimary),
-    vision: parseModelEnv(process.env.AI_VISION_MODEL || process.env.GEMINI_VISION_MODEL, {
-      provider: 'google',
-      modelId: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-    }),
+    vision: parseModelEnv(
+      process.env.AI_VISION_MODEL || process.env.GEMINI_VISION_MODEL,
+      !(process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY) && process.env.ANTHROPIC_API_KEY
+        ? { provider: 'anthropic', modelId: 'claude-sonnet-4-5-20250929' }
+        : { provider: 'google', modelId: process.env.GEMINI_MODEL || 'gemini-2.5-flash' },
+    ),
   };
 }
 

@@ -264,11 +264,15 @@ export const negotiationHandlers: Record<string, (merchantId: string, args: any)
     }
   },
   resolve_escalation: async (merchantId: string, args: any) => {
+    const customerId = String(args.customerId || '').trim();
+    if (!customerId) return "Customer ID is required to resolve an escalation.";
     const decision = String(args.decision || 'approve');
     // Match live vendor_decisions schema (choice column, no decision/updated_at columns)
     const latestRows = await sql<{ id: string }[]>`
       SELECT id FROM vendor_decisions
-      WHERE merchant_id = ${merchantId}::uuid AND channel = 'whatsapp'
+      WHERE merchant_id = ${merchantId}::uuid
+        AND channel = 'whatsapp'
+        AND customer_id = ${customerId}
       ORDER BY created_at DESC
       LIMIT 1
     `;
@@ -325,23 +329,103 @@ export const negotiationHandlers: Record<string, (merchantId: string, args: any)
   },
   override_ai_offer: async (merchantId: string, args: any) => {
     try {
-      const { customerId } = args;
+      const customerId = String(args.customerId || '').trim();
       if (!customerId) return "Customer ID is required.";
       const offerPrice = Number(args.amount !== undefined ? args.amount : args.offerPrice);
       if (!Number.isFinite(offerPrice) || offerPrice <= 0) {
         return "Invalid offer price. Please specify a positive number.";
       }
       const arcKey = `arc:${merchantId}:${customerId}`;
-      const arcRaw = await redis.get(arcKey);
+      let arc: any = null;
+      const arcRaw = await redis.get(arcKey).catch(() => null);
       if (arcRaw) {
-        const arc = JSON.parse(arcRaw);
-        arc.agreedPrice = offerPrice;
-        arc.agentLastOffer = offerPrice;
-        arc.stage = 'agreed';
-        await redis.setex(arcKey, 86400, JSON.stringify(arc));
+        try { arc = JSON.parse(arcRaw); } catch { arc = null; }
       }
+      if (!arc) {
+        const pgRows = await sql<{ arc: any }[]>`
+          SELECT arc FROM negotiation_arcs
+          WHERE merchant_id = ${merchantId}::uuid AND customer_id = ${customerId}
+          ORDER BY updated_at DESC
+          LIMIT 1
+        `.catch(() => []);
+        if (pgRows[0]?.arc) {
+          arc = typeof pgRows[0].arc === 'string' ? JSON.parse(pgRows[0].arc) : pgRows[0].arc;
+        }
+      }
+
+      // Floor validation against arc floor, product metadata floor, and merchant absolute_floor
+      let floor = Number(arc?.floor || 0);
+      if (!Number.isFinite(floor) || floor < 0) floor = 0;
+
+      const merchantRuleRows = await sql<{ absolute_floor: number | null }[]>`
+        SELECT absolute_floor FROM merchant_pricing_rules WHERE merchant_id = ${merchantId}::uuid LIMIT 1
+      `.catch(() => []);
+      const globalFloor = Number(merchantRuleRows[0]?.absolute_floor || 0);
+      if (Number.isFinite(globalFloor) && globalFloor > floor) {
+        floor = globalFloor;
+      }
+
+      if (arc?.productSku && arc.productSku !== 'TBD') {
+        const prodRows = await sql<{ metadata: any }[]>`
+          SELECT metadata FROM products
+          WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+            AND sku = ${arc.productSku}
+            AND deleted_at IS NULL
+          LIMIT 1
+        `.catch(() => []);
+        const rawProdFloor = Number(
+          prodRows[0]?.metadata?.floor ??
+          prodRows[0]?.metadata?.floor_price ??
+          prodRows[0]?.metadata?.min_price ??
+          0
+        );
+        if (Number.isFinite(rawProdFloor) && rawProdFloor > floor) {
+          floor = rawProdFloor;
+        }
+      }
+
+      if (floor > 0 && offerPrice < floor) {
+        return `Override rejected: ₦${offerPrice.toLocaleString()} is below authorized floor ₦${floor.toLocaleString()}. Update the floor price first if you want to authorize a lower offer.`;
+      }
+
+      const now = Date.now();
+      const updatedArc = arc
+        ? {
+            ...arc,
+            agentLastOffer: offerPrice,
+            stage: 'counter', // valid ArcStage; keeps arc active on next turn
+            updatedAt: now,
+          }
+        : {
+            sessionId: crypto.randomUUID(),
+            merchantId,
+            customerId,
+            productSku: 'TBD',
+            anchorPrice: offerPrice,
+            floor,
+            tier: 'new',
+            stage: 'counter', // valid ArcStage
+            agentLastOffer: offerPrice,
+            tacticsDeployed: [],
+            bundlePivotAttempted: false,
+            futureCreditAttempted: false,
+            scarcitySignalDeployed: false,
+            turns: [],
+            createdAt: now,
+            updatedAt: now,
+          };
+
+      await redis.setex(arcKey, 86400, JSON.stringify(updatedArc)).catch(() => {});
+      await sql`
+        INSERT INTO negotiation_arcs (session_id, merchant_id, customer_id, arc, updated_at)
+        VALUES (${updatedArc.sessionId}, ${merchantId}::uuid, ${customerId}, ${jsonb(updatedArc)}, now())
+        ON CONFLICT (session_id) DO UPDATE
+        SET arc = EXCLUDED.arc, updated_at = now()
+      `;
+
       return `Offer price for customer ${customerId} overridden to ₦${offerPrice.toLocaleString()}.`;
     } catch (e: any) {
+      logger.error("[override_ai_offer error]", e);
       return "Failed to override offer.";
     }
   },
@@ -393,16 +477,19 @@ export const negotiationHandlers: Record<string, (merchantId: string, args: any)
   },
   review_negotiation_transcripts: async (merchantId: string, args: any) => {
     try {
+      const customerId = String(args.customerId || '').trim();
+      if (!customerId) return "Customer ID is required to review negotiation transcripts.";
       const rows = await sql<{ customer_id: string; content: string; created_at: string }[]>`
         SELECT customer_id, content, created_at
         FROM conversation_messages
         WHERE merchant_id = ${merchantId}::uuid
+          AND customer_id = ${customerId}
         ORDER BY created_at DESC
         LIMIT 5
       `.catch(() => []);
-      if (rows.length === 0) return "No negotiation transcripts recorded yet.";
+      if (rows.length === 0) return `No negotiation transcripts recorded yet for customer ${customerId}.`;
       const list = rows.map(r => `- [${r.customer_id}]: "${r.content || ''}"`).join('\n');
-      return `Recent Negotiation Transcripts:\n${list}`;
+      return `Recent Negotiation Transcripts for ${customerId}:\n${list}`;
     } catch (e) {
       return "Transcripts unavailable.";
     }

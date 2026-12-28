@@ -443,10 +443,15 @@ Extract structured JSON strictly with these fields:
           model: GROQ_MODEL,
           messages: [{ role: "system", content: systemPrompt }],
           response_format: { type: "json_object" },
+          max_tokens: 2048,
           temperature: 0.1,
         }),
       );
-      extracted = JSON.parse(completion.choices[0]?.message?.content || "{}");
+      const rawContent = completion.choices[0]?.message?.content?.trim();
+      if (!rawContent) {
+        throw new Error("Empty JSON completion from Groq in extract_and_enrich_product");
+      }
+      extracted = JSON.parse(rawContent);
     } catch (err: any) {
       await logger.error("[extract_and_enrich_product] Groq inference error, attempting deterministic parsing as last resort", err);
       const kMatch = rawText.match(/(\d+(?:\.\d+)?)\s*k\b/i);

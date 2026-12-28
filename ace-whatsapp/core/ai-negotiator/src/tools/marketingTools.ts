@@ -556,9 +556,13 @@ export const marketingHandlers: Record<string, (merchantId: string, args: any) =
 
     const BAILEYS_GATEWAY_URL = process.env.BAILEYS_GATEWAY_URL ?? "http://localhost:3005";
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (process.env.INTERNAL_SERVICE_SECRET) {
+        headers["x-internal-secret"] = process.env.INTERNAL_SERVICE_SECRET;
+      }
       const res = await fetch(`${BAILEYS_GATEWAY_URL}/status/${vendorId}/post-now`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ sku })
       });
       const data = await res.json() as any;

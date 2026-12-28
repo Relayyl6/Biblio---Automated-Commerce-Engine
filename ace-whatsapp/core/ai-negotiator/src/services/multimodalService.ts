@@ -27,15 +27,11 @@ export interface MultimodalAudioResult {
 
 /**
  * Ordered priority list of Gemini models to cascade through.
- * Uses Gemini 3.8 Flash, 3.5 Flash, or 3.5 Flash Lite first as requested,
- * then falls back to 2.5 Flash / 1.5 Flash before resorting to Groq Whisper.
+ * Uses supported Gemini Flash models before resorting to Groq Whisper / Claude Vision.
  */
 function getGeminiModelCascade(): string[] {
   const preferredModel = process.env.GEMINI_MODEL;
   const defaultCascade = [
-    "gemini-3.8-flash",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
     "gemini-1.5-flash",
   ];
@@ -46,10 +42,75 @@ function getGeminiModelCascade(): string[] {
   return defaultCascade;
 }
 
+const ANTHROPIC_VISION_MODEL = "claude-sonnet-4-5-20250929";
+
+async function analyzeImageWithAnthropic(
+  merchantId: string,
+  base64Data: string,
+  mimeType: string,
+  prompt: string,
+): Promise<string | null> {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return null;
+  const startedAt = Date.now();
+  const safeMediaType =
+    mimeType === "image/png" || mimeType === "image/gif" || mimeType === "image/webp"
+      ? mimeType
+      : "image/jpeg";
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": "2023-06-01",
+    },
+    signal: AbortSignal.timeout(25000),
+    body: JSON.stringify({
+      model: ANTHROPIC_VISION_MODEL,
+      max_tokens: 1024,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: safeMediaType,
+                data: base64Data,
+              },
+            },
+            { type: "text", text: prompt },
+          ],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Anthropic vision HTTP ${res.status}: ${errText.slice(0, 150)}`);
+  }
+  const data = (await res.json()) as any;
+  const textBlocks = Array.isArray(data?.content)
+    ? data.content.filter((b: any) => b?.type === "text" && typeof b?.text === "string").map((b: any) => b.text)
+    : [];
+  const analysis = textBlocks.join("\n").trim();
+  await recordLlmCall({
+    merchantId,
+    feature: "multimodal_image_vision",
+    provider: "anthropic",
+    modelId: ANTHROPIC_VISION_MODEL,
+    inputTokens: Number(data?.usage?.input_tokens || 0),
+    outputTokens: Number(data?.usage?.output_tokens || 0),
+    latencyMs: Date.now() - startedAt,
+  }).catch(() => {});
+  return analysis || null;
+}
+
 /**
  * Process spoken audio from the merchant app or WhatsApp voice notes.
  *
- * Cascades through Gemini 3.8 Flash -> 3.5 Flash -> 3.5 Flash Lite -> 2.5 Flash
+ * Cascades through Gemini 2.5 Flash -> 1.5 Flash
  * for single-pass audio listening across pauses and entity extraction.
  *
  * Only resorts to Groq Whisper Large v3 + Llama 3.3 if all Gemini models fail or key is unset.
@@ -154,7 +215,7 @@ export async function processAudioMultimodal(
   // Clean raw base64 string
   const cleanBase64 = audioBase64.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, "");
 
-  // ─── 1. Cascade through Gemini 3.8 / 3.5 Flash / 3.5 Flash Lite ───────────
+  // ─── 1. Cascade through Gemini 2.5 Flash / 1.5 Flash ──────────────────────
   if (geminiApiKey) {
     const modelsToTry = getGeminiModelCascade();
 
@@ -302,15 +363,19 @@ Respond ONLY with valid, raw JSON with this exact schema:
             },
             { role: "user", content: transcription },
           ],
+          max_tokens: 2048,
           temperature: 0.1,
           response_format: { type: "json_object" },
         }),
       );
 
-      const parsedExtract = JSON.parse(extraction.choices[0]?.message?.content || "{}");
-      intent = parsedExtract.intent || intent;
-      entities = parsedExtract.entities || {};
-      actionSummary = parsedExtract.action_summary || "";
+      const rawExtract = extraction.choices[0]?.message?.content?.trim();
+      if (rawExtract) {
+        const parsedExtract = JSON.parse(rawExtract);
+        intent = parsedExtract.intent || intent;
+        entities = parsedExtract.entities || {};
+        actionSummary = parsedExtract.action_summary || "";
+      }
     } catch (e) {
       logger.warn("[MultimodalService] Entity extraction fallback warning:", e);
     }
@@ -476,6 +541,39 @@ export async function processImageMultimodal(
     }
   }
 
+  // Anthropic Claude vision fallback when GEMINI_API_KEY is missing or Gemini fails
+  if (process.env.ANTHROPIC_API_KEY) {
+    try {
+      logger.info(`[MultimodalService] Analyzing ${attachmentType} image via Anthropic ${ANTHROPIC_VISION_MODEL}...`);
+      const analysis = await analyzeImageWithAnthropic(merchantId, cleanBase64, mimeType, userPrompt);
+      if (analysis) {
+        const turn = {
+          customerId: merchantId,
+          merchantId: merchantId,
+          messages: [
+            {
+              content: { text: `${headerPrefix}\n${analysis}` },
+              metadata: {
+                attachmentType,
+                hasImage: true,
+                modelUsed: ANTHROPIC_VISION_MODEL,
+              },
+            } as any,
+          ],
+          orderState: { status: "no_order" as const },
+        };
+
+        const agentReply = await runBiblioAgentTurn(turn, "in_app", {
+          turnId: options?.turnId,
+          sessionId: options?.sessionId ?? null,
+        });
+        return { ok: true, analysis, reply: agentReply, engineUsed: ANTHROPIC_VISION_MODEL };
+      }
+    } catch (e: any) {
+      logger.warn(`[MultimodalService] Anthropic vision analysis failed:`, e.message);
+    }
+  }
+
   // Fallback to text turn with notice
   const turn = {
     customerId: merchantId,
@@ -495,7 +593,10 @@ export async function processImageMultimodal(
     orderState: { status: "no_order" as const },
   };
 
-  const agentReply = await runBiblioAgentTurn(turn, "in_app");
+  const agentReply = await runBiblioAgentTurn(turn, "in_app", {
+    turnId: options?.turnId,
+    sessionId: options?.sessionId ?? null,
+  });
   return {
     ok: false,
     error: "Image analysis unavailable right now. Text note was passed to Biblio.",

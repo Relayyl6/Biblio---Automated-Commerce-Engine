@@ -116,13 +116,16 @@ async function main() {
     appointmentReminderWorker,
     ...outboundWorkers,
   ];
-  await setupOutboxRelay();
+  const outboxRelay = await setupOutboxRelay();
 
   logger.log("[EventOrchestrator] All flows initialized and listening.");
 
   const gracefulShutdown = async (signal: string) => {
     logger.log(`[EventOrchestrator] Received ${signal}. Shutting down gracefully...`);
-    await Promise.allSettled(allWorkers.map(w => w?.close()));
+    await Promise.allSettled([
+      outboxRelay?.close?.(),
+      ...allWorkers.map(w => w?.close()),
+    ]);
     process.exit(0);
   };
 

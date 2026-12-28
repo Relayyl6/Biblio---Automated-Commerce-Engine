@@ -1,6 +1,6 @@
 import { createQueue, createWorker, type QueueLike, type WorkerLike } from '@ace/shared/pgQueue.js';
 import { logger } from '@ace/shared/logger.js';
-import { redis, sql } from '@ace/shared/clients';
+import { redis, sql, isRedisQuotaExceeded } from '@ace/shared/clients';
 import type { OrderState } from '@ace/shared/types';
 import {
   runOrderSupervisorV2,
@@ -160,15 +160,19 @@ export async function handleOrderExceptionEvent(
 
   const lockKey = `lock:exception_supervisor:${orderId}`;
   let acquiredLock = false;
-  try {
-    const lock = await redis.set(lockKey, '1', 'EX', 60, 'NX');
-    if (!lock) {
-      logger.info(`[OrderExceptionFlow] Concurrent supervisor already running for ${orderId}; skipping duplicate`);
-      return;
+  if (!isRedisQuotaExceeded()) {
+    try {
+      const lock = await redis.set(lockKey, '1', 'EX', 60, 'NX');
+      if (!lock) {
+        logger.info(`[OrderExceptionFlow] Concurrent supervisor already running for ${orderId}; skipping duplicate`);
+        return;
+      }
+      acquiredLock = true;
+    } catch (err: any) {
+      logger.warn(`[OrderExceptionFlow] Redis lock unavailable (${err?.message}); proceeding with DB state guards`);
     }
-    acquiredLock = true;
-  } catch (err: any) {
-    logger.warn(`[OrderExceptionFlow] Redis lock unavailable (${err?.message}); proceeding with DB state guards`);
+  } else {
+    logger.warn(`[OrderExceptionFlow] Redis quota exceeded; proceeding with DB state guards for ${orderId}`);
   }
 
   try {
@@ -203,7 +207,7 @@ export async function handleOrderExceptionEvent(
       `[OrderExceptionFlow] Completed ${triggerEvent} for ${orderId}: mode=${result.effectiveMode}, outcome=${result.outcome}, proposals=${result.proposals.length}, executions=${result.executions.length}`,
     );
   } finally {
-    if (acquiredLock) {
+    if (acquiredLock && !isRedisQuotaExceeded()) {
       await redis.del(lockKey).catch(() => {});
     }
   }

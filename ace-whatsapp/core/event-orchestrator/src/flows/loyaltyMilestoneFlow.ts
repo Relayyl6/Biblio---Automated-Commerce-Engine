@@ -1,17 +1,25 @@
 import { logger } from "@ace/shared/logger.js";
-import { redis, sql } from "@ace/shared/clients.js";
+import { redis, sql, isRedisQuotaExceeded } from "@ace/shared/clients.js";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import { createQueue } from "@ace/shared/pgQueue.js";
 
 export async function handleLoyaltyCheck(merchantId: string, customerId: string) {
-  // #5 Idempotency: only fire once per customer per milestone tier per day (fail-safe on Redis quota)
+  // #5 Idempotency: only fire once per customer per milestone tier per day
   const dedupe = `idempotency:loyalty:${merchantId}:${customerId}:${new Date().toISOString().slice(0, 10)}`;
-  try {
-    const isNew = await redis.set(dedupe, "1", "EX", 86400, "NX");
-    if (!isNew) return;
-  } catch (err: any) {
-    logger.warn(`[LoyaltyMilestone] Redis dedupe unavailable (${err?.message}); skipping milestone alert to avoid duplicates`);
-    return;
+  if (!isRedisQuotaExceeded()) {
+    try {
+      const isNew = await redis.set(dedupe, "1", "EX", 86400, "NX");
+      if (!isNew) return;
+    } catch (err: any) {
+      if (isRedisQuotaExceeded()) {
+        logger.warn(`[LoyaltyMilestone] Redis quota exceeded (${err?.message}); proceeding without Redis dedupe`);
+      } else {
+        logger.warn(`[LoyaltyMilestone] Redis dedupe unavailable (${err?.message}); skipping milestone alert to avoid duplicates`);
+        return;
+      }
+    }
+  } else {
+    logger.warn(`[LoyaltyMilestone] Redis quota exceeded; proceeding without Redis dedupe for ${customerId}`);
   }
 
   const rows = await sql`

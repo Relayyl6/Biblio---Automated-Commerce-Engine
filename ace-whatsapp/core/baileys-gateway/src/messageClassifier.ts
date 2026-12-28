@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { logger } from "@ace/shared/logger.js";
 import { jidNormalizedUser, type WAMessage, type WASocket } from "@whiskeysockets/baileys";
-import { redis, sql } from "@ace/shared/clients";
+import { redis, sql, jsonb, isRedisQuotaExceeded } from "@ace/shared/clients";
 import { enqueueInboundMessage } from "../../comms-router/src/debounce.js";
 import type { InboundMessage } from "@ace/shared/types";
 import type { VendorConfig } from "./sessionManager.js";
@@ -43,6 +43,7 @@ export async function classifyAndRoute(
   const rawText = extractRawText(msg);
   const isFromMe = !!msg.key.fromMe;
   const sockSelfPhone = sock.user?.id ? jidToPhone(sock.user.id) : "";
+  const sockSelfLid = sock.user?.lid ? jidToPhone(sock.user.lid) : "";
 
   const vendorPersonalPhone = normalisePhone(vendor.personal_number || "");
   const vendorBusinessPhone = normalisePhone(vendor.business_line_number || "");
@@ -66,7 +67,8 @@ export async function classifyAndRoute(
     const customerId = jidToPhone(resolvedReceiverJid);
     const isSelfNote =
       isPhoneMatch(customerId, vendorBusinessPhone) ||
-      (sockSelfPhone ? isPhoneMatch(customerId, sockSelfPhone) : false);
+      (sockSelfPhone ? isPhoneMatch(customerId, sockSelfPhone) : false) ||
+      (sockSelfLid ? isPhoneMatch(customerId, sockSelfLid) : false);
 
     if (isSelfNote) {
       // Merchant's Note-to-Self ("Message yourself") is explicitly excluded from the agent loop.
@@ -90,22 +92,49 @@ export async function classifyAndRoute(
       )
     `.catch(e => logger.error("[MessageClassifier] Log failed", e));
 
-    await Promise.all([
-      redis.set(`presence:vendor:${merchantId}:chat:${customerId}`, "replied", "EX", 600).catch(() => {}),
-      redis.set(`presence:vendor:${merchantId}:last_manual_reply`, Date.now().toString(), "EX", 3600).catch(() => {}),
-      redis.del(`last_inbound_time:${merchantId}:${customerId}`).catch(() => {}),
-    ]);
+    if (!isRedisQuotaExceeded()) {
+      await Promise.all([
+        redis.set(`presence:vendor:${merchantId}:chat:${customerId}`, "replied", "EX", 600).catch(() => {}),
+        redis.set(`presence:vendor:${merchantId}:last_manual_reply`, Date.now().toString(), "EX", 3600).catch(() => {}),
+        redis.del(`last_inbound_time:${merchantId}:${customerId}`).catch(() => {}),
+      ]);
+    }
 
-    redis.get(`arc:${merchantId}:${customerId}`).then(rawArc => {
-      if (rawArc) {
-        const arc = JSON.parse(rawArc);
-        if (arc.stage !== 'paused') {
-          arc.stage = 'paused';
-          redis.setex(`arc:${merchantId}:${customerId}`, 60 * 60 * 24, JSON.stringify(arc)).catch(() => {});
-          logger.log(`[MessageClassifier] Paused AI for customer ${customerId} due to manual vendor reply.`);
+    (async () => {
+      let arc: any = null;
+      if (!isRedisQuotaExceeded()) {
+        const rawArc = await redis.get(`arc:${merchantId}:${customerId}`).catch(() => null);
+        if (rawArc) {
+          try { arc = JSON.parse(rawArc); } catch {}
         }
       }
-    }).catch(e => logger.error("[MessageClassifier] Arc pause failed", e));
+      if (!arc) {
+        const pgRows = await sql<{ arc: any }[]>`
+          SELECT arc FROM negotiation_arcs
+          WHERE merchant_id = ${merchantId} AND customer_id = ${customerId}
+          ORDER BY updated_at DESC LIMIT 1
+        `.catch(() => []);
+        if (pgRows[0]?.arc) {
+          arc = typeof pgRows[0].arc === "string" ? JSON.parse(pgRows[0].arc) : pgRows[0].arc;
+        }
+      }
+      if (arc && arc.stage !== "paused") {
+        arc.stage = "paused";
+        arc.updatedAt = Date.now();
+        if (!isRedisQuotaExceeded()) {
+          await redis.setex(`arc:${merchantId}:${customerId}`, 60 * 60 * 24, JSON.stringify(arc)).catch(() => {});
+        }
+        if (arc.sessionId) {
+          await sql`
+            INSERT INTO negotiation_arcs (session_id, merchant_id, customer_id, arc, updated_at)
+            VALUES (${arc.sessionId}, ${merchantId}, ${customerId}, ${jsonb(arc)}, now())
+            ON CONFLICT (session_id) DO UPDATE
+            SET arc = EXCLUDED.arc, updated_at = now()
+          `.catch(e => logger.error("[MessageClassifier] Arc Postgres pause failed", e));
+        }
+        logger.log(`[MessageClassifier] Paused AI for customer ${customerId} due to manual vendor reply.`);
+      }
+    })().catch(e => logger.error("[MessageClassifier] Arc pause failed", e));
     return;
   }
 
@@ -125,8 +154,13 @@ export async function classifyAndRoute(
 
   const senderPhone = jidToPhone(senderJid);
 
-  // If sender matches personal number or business line
-  const isFromVendor = (isPhoneMatch(senderPhone, vendorPersonalPhone) || isPhoneMatch(senderPhone, vendorBusinessPhone)) && !isFromMe;
+  // If sender matches personal number, business line, or socket identity (including LID)
+  const isFromVendor =
+    (isPhoneMatch(senderPhone, vendorPersonalPhone) ||
+      isPhoneMatch(senderPhone, vendorBusinessPhone) ||
+      (sockSelfPhone ? isPhoneMatch(senderPhone, sockSelfPhone) : false) ||
+      (sockSelfLid ? isPhoneMatch(senderPhone, sockSelfLid) : false)) &&
+    !isFromMe;
 
   if (isFromVendor) {
     if (isInventorySubmission) {
@@ -212,11 +246,13 @@ async function routeToNegotiator(
   const merchantWindowKey = `conv:${vendor.merchant_id}:${fromPhone}:window`;
   const lastInboundKey = `last_inbound_time:${vendor.merchant_id}:${fromPhone}`;
   const windowExpiresAt = timestamp + 24 * 60 * 60 * 1000;
-  await Promise.all([
-    redis.set(windowKey, String(windowExpiresAt), "EX", 60 * 60 * 25),
-    redis.set(merchantWindowKey, String(windowExpiresAt), "EX", 60 * 60 * 25),
-    redis.set(lastInboundKey, String(timestamp), "EX", 60 * 60 * 24, "NX"),
-  ]).catch(err => logger.error("[MessageClassifier] Non-critical Redis window update failed", err));
+  if (!isRedisQuotaExceeded()) {
+    await Promise.all([
+      redis.set(windowKey, String(windowExpiresAt), "EX", 60 * 60 * 25),
+      redis.set(merchantWindowKey, String(windowExpiresAt), "EX", 60 * 60 * 25),
+      redis.set(lastInboundKey, String(timestamp), "EX", 60 * 60 * 24, "NX"),
+    ]).catch(err => logger.error("[MessageClassifier] Non-critical Redis window update failed", err));
+  }
 
   // Always log customer DM to Expo Hub DB first so every message appears in the app regardless of classification
   const pushName = typeof msg.pushName === "string" && msg.pushName.trim() ? msg.pushName.trim() : undefined;
@@ -232,18 +268,22 @@ async function routeToNegotiator(
   `.catch(e => logger.error("[MessageClassifier] Log failed", e));
 
   // Classify business vs personal vs uncertain (quarantines uncertain threads for vendor review in-app)
-  const classification = await ChatClassifier.classifyChat(
-    vendor.merchant_id,
-    fromPhone,
-    displayContent,
-    fromPhone,
-    pushName
-  ).catch(err => {
-    logger.warn("[MessageClassifier] ChatClassifier error — skipping auto-reply safety block", { err: err?.message, fromPhone });
-    return null;
-  });
+  // Fail closed on classifier error — message is already logged to conversation_messages for the vendor.
+  let classification: Awaited<ReturnType<typeof ChatClassifier.classifyChat>>;
+  try {
+    classification = await ChatClassifier.classifyChat(
+      vendor.merchant_id,
+      fromPhone,
+      displayContent,
+      fromPhone,
+      pushName
+    );
+  } catch (err: any) {
+    logger.warn("[MessageClassifier] ChatClassifier error — failing closed (skipping auto-reply)", { err: err?.message, fromPhone });
+    return;
+  }
 
-  if (classification && !classification.canAutoReply) {
+  if (!classification.canAutoReply) {
     logger.info("[MessageClassifier] Chat logged in app; holding auto-reply per classification", {
       merchantId: vendor.merchant_id,
       fromPhone,

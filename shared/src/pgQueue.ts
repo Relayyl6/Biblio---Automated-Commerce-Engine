@@ -80,6 +80,7 @@ interface PgJobRow {
   repeat_pattern: string | null;
   repeat_every_ms: number | null;
   remove_on_complete: boolean;
+  remove_on_fail: boolean;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -157,6 +158,7 @@ export function ensurePgJobsTable(): Promise<void> {
           repeat_pattern TEXT,
           repeat_every_ms INT,
           remove_on_complete BOOLEAN NOT NULL DEFAULT true,
+          remove_on_fail BOOLEAN NOT NULL DEFAULT false,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           UNIQUE (queue_name, dedupe_key)
@@ -165,6 +167,10 @@ export function ensurePgJobsTable(): Promise<void> {
       await sql`
         ALTER TABLE pg_jobs
         ADD COLUMN IF NOT EXISTS repeat_every_ms INT
+      `;
+      await sql`
+        ALTER TABLE pg_jobs
+        ADD COLUMN IF NOT EXISTS remove_on_fail BOOLEAN NOT NULL DEFAULT false
       `;
       // Migrate legacy global UNIQUE(dedupe_key) to per-queue UNIQUE(queue_name, dedupe_key)
       await sql`
@@ -335,6 +341,11 @@ function normalizeRemoveOnComplete(val: JobCompatOpts["removeOnComplete"]): bool
   return true;
 }
 
+function normalizeRemoveOnFail(val: JobCompatOpts["removeOnFail"]): boolean {
+  if (typeof val === "boolean") return val;
+  return false;
+}
+
 function mapRowToState(row: PgJobRow): PgJobState {
   if (row.status === "waiting") {
     const runAtMs = new Date(row.run_at).getTime();
@@ -362,6 +373,7 @@ function buildHandleFromRow<T>(row: PgJobRow): PgJobHandle<T> {
           }
         : undefined,
     removeOnComplete: row.remove_on_complete,
+    removeOnFail: row.remove_on_fail,
   };
 
   return {
@@ -436,6 +448,7 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
         ? Math.round(merged.repeat.every)
         : null;
     const removeOnComplete = normalizeRemoveOnComplete(merged.removeOnComplete);
+    const removeOnFail = normalizeRemoveOnFail(merged.removeOnFail);
 
     const delayMs =
       typeof merged.delay === "number" && Number.isFinite(merged.delay) && merged.delay > 0
@@ -476,7 +489,8 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
               dedupe_key,
               repeat_pattern,
               repeat_every_ms,
-              remove_on_complete
+              remove_on_complete,
+              remove_on_fail
             )
             VALUES (
               ${this.name},
@@ -491,7 +505,8 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
               ${dedupeKey},
               ${repeatPattern},
               ${repeatEveryMs},
-              ${removeOnComplete}
+              ${removeOnComplete},
+              ${removeOnFail}
             )
             ON CONFLICT (queue_name, dedupe_key) DO NOTHING
             RETURNING *
@@ -510,7 +525,8 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
               dedupe_key,
               repeat_pattern,
               repeat_every_ms,
-              remove_on_complete
+              remove_on_complete,
+              remove_on_fail
             )
             VALUES (
               ${this.name},
@@ -525,7 +541,8 @@ export class PgQueue<T = any> extends EventEmitter implements QueueLike<T> {
               ${dedupeKey},
               ${repeatPattern},
               ${repeatEveryMs},
-              ${removeOnComplete}
+              ${removeOnComplete},
+              ${removeOnFail}
             )
             ON CONFLICT (queue_name, dedupe_key) DO NOTHING
             RETURNING *
@@ -756,6 +773,55 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
     this.lastRecoveryAt = now;
 
     // Recover active jobs whose lock expired (strictly using locked_at, never created_at).
+    // 1. Reschedule exhausted repeatable jobs using their real repeat schedule.
+    const staleRepeatables = await sql<{
+      id: string;
+      repeat_pattern: string | null;
+      repeat_every_ms: number | null;
+      locked_at: Date | string;
+    }[]>`
+      SELECT id, repeat_pattern, repeat_every_ms, locked_at
+      FROM pg_jobs
+      WHERE queue_name = ${this.name}
+        AND status = 'active'
+        AND locked_at IS NOT NULL
+        AND locked_at < NOW() - (${this.lockDurationMs} * INTERVAL '1 millisecond')
+        AND attempts >= max_attempts
+        AND (repeat_pattern IS NOT NULL OR repeat_every_ms IS NOT NULL)
+    `;
+    for (const r of staleRepeatables) {
+      const nextRunAt =
+        computeNextRepeatDate(r.repeat_pattern, r.repeat_every_ms, new Date()) ??
+        new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const lockedAtIso = new Date(r.locked_at).toISOString();
+      await sql`
+        UPDATE pg_jobs
+        SET status = 'waiting',
+            attempts = 0,
+            run_at = ${nextRunAt.toISOString()}::timestamptz,
+            locked_at = NULL,
+            last_error = COALESCE(last_error, 'Recovered stale active lock'),
+            updated_at = NOW()
+        WHERE id = ${r.id}::uuid
+          AND status = 'active'
+          AND locked_at = ${lockedAtIso}::timestamptz
+      `;
+    }
+
+    // 2. Delete exhausted non-repeatable jobs configured with remove_on_fail = true
+    await sql`
+      DELETE FROM pg_jobs
+      WHERE queue_name = ${this.name}
+        AND status = 'active'
+        AND locked_at IS NOT NULL
+        AND locked_at < NOW() - (${this.lockDurationMs} * INTERVAL '1 millisecond')
+        AND attempts >= max_attempts
+        AND repeat_pattern IS NULL
+        AND repeat_every_ms IS NULL
+        AND remove_on_fail = true
+    `;
+
+    // 3. Recover remaining stale active locks
     await sql`
       UPDATE pg_jobs
       SET status = CASE
@@ -763,16 +829,7 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
               THEN 'failed'
             ELSE 'waiting'
           END,
-          attempts = CASE
-            WHEN attempts >= max_attempts AND (repeat_pattern IS NOT NULL OR repeat_every_ms IS NOT NULL)
-              THEN 0
-            ELSE attempts
-          END,
-          run_at = CASE
-            WHEN attempts >= max_attempts AND (repeat_pattern IS NOT NULL OR repeat_every_ms IS NOT NULL)
-              THEN NOW() + INTERVAL '60 seconds'
-            ELSE NOW()
-          END,
+          run_at = NOW(),
           locked_at = NULL,
           last_error = COALESCE(last_error, 'Recovered stale active lock'),
           updated_at = NOW()
@@ -780,6 +837,7 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
         AND status = 'active'
         AND locked_at IS NOT NULL
         AND locked_at < NOW() - (${this.lockDurationMs} * INTERVAL '1 millisecond')
+        AND NOT (attempts >= max_attempts AND (repeat_pattern IS NOT NULL OR repeat_every_ms IS NOT NULL))
     `;
   }
 
@@ -811,7 +869,7 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
         )
         UPDATE pg_jobs j
         SET status = 'active',
-            locked_at = NOW(),
+            locked_at = date_trunc('milliseconds', NOW()),
             attempts = j.attempts + 1,
             updated_at = NOW()
         FROM claimed
@@ -873,17 +931,57 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
               }
             : undefined,
         removeOnComplete: row.remove_on_complete,
+        removeOnFail: row.remove_on_fail,
       },
       async updateProgress(): Promise<void> {},
     };
 
     const isRepeatable = Boolean(row.repeat_pattern || row.repeat_every_ms);
-    const fencedLockAt = row.locked_at ? new Date(row.locked_at).toISOString() : null;
+    let currentLockAt = row.locked_at ? new Date(row.locked_at).toISOString() : null;
+    const renewIntervalMs = Math.max(10_000, Math.floor(this.lockDurationMs / 3));
+    let activeRenewPromise: Promise<void> | null = null;
+    let lockLost = false;
+
+    const renewTimer = setInterval(() => {
+      if (this.closed || !currentLockAt || activeRenewPromise || lockLost) return;
+      const lockSnapshot = currentLockAt;
+      activeRenewPromise = (async () => {
+        try {
+          const renewed = await sql<{ locked_at: Date | string }[]>`
+            UPDATE pg_jobs
+            SET locked_at = date_trunc('milliseconds', NOW()),
+                updated_at = NOW()
+            WHERE id = ${row.id}::uuid
+              AND status = 'active'
+              AND locked_at = ${lockSnapshot}::timestamptz
+            RETURNING locked_at
+          `;
+          if (renewed.length > 0 && renewed[0].locked_at) {
+            currentLockAt = new Date(renewed[0].locked_at).toISOString();
+          } else {
+            lockLost = true;
+          }
+        } catch (renewErr) {
+          this.emitThrottledError(renewErr);
+        } finally {
+          activeRenewPromise = null;
+        }
+      })();
+    }, renewIntervalMs);
+    renewTimer.unref?.();
+
+    const stopRenew = async () => {
+      clearInterval(renewTimer);
+      if (activeRenewPromise) {
+        await activeRenewPromise.catch(() => {});
+      }
+    };
 
     try {
       const result = await this.processor(job);
+      await stopRenew();
 
-      // Fence completion/deletion by (status = 'active' AND locked_at = claimed locked_at)
+      // Fence completion/deletion by (status = 'active' AND locked_at = currentLockAt)
       // so a slow worker whose lock expired can never delete or overwrite a newer claimant's row.
       if (isRepeatable) {
         const nextRunAt =
@@ -899,14 +997,14 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
               updated_at = NOW()
           WHERE id = ${row.id}::uuid
             AND status = 'active'
-            AND locked_at = ${fencedLockAt}::timestamptz
+            AND locked_at = ${currentLockAt}::timestamptz
         `;
       } else if (row.remove_on_complete) {
         await sql`
           DELETE FROM pg_jobs
           WHERE id = ${row.id}::uuid
             AND status = 'active'
-            AND locked_at = ${fencedLockAt}::timestamptz
+            AND locked_at = ${currentLockAt}::timestamptz
         `;
       } else {
         await sql`
@@ -917,12 +1015,13 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
               updated_at = NOW()
           WHERE id = ${row.id}::uuid
             AND status = 'active'
-            AND locked_at = ${fencedLockAt}::timestamptz
+            AND locked_at = ${currentLockAt}::timestamptz
         `;
       }
 
       this.emit("completed", job, result);
     } catch (err) {
+      await stopRenew();
       const error = err instanceof Error ? err : new Error(String(err));
       const errMsg = error.message.slice(0, 2000);
       job.attemptsMade = row.attempts;
@@ -944,7 +1043,14 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
                   updated_at = NOW()
               WHERE id = ${row.id}::uuid
                 AND status = 'active'
-                AND locked_at = ${fencedLockAt}::timestamptz
+                AND locked_at = ${currentLockAt}::timestamptz
+            `;
+          } else if (row.remove_on_fail) {
+            await sql`
+              DELETE FROM pg_jobs
+              WHERE id = ${row.id}::uuid
+                AND status = 'active'
+                AND locked_at = ${currentLockAt}::timestamptz
             `;
           } else {
             await sql`
@@ -955,7 +1061,7 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
                   updated_at = NOW()
               WHERE id = ${row.id}::uuid
                 AND status = 'active'
-                AND locked_at = ${fencedLockAt}::timestamptz
+                AND locked_at = ${currentLockAt}::timestamptz
             `;
           }
         } else {
@@ -975,7 +1081,7 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
                 updated_at = NOW()
             WHERE id = ${row.id}::uuid
               AND status = 'active'
-              AND locked_at = ${fencedLockAt}::timestamptz
+              AND locked_at = ${currentLockAt}::timestamptz
           `;
         }
       } catch (updateErr) {
@@ -983,6 +1089,8 @@ export class PgWorker<T = any> extends EventEmitter implements WorkerLike<T> {
       }
 
       this.emit("failed", job, error);
+    } finally {
+      clearInterval(renewTimer);
     }
   }
 

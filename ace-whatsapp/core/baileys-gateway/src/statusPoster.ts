@@ -112,9 +112,8 @@ export async function postProductToStatus(
   try {
     await sendStatusPost(sock, product, vendorId);
   } catch (err) {
-    // Don't crash the inventory intake pipeline if Status posting fails.
-    // The product is already saved — the Status post is a bonus.
     logger.error({ err, vendorId, sku: product.sku }, "Reactive Status post failed");
+    throw err;
   }
 }
 

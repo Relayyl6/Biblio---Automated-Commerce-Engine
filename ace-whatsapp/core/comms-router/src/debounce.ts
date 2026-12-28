@@ -33,7 +33,7 @@ import { logger } from "@ace/shared/logger.js";
 // based on real usage — this is a UX knob, not an architecture one.
 
 import { createQueue, createWorker, type PgJob } from "@ace/shared/pgQueue.js";
-import { redis, sql } from "@ace/shared/clients";
+import { redis, sql, isRedisQuotaExceeded } from "@ace/shared/clients";
 import type { InboundMessage, ConversationTurn, OrderState } from "@ace/shared/types";
 import { runNegotiatorTurn } from "../../ai-negotiator/src/agentLoop";
 import { runBiblioAgentTurn } from "../../ai-negotiator/src/biblioAgentLoop";
@@ -70,45 +70,117 @@ async function resolveToUuid(merchantId: string): Promise<string | null> {
   return rows[0]?.id ?? null;
 }
 
-// Bounded in-memory scratch fallback when Upstash Redis hits 500k quota so inbound WhatsApp messages are never dropped
+// Bounded in-memory scratch fallback (last resort when both Redis AND Postgres are unavailable)
 const localScratchFallback = new Map<string, string[]>();
 
+let ensureScratchTablePromise: Promise<void> | null = null;
+
+function ensureScratchMessagesTable(): Promise<void> {
+  if (!ensureScratchTablePromise) {
+    ensureScratchTablePromise = (async () => {
+      await sql`
+        CREATE TABLE IF NOT EXISTS scratch_messages (
+          id BIGSERIAL PRIMARY KEY,
+          scratch_key TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_scratch_messages_key
+        ON scratch_messages (scratch_key, id)
+      `;
+    })().catch((err) => {
+      ensureScratchTablePromise = null;
+      throw err;
+    });
+  }
+  return ensureScratchTablePromise;
+}
+
 async function pushScratchMessage(key: string, serialized: string): Promise<void> {
+  if (!isRedisQuotaExceeded()) {
+    try {
+      await redis.rpush(key, serialized);
+      return;
+    } catch (err: any) {
+      logger.warn("[Debounce] Redis rpush unavailable — falling back to Postgres scratch_messages", { key, err: err?.message });
+    }
+  }
   try {
-    await redis.rpush(key, serialized);
-  } catch (err: any) {
-    logger.warn("[Debounce] Redis rpush unavailable — buffering turn in local memory", { key, err: err?.message });
+    await ensureScratchMessagesTable();
+    await sql`
+      INSERT INTO scratch_messages (scratch_key, payload)
+      VALUES (${key}, ${serialized})
+    `;
+  } catch (pgErr: any) {
+    logger.warn("[Debounce] Postgres scratch_messages insert failed — buffering turn in local memory", { key, err: pgErr?.message });
     const list = localScratchFallback.get(key) ?? [];
     list.push(serialized);
     localScratchFallback.set(key, list);
   }
 }
 
+async function repushScratchMessages(key: string, rawMessages: string[]): Promise<void> {
+  for (const raw of rawMessages) {
+    await pushScratchMessage(key, raw);
+  }
+}
+
 async function drainScratchMessages(key: string): Promise<string[]> {
   const local = localScratchFallback.get(key) ?? [];
   if (local.length > 0) localScratchFallback.delete(key);
-  try {
-    const tx = redis.multi();
-    tx.lrange(key, 0, -1);
-    tx.del(key);
-    const results = await tx.exec();
-    const lrangeErr = results?.[0]?.[0];
-    const redisMsgs = !lrangeErr && Array.isArray(results?.[0]?.[1]) ? (results![0][1] as string[]) : [];
-    return [...redisMsgs, ...local];
-  } catch (err: any) {
-    logger.warn("[Debounce] Redis multi drain unavailable — draining local fallback buffer", { key, err: err?.message });
-    return local;
+
+  let redisMsgs: string[] = [];
+  if (!isRedisQuotaExceeded()) {
+    try {
+      const tx = redis.multi();
+      tx.lrange(key, 0, -1);
+      tx.del(key);
+      const results = await tx.exec();
+      const lrangeErr = results?.[0]?.[0];
+      redisMsgs = !lrangeErr && Array.isArray(results?.[0]?.[1]) ? (results![0][1] as string[]) : [];
+    } catch (err: any) {
+      logger.warn("[Debounce] Redis multi drain unavailable — draining Postgres/local buffers", { key, err: err?.message });
+    }
   }
+
+  let pgMsgs: string[] = [];
+  try {
+    await ensureScratchMessagesTable();
+    const pgRows = await sql<{ id: string; payload: string }[]>`
+      WITH deleted AS (
+        DELETE FROM scratch_messages
+        WHERE scratch_key = ${key}
+        RETURNING id, payload
+      )
+      SELECT id, payload FROM deleted ORDER BY id ASC
+    `;
+    pgMsgs = pgRows.map((r) => r.payload);
+  } catch (pgErr: any) {
+    logger.warn("[Debounce] Postgres scratch_messages drain unavailable", { key, err: pgErr?.message });
+  }
+
+  return [...redisMsgs, ...pgMsgs, ...local];
 }
 
 async function countScratchRemaining(key: string): Promise<number> {
   const localLen = localScratchFallback.get(key)?.length ?? 0;
-  try {
-    const redisLen = await redis.llen(key);
-    return (Number(redisLen) || 0) + localLen;
-  } catch {
-    return localLen;
+  let redisLen = 0;
+  if (!isRedisQuotaExceeded()) {
+    try {
+      redisLen = Number(await redis.llen(key)) || 0;
+    } catch {}
   }
+  let pgLen = 0;
+  try {
+    await ensureScratchMessagesTable();
+    const rows = await sql<{ count: string }[]>`
+      SELECT COUNT(*)::text AS count FROM scratch_messages WHERE scratch_key = ${key}
+    `;
+    pgLen = Number(rows[0]?.count ?? 0);
+  } catch {}
+  return redisLen + pgLen + localLen;
 }
 
 function safeParseInbound(raw: string): InboundMessage | null {
@@ -167,11 +239,31 @@ function parsePhoneList(raw: any): string[] {
   return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
 }
 
+function buildPhoneVariants(phone: string): string[] {
+  const trimmed = phone.trim();
+  if (!trimmed) return [];
+  const variants = new Set<string>([trimmed]);
+  if (!trimmed.endsWith("@lid") && !trimmed.endsWith("@g.us")) {
+    const digits = trimmed.replace(/\D/g, "");
+    if (digits) {
+      variants.add(digits);
+      if (digits.startsWith("234") && digits.length >= 13) {
+        variants.add(`0${digits.slice(3)}`);
+        variants.add(`+${digits}`);
+      } else if (digits.startsWith("0") && digits.length === 11) {
+        variants.add(`234${digits.slice(1)}`);
+        variants.add(`+234${digits.slice(1)}`);
+      }
+    }
+  }
+  return Array.from(variants);
+}
+
 function matchesPhoneEntry(customerId: string, entry: string): boolean {
   const clean = entry.trim();
   if (clean.length < 4) return false;
+  if (customerId.endsWith("@lid") || clean.endsWith("@lid")) return customerId === clean;
   if (customerId.includes(clean) || clean.includes(customerId)) return true;
-  if (customerId.endsWith("@lid") || clean.endsWith("@lid")) return false;
   const custDigits = customerId.replace(/\D/g, "");
   const entryDigits = clean.replace(/\D/g, "");
   if (custDigits.length < 7 || entryDigits.length < 7) return false;
@@ -192,24 +284,32 @@ export async function shouldBiblioTakeTurn(
   try {
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(merchantId);
     let resolvedId = isUuid ? merchantId : await resolveToUuid(merchantId);
-    if (!resolvedId) return { proceed: true };
+    if (!resolvedId) return { proceed: false, reason: "unresolved_merchant" };
+
+    const redisAvailable = !isRedisQuotaExceeded();
 
     // 1. Hands-off (per-chat silence / Layer 5 Veto) — catch Redis errors so DB killswitches always execute
-    const cachedHandsOff = await redis.get(`killswitch:chat:${resolvedId}:${customerId}`).catch(() => null);
+    const cachedHandsOff = redisAvailable
+      ? await redis.get(`killswitch:chat:${resolvedId}:${customerId}`).catch(() => null)
+      : null;
     if (cachedHandsOff) return { proceed: false, reason: "chat_killswitch_active" };
 
     const overrideRows = await sql<{ hands_off: boolean }[]>`
       SELECT hands_off FROM chat_overrides
       WHERE merchant_id = ${resolvedId}::uuid AND chat_id = ${customerId}
       LIMIT 1
-    `.catch(() => []);
+    `;
     if (overrideRows[0]?.hands_off) {
-      await redis.set(`killswitch:chat:${resolvedId}:${customerId}`, "1").catch(() => {});
+      if (redisAvailable) {
+        await redis.set(`killswitch:chat:${resolvedId}:${customerId}`, "1").catch(() => {});
+      }
       return { proceed: false, reason: "chat_killswitch_active" };
     }
 
     // 2. Global pause / killswitch (Layer 6 Veto)
-    const globalPause = await redis.get(`killswitch:global:${resolvedId}`).catch(() => null);
+    const globalPause = redisAvailable
+      ? await redis.get(`killswitch:global:${resolvedId}`).catch(() => null)
+      : null;
     if (globalPause) return { proceed: false, reason: "global_killswitch_active" };
 
     // 3. Personal-Contact Pre-Authorizations & Chat Classification
@@ -217,7 +317,7 @@ export async function shouldBiblioTakeTurn(
       SELECT vendor_override, classification FROM chat_classifications
       WHERE merchant_id = ${resolvedId}::uuid AND chat_id = ${customerId}
       LIMIT 1
-    `.catch(() => []);
+    `;
 
     if (classRows.length > 0) {
       const { vendor_override, classification } = classRows[0];
@@ -239,7 +339,7 @@ export async function shouldBiblioTakeTurn(
       FROM merchants
       WHERE id = ${resolvedId}::uuid
       LIMIT 1
-    `.catch(() => []);
+    `;
 
     const m = merchantRows[0];
     if (m) {
@@ -266,12 +366,14 @@ export async function shouldBiblioTakeTurn(
       FROM vendor_presence
       WHERE merchant_id = ${resolvedId}::uuid
       LIMIT 1
-    `.catch(() => []);
+    `;
 
     const presence = presenceRows[0];
 
     // Cover Me overrides everything else (Instant Biblio duty)
-    const cachedCoverMe = await redis.get(`vendor:cover_me:${resolvedId}`).catch(() => null);
+    const cachedCoverMe = redisAvailable
+      ? await redis.get(`vendor:cover_me:${resolvedId}`).catch(() => null)
+      : null;
     if (cachedCoverMe === "1" || presence?.cover_me) {
       return { proceed: true, reason: "cover_me_active" };
     }
@@ -281,11 +383,13 @@ export async function shouldBiblioTakeTurn(
     }
 
     // 6. Live Barge-In (Layer 2 Veto: Vendor Typing or Recent Manual Reply — 5m window)
-    const [humanOverride, vendorPresence, globalVendorPresence] = await Promise.all([
-      redis.get(`human_override:${resolvedId}:${customerId}`).catch(() => null),
-      redis.get(`presence:vendor:${resolvedId}:chat:${customerId}`).catch(() => null),
-      redis.get(`presence:vendor:${resolvedId}:global`).catch(() => null),
-    ]);
+    const [humanOverride, vendorPresence, globalVendorPresence] = redisAvailable
+      ? await Promise.all([
+          redis.get(`human_override:${resolvedId}:${customerId}`).catch(() => null),
+          redis.get(`presence:vendor:${resolvedId}:chat:${customerId}`).catch(() => null),
+          redis.get(`presence:vendor:${resolvedId}:global`).catch(() => null),
+        ])
+      : [null, null, null];
     if (humanOverride) {
       return { proceed: false, reason: "human_override_active" };
     }
@@ -301,7 +405,9 @@ export async function shouldBiblioTakeTurn(
 
     // 7. Read Grace Window Check
     const readGraceMinutes = presence?.read_grace_minutes ?? 5;
-    const readReceiptTimestamp = await redis.get(`presence:read:${resolvedId}:${customerId}`).catch(() => null);
+    const readReceiptTimestamp = redisAvailable
+      ? await redis.get(`presence:read:${resolvedId}:${customerId}`).catch(() => null)
+      : null;
     if (readReceiptTimestamp) {
       const readElapsedMs = Date.now() - Number(readReceiptTimestamp);
       if (readElapsedMs < readGraceMinutes * 60 * 1000) {
@@ -312,9 +418,9 @@ export async function shouldBiblioTakeTurn(
     // 8. Presence Schedule & SLA Window (Redis with Postgres fallback for unanswered customer msg)
     if (presence?.state === 'present') {
       const slaMinutes = presence?.sla_minutes ?? 10;
-      let lastInboundMs = Number(
-        (await redis.get(`last_inbound_time:${resolvedId}:${customerId}`).catch(() => null)) || 0
-      );
+      let lastInboundMs = redisAvailable
+        ? Number((await redis.get(`last_inbound_time:${resolvedId}:${customerId}`).catch(() => null)) || 0)
+        : 0;
       if (!lastInboundMs || Number.isNaN(lastInboundMs)) {
         const fallbackRows = await sql<{ first_unanswered: string | null }[]>`
           SELECT MIN(created_at) AS first_unanswered
@@ -328,7 +434,7 @@ export async function shouldBiblioTakeTurn(
                 AND customer_id = ${customerId}
                 AND source IN ('human_operator', 'ai_agent', 'ai', 'human')
             ), '1970-01-01'::timestamptz)
-        `.catch(() => []);
+        `;
         const rawTs = fallbackRows[0]?.first_unanswered;
         if (rawTs) {
           const parsed = Date.parse(rawTs);
@@ -348,8 +454,8 @@ export async function shouldBiblioTakeTurn(
 
     return { proceed: true };
   } catch (err) {
-    logger.warn("[Debounce] Presence check error, defaulting to proceed", { err, merchantId, customerId });
-    return { proceed: true };
+    logger.warn("[Debounce] Presence check error — failing closed to protect killswitches", { err, merchantId, customerId });
+    return { proceed: false, reason: "presence_check_error" };
   }
 }
 
@@ -389,7 +495,9 @@ function createBiblioWorkerInstance() {
     try {
       await runBiblioAgentTurn(turn);
     } catch (turnErr) {
-      logger.error("[BiblioWorker] Error processing biblio agent turn:", turnErr);
+      logger.error("[BiblioWorker] Error processing biblio agent turn — re-buffering messages for retry:", turnErr);
+      await repushScratchMessages(key, rawMessages);
+      throw turnErr;
     }
 
     // Check if new burst messages arrived while worker was executing
@@ -431,9 +539,10 @@ export async function enqueueInboundMessage(msg: InboundMessage): Promise<void> 
   // ── Source Reply Detection ──────────────────────────────────────────────────
   // If the message is from a known source, it routes differently (no debounce,
   // directly unpauses the customer arc).
-  const sourceRows = resolvedUuid ? await sql<{id: string, name: string, pricing_rules: any}[]>`
+  const contactVariants = buildPhoneVariants(customerId);
+  const sourceRows = resolvedUuid && contactVariants.length > 0 ? await sql<{id: string, name: string, pricing_rules: any}[]>`
     SELECT id, name, pricing_rules FROM sources 
-    WHERE contact = ${customerId} AND merchant_id = ${resolvedUuid}::uuid AND active = true 
+    WHERE contact = ANY(${contactVariants}) AND merchant_id = ${resolvedUuid}::uuid AND active = true 
     LIMIT 1
   `.catch(() => []) : [];
   if (sourceRows.length > 0) {
@@ -544,7 +653,9 @@ function createTurnWorkerInstance() {
     try {
       await runNegotiatorTurn(turn);
     } catch (turnErr) {
-      logger.error("[TurnWorker] Error running negotiator turn:", turnErr);
+      logger.error("[TurnWorker] Error running negotiator turn — re-buffering messages for retry:", turnErr);
+      await repushScratchMessages(key, rawMessages);
+      throw turnErr;
     }
 
     // Check if new burst messages arrived while negotiator was thinking

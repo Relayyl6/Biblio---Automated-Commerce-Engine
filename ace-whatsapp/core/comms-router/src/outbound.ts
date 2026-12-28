@@ -28,7 +28,7 @@ import { logger } from "@ace/shared/logger.js";
 // closed, but we log the billable classification so the cost-monitoring work
 // has real data to build on.
 
-import { redis } from "@ace/shared/clients";
+import { redis, isRedisQuotaExceeded } from "@ace/shared/clients";
 import { createQueue, createWorker } from "@ace/shared/pgQueue.js";
 import type { OutboundMessage } from "@ace/shared/types";
 import { sendWhatsAppMessage } from "./whatsapp";
@@ -77,6 +77,7 @@ async function tryBaileysHttpSend(msg: OutboundMessage, merchantId: string): Pro
       method: "POST",
       headers,
       body: JSON.stringify({ ...msg, merchantId }),
+      signal: AbortSignal.timeout(8000),
     });
     if (res.status === 503) {
       // Gateway says no active session for this merchant — fall through to Graph API
@@ -121,10 +122,12 @@ export async function sendCustomerMessage(
 
   // ── Meta Graph API path ──────────────────────────────────────────────────
   let raw: string | null = null;
-  try {
-    raw = await redis.get(windowKey(merchantId ?? "", targetPhone || ""));
-  } catch (err: any) {
-    logger.warn(`[outbound] Could not read service window from Redis (${err?.message}); defaulting classification`);
+  if (!isRedisQuotaExceeded()) {
+    try {
+      raw = await redis.get(windowKey(merchantId ?? "", targetPhone || ""));
+    } catch (err: any) {
+      logger.warn(`[outbound] Could not read service window from Redis (${err?.message}); defaulting classification`);
+    }
   }
   const expiresAt = raw ? Number(raw) : null;
   const sendClass = classifyWindow(expiresAt, Date.now());
@@ -163,7 +166,14 @@ export async function setTypingIndicator(
   merchantId: string,
   presence: "composing" | "paused" = "composing"
 ): Promise<void> {
-  const toJid = targetPhone.includes("@") ? targetPhone : `${targetPhone}@s.whatsapp.net`;
+  let toJid = targetPhone;
+  if (!targetPhone.includes("@")) {
+    let bare = targetPhone.replace(/\D/g, "");
+    if (bare.startsWith("0") && bare.length === 11) {
+      bare = `234${bare.slice(1)}`;
+    }
+    toJid = `${bare}@s.whatsapp.net`;
+  }
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET?.trim();
@@ -172,6 +182,7 @@ export async function setTypingIndicator(
       method: "POST",
       headers,
       body: JSON.stringify({ merchantId, toJid, presence }),
+      signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) {
       logger.warn(`[outbound] failed to set typing indicator: ${res.status}`);

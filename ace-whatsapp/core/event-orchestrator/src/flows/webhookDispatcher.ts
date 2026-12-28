@@ -34,7 +34,8 @@ export async function handleWebhookFanning(eventName: string, payload: any) {
               "Content-Type": "application/json",
               ...(webhook.headers as Record<string, string>)
             },
-            body: JSON.stringify({ event: eventName, ...payload })
+            body: JSON.stringify({ event: eventName, ...payload }),
+            signal: AbortSignal.timeout(10_000),
           });
           if (!res.ok) {
             logger.warn(`[WebhookDispatcher] Non-200 from ${webhook.url}: ${res.status}`);

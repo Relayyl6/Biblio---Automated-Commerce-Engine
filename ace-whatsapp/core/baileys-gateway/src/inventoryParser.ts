@@ -129,7 +129,10 @@ function parsePostInstruction(raw: string): { content: string; instruction: Post
   // Match: "post to 09023287443" or "post to +2349023287443"
   const directMatch = raw.match(/\bpost(?:\s+(?:this|it))?\s+to\s+([+\d][\d\s]{7,14})\b/i);
   if (directMatch) {
-    const targetPhone = directMatch[1].replace(/[^\d]/g, "");
+    let targetPhone = directMatch[1].replace(/[^\d]/g, "");
+    if (targetPhone.startsWith("0") && targetPhone.length === 11) {
+      targetPhone = `234${targetPhone.slice(1)}`;
+    }
     return {
       content: raw.replace(directMatch[0], "").trim(),
       instruction: { type: "direct", targetPhone },
@@ -252,8 +255,10 @@ export async function parseVendorSubmission(
     "Vendor message buffered in 10s debounce window"
   );
 
-  inflight.timer = setTimeout(async () => {
-    await flushVendorBuffer(vendor, sock);
+  inflight.timer = setTimeout(() => {
+    void flushVendorBuffer(vendor, sock).catch((err) => {
+      logger.error({ err, vendorId: vendor.id }, "Vendor debounce flush failed");
+    });
   }, VENDOR_DEBOUNCE_MS);
 }
 
@@ -445,8 +450,13 @@ async function scheduleOrSendPost(
 ): Promise<string> {
   switch (instruction.type) {
     case "now":
-      await postProductToStatus(sock, product, vendor.id);
-      return "📢 Posted to your Status now ✅";
+      try {
+        await postProductToStatus(sock, product, vendor.id);
+        return "📢 Posted to your Status now ✅";
+      } catch (err) {
+        logger.error({ err, vendorId: vendor.id, sku: product.sku }, "Immediate Status post failed");
+        return "⚠️ Saved to inventory, but Status post failed — try again from the dashboard.";
+      }
 
     case "delayed": {
       const { delayMs, label } = instruction;
@@ -456,7 +466,12 @@ async function scheduleOrSendPost(
       const statusPostQueue = createQueue("status-posts");
       await statusPostQueue.add(
         "delayed-status-post",
-        { vendorId: vendor.id, sku: product.sku },
+        {
+          vendorId: vendor.id,
+          merchantId: vendor.merchant_id,
+          sku: product.sku,
+          imageUrl: product.image_url,
+        },
         {
           delay: delayMs,
           attempts: 3,
@@ -495,8 +510,13 @@ async function scheduleOrSendPost(
       // Fall back to the vendor's auto_status_enabled setting
       if (vendor.auto_status_enabled) {
         if (!vendor.approve_before_post) {
-          await postProductToStatus(sock, product, vendor.id);
-          return "📢 Posted to your Status ✅";
+          try {
+            await postProductToStatus(sock, product, vendor.id);
+            return "📢 Posted to your Status ✅";
+          } catch (err) {
+            logger.error({ err, vendorId: vendor.id, sku: product.sku }, "Auto Status post failed");
+            return "⚠️ Saved to inventory, but auto-Status post failed — try again from the dashboard.";
+          }
         } else {
           await sql`
             INSERT INTO status_post_queue (vendor_id, sku, image_url, caption, queued_at)
@@ -708,8 +728,11 @@ export function buildStatusCaption(
     ? `₦${product.price.toLocaleString("en-NG")}`
     : "DM for price";
 
-  // Normalise phone: strip leading + and spaces so wa.me accepts it
-  const normalised = businessPhone.replace(/^\+/, "").replace(/\s+/g, "");
+  // Normalise phone: strip non-digits and convert Nigerian 0... (11 digits) to 234... so wa.me accepts it
+  let normalised = businessPhone.replace(/\D/g, "");
+  if (normalised.startsWith("0") && normalised.length === 11) {
+    normalised = `234${normalised.slice(1)}`;
+  }
 
   // Pre-filled message customers tap-to-send — includes SKU so the vendor
   // immediately knows which product is being referenced

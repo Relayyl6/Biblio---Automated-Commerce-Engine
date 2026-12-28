@@ -196,6 +196,25 @@ export function validateBundlePivot(
   bundle: BundleProposal,
   range: AuthorizedPriceRange,
 ): BundleValidationResult {
+  if (!Number.isFinite(bundle.baseItemPrice) || bundle.baseItemPrice <= 0) {
+    return {
+      ok: false,
+      reason: `Invalid base item price ₦${bundle.baseItemPrice}. Must be a finite positive number.`,
+    };
+  }
+  if (!Number.isFinite(bundle.bundlePrice) || bundle.bundlePrice < 0) {
+    return {
+      ok: false,
+      reason: `Invalid bundle price ₦${bundle.bundlePrice}. Must be a finite non-negative number.`,
+    };
+  }
+  if (!Number.isFinite(bundle.addedItemsValue) || bundle.addedItemsValue < 0) {
+    return {
+      ok: false,
+      reason: `Invalid added items value ₦${bundle.addedItemsValue}. Must be a finite non-negative number.`,
+    };
+  }
+
   if (bundle.bundlePrice < range.floor) {
     return {
       ok: false,
@@ -204,7 +223,7 @@ export function validateBundlePivot(
   }
 
   const valueAddFraction = bundle.addedItemsValue / bundle.baseItemPrice;
-  if (valueAddFraction > range.maxBundleValueAdd) {
+  if (!Number.isFinite(valueAddFraction) || valueAddFraction > range.maxBundleValueAdd) {
     return {
       ok: false,
       reason: `Bundle adds ${(valueAddFraction * 100).toFixed(0)}% value but tier cap is ${(range.maxBundleValueAdd * 100).toFixed(0)}%`,

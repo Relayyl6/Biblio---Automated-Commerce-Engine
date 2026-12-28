@@ -17,7 +17,7 @@
 // the vendor's personal_number matches AND there is an active communiqué session
 // in Redis. The numeric-code session is still stored in Redis regardless of channel.
 
-import { redis, sql } from "@ace/shared/clients";
+import { redis, sql, isRedisQuotaExceeded } from "@ace/shared/clients";
 import { sendWhatsAppMessage } from "./whatsapp.js";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
 import { logger } from "@ace/shared/logger";
@@ -39,8 +39,14 @@ async function sendEscalationViaBaileysHttp(merchantId: string, toPhone: string,
       body: JSON.stringify({ merchantId, toPhone, text }),
       signal: AbortSignal.timeout(8_000),
     });
-    return res.ok;
-  } catch {
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => "");
+      logger.warn(`[VendorCommunique] Baileys gateway /send returned ${res.status}: ${bodyText.slice(0, 200)}`);
+      return false;
+    }
+    return true;
+  } catch (err: any) {
+    logger.warn(`[VendorCommunique] Baileys gateway /send failed: ${err?.message || String(err)}`);
     return false;
   }
 }
@@ -102,12 +108,18 @@ export class VendorCommuniqueEngine {
     // ── Store the active decision session in Redis ───────────────────────────
     // TTL: 4 hours — merchant has 4 hours to reply before the session expires.
     const sessionKey = `communique:${merchantId}:active`;
-    try { await redis.setex(sessionKey, 60 * 60 * 4, JSON.stringify({
-        customerId,
-        arcSessionId: arc.sessionId,
-        pendingReason: reason,
-        channel: sentViaBaileys ? "baileys" : "sms",
-      })); } catch (err) { console.error('[VendorCommunique] Redis setex error:', err); }
+    if (!isRedisQuotaExceeded()) {
+      try {
+        await redis.setex(sessionKey, 60 * 60 * 4, JSON.stringify({
+          customerId,
+          arcSessionId: arc.sessionId,
+          pendingReason: reason,
+          channel: sentViaBaileys ? "baileys" : "sms",
+        }));
+      } catch (err) {
+        console.error('[VendorCommunique] Redis setex error:', err);
+      }
+    }
 
     await dataIntelligence.auditLog({
       service: "vendor-communique",
@@ -177,6 +189,7 @@ export class VendorCommuniqueEngine {
     replyText: string
   ): Promise<boolean> {
     const sessionKey = `communique:${merchantId}:active`;
+    if (isRedisQuotaExceeded()) return false;
     let sessionRaw: string | null = null;
     try { sessionRaw = await redis.get(sessionKey); } catch (err) { console.error('[VendorCommunique] Redis get error:', err); return false; }
 
@@ -214,7 +227,9 @@ export class VendorCommuniqueEngine {
       `.catch((e) => logger.warn('[VendorCommunique] DB insert vendor_decisions error:', e));
     }
 
-    await redis.del(sessionKey).catch(() => {});
+    if (!isRedisQuotaExceeded()) {
+      await redis.del(sessionKey).catch(() => {});
+    }
 
     // Resume the AI negotiator loop with new constraints.
     // We inject a SYSTEM message acting as the customer, so the AI sees the decision.
@@ -262,6 +277,10 @@ export function setupSmsFallbackWorker() {
     async (job: PgJob<{ merchantId: string; merchantPhone: string; text: string }>) => {
       const { merchantId, merchantPhone, text } = job.data;
       const sessionKey = `communique:${merchantId}:active`;
+      if (isRedisQuotaExceeded()) {
+        logger.warn(`[VendorCommunique] Redis quota exceeded — skipping SMS fallback check for ${merchantId}`);
+        return;
+      }
       let isActive = 0;
       try {
         isActive = await redis.exists(sessionKey);

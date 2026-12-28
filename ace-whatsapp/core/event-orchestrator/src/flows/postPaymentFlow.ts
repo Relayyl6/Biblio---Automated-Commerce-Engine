@@ -44,9 +44,9 @@ export async function handlePaymentConfirmed(orderId: string, merchantId: string
   }
 
   // 4. Logistics Dispatch Draft for Inbox or Auto-Dispatch
-  const merchantRows = await sql`SELECT api_keys, delivery_info, physical_address FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1`.catch(() => []);
+  const merchantRows = await sql`SELECT auto_dispatch_riders, delivery_info, physical_address FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1`.catch(() => []);
   const merchant = merchantRows[0];
-  const autoDispatch = merchant?.api_keys?.auto_dispatch === true;
+  const autoDispatch = merchant?.auto_dispatch_riders === true;
 
   if (autoDispatch) {
     logger.log(`[PostPaymentFlow] Auto-dispatch enabled. Triggering logistics for ${orderId}`);
@@ -54,7 +54,7 @@ export async function handlePaymentConfirmed(orderId: string, merchantId: string
     const domainQueue = createQueue("domain-events");
 
     const pickupAddress = order.pickup_address || merchant?.physical_address?.address || 'Merchant Location';
-    const dropoffAddress = order.state?.shipping?.destination || order.pickup_address || 'Customer Delivery Address';
+    const dropoffAddress = order.state?.shipping?.destination || 'Customer Delivery Address';
 
     await domainQueue.add("dispatch_order", {
       orderId,
