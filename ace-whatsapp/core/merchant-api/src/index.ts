@@ -1040,7 +1040,11 @@ async function ensureProfileAndSettingsSchema(): Promise<void> {
       ADD COLUMN IF NOT EXISTS fraud_insurance BOOLEAN NOT NULL DEFAULT false,
       ADD COLUMN IF NOT EXISTS phone_verified BOOLEAN NOT NULL DEFAULT false,
       ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT false,
-      ADD COLUMN IF NOT EXISTS settings_preferences JSONB DEFAULT '{}'::jsonb
+      ADD COLUMN IF NOT EXISTS settings_preferences JSONB DEFAULT '{}'::jsonb,
+      ADD COLUMN IF NOT EXISTS floating_assistant_enabled BOOLEAN NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS bubble_pos_x INTEGER,
+      ADD COLUMN IF NOT EXISTS bubble_pos_y INTEGER,
+      ADD COLUMN IF NOT EXISTS bubble_screens_mode TEXT
   `.catch(() => {
     profileSchemaEnsured = false;
   });
@@ -1217,6 +1221,22 @@ app.get("/merchants/:id", async (req, reply) => {
   return config;
 });
 
+function clampOutsideAppInstruction(obj: Record<string, any>): Record<string, any> {
+  if (obj.outsideApp && typeof obj.outsideApp === 'object' && !Array.isArray(obj.outsideApp)) {
+    const customInstruction = (obj.outsideApp as Record<string, any>).customInstruction;
+    if (typeof customInstruction === 'string' && customInstruction.length > 1200) {
+      return {
+        ...obj,
+        outsideApp: {
+          ...obj.outsideApp,
+          customInstruction: customInstruction.slice(0, 1200),
+        },
+      };
+    }
+  }
+  return obj;
+}
+
 function normalizeSettingsPreferencesObj(raw: unknown): Record<string, any> {
   if (!raw) return {};
   if (Array.isArray(raw)) {
@@ -1233,17 +1253,19 @@ function normalizeSettingsPreferencesObj(raw: unknown): Record<string, any> {
         } catch {}
       }
     }
-    return merged;
+    return clampOutsideAppInstruction(merged);
   }
   if (typeof raw === 'string') {
     try {
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? clampOutsideAppInstruction(parsed)
+        : {};
     } catch {
       return {};
     }
   }
-  return typeof raw === 'object' ? (raw as Record<string, any>) : {};
+  return typeof raw === 'object' ? clampOutsideAppInstruction(raw as Record<string, any>) : {};
 }
 
 const updateMerchantHandler = async (req: any, reply: any) => {
@@ -3979,11 +4001,59 @@ app.get('/merchants/:id/search', async (req, reply) => {
   }
 });
 
+// Short in-process TTL caches to keep polling endpoints from hammering Upstash Redis
+const CHAT_STATE_CACHE_TTL_MS = 8_000;
+const VENDOR_PRESENCE_CACHE_TTL_MS = 8_000;
+interface CachedChatRedisState {
+  expiresAt: number;
+  fetchedAt: number;
+  overrideVal: string | null;
+  chatPresenceVal: string | null;
+  chatTtl: number;
+  globalVal: string | null;
+  globalTtl: number;
+  draftVal: string | null;
+  dbHandsOff: boolean;
+  rawMeta: string | null;
+  rawNotes: string[];
+}
+interface CachedVendorPresence {
+  expiresAt: number;
+  fetchedAt: number;
+  active: boolean;
+  ttl: number;
+}
+const chatRedisStateCache = new Map<string, CachedChatRedisState>();
+const vendorPresenceCache = new Map<string, CachedVendorPresence>();
+
+function pruneMapIfLarge<T extends { expiresAt: number }>(map: Map<string, T>, max = 1000): void {
+  if (map.size <= max) return;
+  const now = Date.now();
+  for (const [k, v] of map.entries()) {
+    if (v.expiresAt <= now) map.delete(k);
+  }
+}
+
+function invalidateChatStateCache(merchantId: string, chatKey?: string): void {
+  if (chatKey) {
+    chatRedisStateCache.delete(`${merchantId}:${chatKey}`);
+    return;
+  }
+  const prefix = `${merchantId}:`;
+  for (const k of chatRedisStateCache.keys()) {
+    if (k.startsWith(prefix)) chatRedisStateCache.delete(k);
+  }
+}
+
+function invalidateVendorPresenceCache(merchantId: string): void {
+  vendorPresenceCache.delete(merchantId);
+}
+
 app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
   const { id, customerId } = req.params as { id: string; customerId: string };
   const chatKey = normalizeChatKey(customerId);
   
-  // 1. Check if human override or 5-min vendor typing/reply takeover is active
+  // 1. Check if human override or 5-min vendor typing/reply takeover is active (8s TTL cache + batched MGET/pipeline)
   let isHumanOverride = false;
   let vendorChatActive = false;
   let vendorTakeoverRemainingSec = 0;
@@ -3992,36 +4062,64 @@ app.get("/merchants/:id/chats/:customerId", async (req, reply) => {
   let chatMeta: any = {};
   let customerNotes: Array<{ note: string; createdAt: string | null }> = [];
   try {
-    const overrideKey = `human_override:${id}:${chatKey}`;
-    const chatPresenceKey = `presence:vendor:${id}:chat:${chatKey}`;
-    const globalPresenceKey = `presence:vendor:${id}:global`;
-    const draftKey = `biblio:chat_draft:${id}:${chatKey}`;
-    const [overrideVal, chatPresenceVal, chatTtl, globalVal, globalTtl, draftVal, dbOverrideRows, rawMeta, rawNotes] = await Promise.all([
-      redis.get(overrideKey).catch(() => null),
-      redis.get(chatPresenceKey).catch(() => null),
-      redis.ttl(chatPresenceKey).catch(() => 0),
-      redis.get(globalPresenceKey).catch(() => null),
-      redis.ttl(globalPresenceKey).catch(() => 0),
-      redis.get(draftKey).catch(() => null),
-      sql<{ hands_off: boolean }[]>`
-        SELECT hands_off FROM chat_overrides
-        WHERE merchant_id = ${id}::uuid AND chat_id = ${chatKey}
-        LIMIT 1
-      `.catch(() => []),
-      redis.hget(`chat_meta:${id}`, chatKey).catch(() => null),
-      redis.lrange(`customer_notes:${id}:${chatKey}`, -10, -1).catch(() => []),
-    ]);
-    const dbHandsOff = Boolean(dbOverrideRows[0]?.hands_off);
-    isHumanOverride = !!overrideVal || !!chatPresenceVal || globalVal === "active" || dbHandsOff;
-    vendorChatActive = !!chatPresenceVal || globalVal === "active";
-    vendorTakeoverRemainingSec = Math.max(0, chatTtl > 0 ? chatTtl : 0, globalTtl > 0 ? globalTtl : 0);
+    const cacheKey = `${id}:${chatKey}`;
+    const now = Date.now();
+    let state = chatRedisStateCache.get(cacheKey);
+    if (!state || state.expiresAt <= now) {
+      const overrideKey = `human_override:${id}:${chatKey}`;
+      const chatPresenceKey = `presence:vendor:${id}:chat:${chatKey}`;
+      const globalPresenceKey = `presence:vendor:${id}:global`;
+      const draftKey = `biblio:chat_draft:${id}:${chatKey}`;
+      const pipe = redis.pipeline();
+      pipe.ttl(chatPresenceKey);
+      pipe.ttl(globalPresenceKey);
+      pipe.hget(`chat_meta:${id}`, chatKey);
+      pipe.lrange(`customer_notes:${id}:${chatKey}`, -10, -1);
+      const [mgetVals, pipeRes, dbOverrideRows] = await Promise.all([
+        redis
+          .mget(overrideKey, chatPresenceKey, globalPresenceKey, draftKey)
+          .catch(() => [null, null, null, null]),
+        pipe.exec().catch(() => null),
+        sql<{ hands_off: boolean }[]>`
+          SELECT hands_off FROM chat_overrides
+          WHERE merchant_id = ${id}::uuid AND chat_id = ${chatKey}
+          LIMIT 1
+        `.catch(() => []),
+      ]);
+      const [overrideVal, chatPresenceVal, globalVal, draftVal] = mgetVals;
+      const chatTtl = Number(pipeRes?.[0]?.[1] ?? 0) || 0;
+      const globalTtl = Number(pipeRes?.[1]?.[1] ?? 0) || 0;
+      const rawMeta = (pipeRes?.[2]?.[1] as string | null) ?? null;
+      const rawNotes = Array.isArray(pipeRes?.[3]?.[1]) ? (pipeRes![3][1] as string[]) : [];
+      state = {
+        expiresAt: now + CHAT_STATE_CACHE_TTL_MS,
+        fetchedAt: now,
+        overrideVal,
+        chatPresenceVal,
+        chatTtl,
+        globalVal,
+        globalTtl,
+        draftVal,
+        dbHandsOff: Boolean(dbOverrideRows[0]?.hands_off),
+        rawMeta,
+        rawNotes,
+      };
+      pruneMapIfLarge(chatRedisStateCache);
+      chatRedisStateCache.set(cacheKey, state);
+    }
+    const elapsedSec = Math.max(0, Math.floor((now - state.fetchedAt) / 1000));
+    const adjChatTtl = state.chatTtl > 0 ? Math.max(0, state.chatTtl - elapsedSec) : 0;
+    const adjGlobalTtl = state.globalTtl > 0 ? Math.max(0, state.globalTtl - elapsedSec) : 0;
+    isHumanOverride = !!state.overrideVal || !!state.chatPresenceVal || state.globalVal === "active" || state.dbHandsOff;
+    vendorChatActive = !!state.chatPresenceVal || state.globalVal === "active";
+    vendorTakeoverRemainingSec = Math.max(0, adjChatTtl, adjGlobalTtl);
     chatMeta = {};
-    if (rawMeta) { try { chatMeta = JSON.parse(rawMeta); } catch {} }
-    customerNotes = (Array.isArray(rawNotes) ? rawNotes : []).map((n: string) => {
+    if (state.rawMeta) { try { chatMeta = JSON.parse(state.rawMeta); } catch {} }
+    customerNotes = state.rawNotes.map((n: string) => {
       try { return JSON.parse(n); } catch { return { note: n, createdAt: null }; }
     }).reverse();
-    if (draftVal && !vendorChatActive) {
-      aiDraftMessage = draftVal;
+    if (state.draftVal && !vendorChatActive) {
+      aiDraftMessage = state.draftVal;
       isAiComposing = true;
     }
   } catch (e) {
@@ -4097,6 +4195,7 @@ app.post("/merchants/:id/chats/:customerId/takeover", async (req, reply) => {
       VALUES (${id}::uuid, ${chatKey}, true, NOW())
       ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = true, updated_at = NOW()
     `.catch(() => {});
+    invalidateChatStateCache(id, chatKey);
     app.log.info(`[merchant-api] Human took over chat for merchant ${id} customer ${chatKey}. Lock set for 1h.`);
     return reply.send({ ok: true, isHumanOverride: true, message: "Human override active." });
   } catch (e: any) {
@@ -4133,6 +4232,7 @@ app.patch("/merchants/:id/chats/:customerId/meta", async (req, reply) => {
       ...(body.read ? { lastReadMs: Date.now() } : {}),
     };
     await redis.hset(`chat_meta:${id}`, chatKey, JSON.stringify(next)).catch(() => {});
+    invalidateChatStateCache(id, chatKey);
     return reply.send({ ok: true, meta: next });
   } catch (err: any) {
     app.log.error({ err, customerId: chatKey }, "[merchant-api] Failed to update chat meta");
@@ -4149,6 +4249,7 @@ app.post("/merchants/:id/chats/:customerId/notes", async (req, reply) => {
   if (!note) return reply.code(400).send({ ok: false, error: "Note text is required" });
   const entry = { note: note.slice(0, 500), createdAt: new Date().toISOString() };
   await redis.rpush(`customer_notes:${id}:${chatKey}`, JSON.stringify(entry)).catch(() => {});
+  invalidateChatStateCache(id, chatKey);
   return reply.send({ ok: true, entry });
 });
 
@@ -4214,6 +4315,8 @@ app.post("/merchants/:id/chats/:customerId/release-takeover", async (req, reply)
         ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = false, updated_at = NOW()
       `.catch(() => {}),
     ]);
+    invalidateChatStateCache(id);
+    invalidateVendorPresenceCache(id);
     app.log.info(`[merchant-api] Human released takeover for merchant ${id} customer ${chatKey}. Biblio AI resumed.`);
     return reply.send({ ok: true, message: "Biblo AI autopilot resumed." });
   } catch (e: any) {
@@ -4238,6 +4341,8 @@ app.delete("/merchants/:id/chats/:customerId/takeover", async (req, reply) => {
         ON CONFLICT (merchant_id, chat_id) DO UPDATE SET hands_off = false, updated_at = NOW()
       `.catch(() => {}),
     ]);
+    invalidateChatStateCache(id);
+    invalidateVendorPresenceCache(id);
     app.log.info(`[merchant-api] Human released takeover for merchant ${id} customer ${chatKey}. Biblio AI resumed.`);
     return reply.send({ ok: true, message: "Biblo AI autopilot resumed." });
   } catch (e: any) {
@@ -4267,6 +4372,8 @@ app.post("/merchants/:id/chats/:customerId/send", async (req, reply) => {
         VALUES (gen_random_uuid(), ${id}::uuid, ${chatKey}, 'human', ${text}, ${jsonb({})}, now())
       `,
     ]);
+    invalidateChatStateCache(id);
+    invalidateVendorPresenceCache(id);
   } catch (err: any) {
     app.log.error(err, "Failed to store message in DB");
   }
@@ -4297,6 +4404,7 @@ app.post("/merchants/:id/chats/:customerId/vendor-typing", async (req, reply) =>
   try {
     if (body.active === false) {
       await redis.del(`presence:vendor:${id}:chat:${chatKey}`).catch(() => {});
+      invalidateChatStateCache(id, chatKey);
       return reply.send({ ok: true, vendorChatActive: false, timeoutSeconds: 0 });
     }
     await Promise.all([
@@ -4304,6 +4412,8 @@ app.post("/merchants/:id/chats/:customerId/vendor-typing", async (req, reply) =>
       redis.set(`presence:vendor:${id}:global`, "active", "EX", 300).catch(() => {}),
       redis.del(`biblio:chat_draft:${id}:${chatKey}`).catch(() => {}),
     ]);
+    invalidateChatStateCache(id);
+    invalidateVendorPresenceCache(id);
     return reply.send({ ok: true, vendorChatActive: true, timeoutSeconds: 300 });
   } catch (err: any) {
     app.log.error({ err, customerId: chatKey }, "[merchant-api] Failed to record vendor typing presence");
@@ -4320,8 +4430,11 @@ app.post("/merchants/:id/vendor-typing", async (req, reply) => {
     if (body.active === false) {
       if (chatKey) {
         await redis.del(`presence:vendor:${id}:chat:${chatKey}`).catch(() => {});
+        invalidateChatStateCache(id, chatKey);
       } else {
         await redis.del(`presence:vendor:${id}:global`).catch(() => {});
+        invalidateChatStateCache(id);
+        invalidateVendorPresenceCache(id);
       }
       return reply.send({ ok: true, vendorChatActive: false, remainingSeconds: 0 });
     }
@@ -4329,6 +4442,8 @@ app.post("/merchants/:id/vendor-typing", async (req, reply) => {
     if (chatKey) {
       await redis.set(`presence:vendor:${id}:chat:${chatKey}`, "typing", "EX", 300).catch(() => {});
     }
+    invalidateChatStateCache(id);
+    invalidateVendorPresenceCache(id);
     return reply.send({ ok: true, vendorChatActive: true, remainingSeconds: 300 });
   } catch (err: any) {
     return reply.status(500).send({ ok: false, error: "Failed to update vendor typing state" });
@@ -4338,11 +4453,30 @@ app.post("/merchants/:id/vendor-typing", async (req, reply) => {
 app.get("/merchants/:id/vendor-presence-status", async (req, reply) => {
   const { id } = req.params as { id: string };
   try {
-    const [val, ttl] = await Promise.all([
-      redis.get(`presence:vendor:${id}:global`).catch(() => null),
-      redis.ttl(`presence:vendor:${id}:global`).catch(() => 0),
-    ]);
+    const now = Date.now();
+    const cached = vendorPresenceCache.get(id);
+    if (cached && cached.expiresAt > now) {
+      const elapsedSec = Math.max(0, Math.floor((now - cached.fetchedAt) / 1000));
+      const remaining = cached.active ? Math.max(0, cached.ttl - elapsedSec) : 0;
+      return reply.send({
+        ok: true,
+        vendorChatActive: remaining > 0,
+        remainingSeconds: remaining,
+        takeoverWindowSeconds: 300,
+      });
+    }
+    const key = `presence:vendor:${id}:global`;
+    const pipeRes = await redis.pipeline().get(key).ttl(key).exec().catch(() => null);
+    const val = (pipeRes?.[0]?.[1] as string | null) ?? null;
+    const ttl = Number(pipeRes?.[1]?.[1] ?? 0) || 0;
     const active = val === "active" && ttl > 0;
+    pruneMapIfLarge(vendorPresenceCache);
+    vendorPresenceCache.set(id, {
+      expiresAt: now + VENDOR_PRESENCE_CACHE_TTL_MS,
+      fetchedAt: now,
+      active,
+      ttl: active ? ttl : 0,
+    });
     return reply.send({
       ok: true,
       vendorChatActive: active,
@@ -7962,7 +8096,7 @@ app.post("/merchants/:id/leads/unsubscribe", async (req, reply) => {
   return reply.send({ ok: true, email: cleanEmail });
 });
 
-// Privacy-safe minimal counts ONLY for Android AppWidgets / iOS WidgetKit (no customer names or amounts)
+// Privacy-safe minimal counts + today's paid order total for Android AppWidgets / iOS WidgetKit (no customer names or PII)
 app.get("/merchants/:id/widgets/summary", async (req, reply) => {
   const { id } = req.params as { id: string };
   const [waRows, leadRows, stockRows, sessionRow, vendorRow, todayOrdersRow, merchantRow] = await Promise.all([
@@ -7990,10 +8124,11 @@ app.get("/merchants/:id/widgets/summary", async (req, reply) => {
     sql<{ count: number; revenue: number }[]>`
       SELECT
         COUNT(*)::int AS count,
-        COALESCE(SUM(COALESCE((state->'quote'->>'agreedPrice')::numeric, (state->>'total')::numeric, 0)), 0)::int AS revenue
+        COALESCE(SUM(COALESCE(total_amount, (state->'quote'->>'agreedPrice')::numeric, (state->>'total')::numeric, 0)), 0)::int AS revenue
       FROM orders
       WHERE merchant_id = ${id}::uuid
-        AND created_at >= date_trunc('day', now())
+        AND status IN ('payment_verified','paid','escrow_locked','dispatched','delivered','settled')
+        AND created_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Lagos') AT TIME ZONE 'Africa/Lagos')
     `.catch(() => [{ count: 0, revenue: 0 }]),
     sql<{ name: string; whatsapp_catalog_id: string | null }[]>`
       SELECT name, whatsapp_catalog_id FROM merchants WHERE id = ${id}::uuid LIMIT 1
@@ -8075,7 +8210,7 @@ app.post("/merchants/:id/assistant/screen-draft", async (req, reply) => {
     missingDataWarning: z.string().max(180).nullable(),
   });
 
-  if (parsed.data.skipLlm) {
+  if (parsed.data.skipLlm && process.env.NODE_ENV !== 'production') {
     return reply.send({
       summary: "Customer message ready for your review",
       drafts: [
@@ -8135,6 +8270,7 @@ app.post("/merchants/:id/assistant/screen-draft", async (req, reply) => {
         hasImage,
         draftCount: aiRes.object.drafts.length,
         hasWarning: Boolean(aiRes.object.missingDataWarning),
+        ...(parsed.data.customerContextId ? { customerContextId: parsed.data.customerContextId } : {}),
       },
     });
     return reply.send({ ...aiRes.object, ephemeralProcessed: true, modelUsed: aiRes.modelUsed });
@@ -8145,10 +8281,12 @@ app.post("/merchants/:id/assistant/screen-draft", async (req, reply) => {
       drafts: [
         {
           tone: "friendly",
-          reply: `Hello! Thank you for contacting ${merchant.name}. Please let us know the item name and delivery location so we can confirm availability and delivery fee.`,
+          reply: `Hello! Thank you for contacting ${merchant.name}.${products[0] ? ` Our ${products[0].name} is ₦${Number(products[0].price).toLocaleString("en-NG")} (${products[0].stock} in stock).` : ""} Please let us know the item name and delivery location so we can confirm availability and delivery fee.`,
         },
       ],
       ephemeralProcessed: true,
+      degraded: true,
+      error: "ai_unavailable",
     });
   }
 });

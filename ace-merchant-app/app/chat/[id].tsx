@@ -348,14 +348,14 @@ export default function ChatDetailScreen() {
     setHasNewBelow(false);
   }, [customerId]);
 
-  // Clean focus refetch + 5s live polling interval (pauses when screen loses focus)
+  // Clean focus refetch + 15s live polling interval (pauses when screen loses focus)
   useFocusEffect(
     useCallback(() => {
       if (!customerId) return;
       refetch();
       const iv = setInterval(() => {
         refetch();
-      }, 5000);
+      }, 15_000);
       return () => clearInterval(iv);
     }, [customerId, refetch])
   );

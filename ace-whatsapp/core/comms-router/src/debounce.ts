@@ -288,10 +288,32 @@ export async function shouldBiblioTakeTurn(
 
     const redisAvailable = !isRedisQuotaExceeded();
 
+    // Batch all killswitch / presence / override / read-grace / last-inbound reads in ONE mget (1 cmd instead of 8)
+    const [
+      cachedHandsOff,
+      globalPause,
+      cachedCoverMe,
+      humanOverride,
+      vendorPresence,
+      globalVendorPresence,
+      readReceiptTimestamp,
+      rawLastInbound,
+    ] = redisAvailable
+      ? await redis
+          .mget(
+            `killswitch:chat:${resolvedId}:${customerId}`,
+            `killswitch:global:${resolvedId}`,
+            `vendor:cover_me:${resolvedId}`,
+            `human_override:${resolvedId}:${customerId}`,
+            `presence:vendor:${resolvedId}:chat:${customerId}`,
+            `presence:vendor:${resolvedId}:global`,
+            `presence:read:${resolvedId}:${customerId}`,
+            `last_inbound_time:${resolvedId}:${customerId}`,
+          )
+          .catch(() => [null, null, null, null, null, null, null, null])
+      : [null, null, null, null, null, null, null, null];
+
     // 1. Hands-off (per-chat silence / Layer 5 Veto) — catch Redis errors so DB killswitches always execute
-    const cachedHandsOff = redisAvailable
-      ? await redis.get(`killswitch:chat:${resolvedId}:${customerId}`).catch(() => null)
-      : null;
     if (cachedHandsOff) return { proceed: false, reason: "chat_killswitch_active" };
 
     const overrideRows = await sql<{ hands_off: boolean }[]>`
@@ -307,9 +329,6 @@ export async function shouldBiblioTakeTurn(
     }
 
     // 2. Global pause / killswitch (Layer 6 Veto)
-    const globalPause = redisAvailable
-      ? await redis.get(`killswitch:global:${resolvedId}`).catch(() => null)
-      : null;
     if (globalPause) return { proceed: false, reason: "global_killswitch_active" };
 
     // 3. Personal-Contact Pre-Authorizations & Chat Classification
@@ -371,9 +390,6 @@ export async function shouldBiblioTakeTurn(
     const presence = presenceRows[0];
 
     // Cover Me overrides everything else (Instant Biblio duty)
-    const cachedCoverMe = redisAvailable
-      ? await redis.get(`vendor:cover_me:${resolvedId}`).catch(() => null)
-      : null;
     if (cachedCoverMe === "1" || presence?.cover_me) {
       return { proceed: true, reason: "cover_me_active" };
     }
@@ -383,13 +399,6 @@ export async function shouldBiblioTakeTurn(
     }
 
     // 6. Live Barge-In (Layer 2 Veto: Vendor Typing or Recent Manual Reply — 5m window)
-    const [humanOverride, vendorPresence, globalVendorPresence] = redisAvailable
-      ? await Promise.all([
-          redis.get(`human_override:${resolvedId}:${customerId}`).catch(() => null),
-          redis.get(`presence:vendor:${resolvedId}:chat:${customerId}`).catch(() => null),
-          redis.get(`presence:vendor:${resolvedId}:global`).catch(() => null),
-        ])
-      : [null, null, null];
     if (humanOverride) {
       return { proceed: false, reason: "human_override_active" };
     }
@@ -405,9 +414,6 @@ export async function shouldBiblioTakeTurn(
 
     // 7. Read Grace Window Check
     const readGraceMinutes = presence?.read_grace_minutes ?? 5;
-    const readReceiptTimestamp = redisAvailable
-      ? await redis.get(`presence:read:${resolvedId}:${customerId}`).catch(() => null)
-      : null;
     if (readReceiptTimestamp) {
       const readElapsedMs = Date.now() - Number(readReceiptTimestamp);
       if (readElapsedMs < readGraceMinutes * 60 * 1000) {
@@ -418,9 +424,7 @@ export async function shouldBiblioTakeTurn(
     // 8. Presence Schedule & SLA Window (Redis with Postgres fallback for unanswered customer msg)
     if (presence?.state === 'present') {
       const slaMinutes = presence?.sla_minutes ?? 10;
-      let lastInboundMs = redisAvailable
-        ? Number((await redis.get(`last_inbound_time:${resolvedId}:${customerId}`).catch(() => null)) || 0)
-        : 0;
+      let lastInboundMs = Number(rawLastInbound || 0);
       if (!lastInboundMs || Number.isNaN(lastInboundMs)) {
         const fallbackRows = await sql<{ first_unanswered: string | null }[]>`
           SELECT MIN(created_at) AS first_unanswered

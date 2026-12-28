@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -7,6 +7,7 @@ import {
   TextInput,
   Platform,
   Linking,
+  AppState,
 } from 'react-native';
 import Animated, { FadeInDown, LinearTransition } from 'react-native-reanimated';
 import { useColorScheme } from 'nativewind';
@@ -120,34 +121,107 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
   const { data: widgetSummary } = useWidgetSummary();
   const updateConfig = useUpdateMerchantConfig();
 
+  const isAndroid = Platform.OS === 'android';
+  const nativeOverlayAvailable = isAndroid && isNativeAndroidOverlayAvailable();
+
   const [previewMode, setPreviewMode] = useState<'overlay' | 'widget'>('overlay');
   const [openSection, setOpenSection] = useState<SectionKey>(null);
-  const [overlayEnabled, setOverlayEnabled] = useState(Boolean(config?.floating_assistant_enabled));
+  const [overlayEnabled, setOverlayEnabled] = useState(
+    isAndroid ? Boolean(config?.floating_assistant_enabled) : false,
+  );
   const [overlayPermGranted, setOverlayPermGranted] = useState(false);
+  const [awaitingOverlayPerm, setAwaitingOverlayPerm] = useState(false);
   const [draft, setDraft] = useState<OutsideAppConfig>(() =>
     parseOutsideAppConfig(config?.settings_preferences),
   );
+  const isDirtyRef = useRef(false);
+
+  const updateDraft = (updater: (prev: OutsideAppConfig) => OutsideAppConfig) => {
+    isDirtyRef.current = true;
+    setDraft(updater);
+  };
 
   useEffect(() => {
-    if (config) {
+    if (!config) return;
+    if (!isDirtyRef.current) {
       setDraft(parseOutsideAppConfig(config.settings_preferences));
-      if (typeof config.floating_assistant_enabled === 'boolean') {
-        setOverlayEnabled(config.floating_assistant_enabled);
-      }
     }
-  }, [config?.settings_preferences, config?.floating_assistant_enabled]);
+    if (isAndroid && !nativeOverlayAvailable && typeof config.floating_assistant_enabled === 'boolean') {
+      setOverlayEnabled(false);
+    }
+  }, [config?.settings_preferences, config?.floating_assistant_enabled, isAndroid, nativeOverlayAvailable]);
 
   useEffect(() => {
-    if (Platform.OS !== 'android' || !isNativeAndroidOverlayAvailable()) return;
-    checkAndroidOverlayPermission()
-      .then((res) => setOverlayPermGranted(Boolean(res.granted)))
-      .catch(() => {});
-    getAndroidOverlayRunning()
-      .then((running) => {
-        if (running) setOverlayEnabled(true);
-      })
-      .catch(() => {});
-  }, []);
+    if (!nativeOverlayAvailable) return;
+    const refreshNativeStatus = () => {
+      checkAndroidOverlayPermission()
+        .then((res) => setOverlayPermGranted(Boolean(res.granted)))
+        .catch(() => {});
+      getAndroidOverlayRunning()
+        .then((running) => setOverlayEnabled(Boolean(running)))
+        .catch(() => {});
+    };
+    refreshNativeStatus();
+  }, [nativeOverlayAvailable]);
+
+  const unansweredVal = widgetSummary?.unansweredCustomersCount ?? 0;
+  const lowStockVal = widgetSummary?.lowStockCount ?? 0;
+  const ordersVal = widgetSummary?.todayOrdersCount ?? 0;
+  const revenueVal = widgetSummary?.todayRevenueNgn ?? 0;
+
+  const storeNameVal = widgetSummary?.storeName || config?.name || 'Biblio';
+  const widgetStatusSubtitle = `${storeNameVal} · ${widgetSummary?.channelHealthy ? 'Live' : 'Standby'}`;
+
+  useEffect(() => {
+    if (!nativeOverlayAvailable) return;
+    const sub = AppState.addEventListener('change', async (nextState) => {
+      if (nextState !== 'active') return;
+      const perm = await checkAndroidOverlayPermission().catch(() => ({
+        available: true,
+        granted: false,
+      }));
+      setOverlayPermGranted(Boolean(perm.granted));
+
+      if (awaitingOverlayPerm && perm.granted) {
+        const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
+        const res = await startAndroidFloatingOverlay(unansweredVal, config?.name || 'Biblio', {
+          apiUrl: activeUrl,
+          merchantId,
+          authToken: token,
+        }).catch(() => ({ started: false, needsPermission: false, unavailable: false }));
+        if (res.started === true) {
+          setOverlayEnabled(true);
+          setOverlayPermGranted(true);
+          setAwaitingOverlayPerm(false);
+          try {
+            await updateConfig.mutateAsync({ floatingAssistantEnabled: true });
+          } catch {}
+          alert.success('Overlay Active', 'Biblio is now floating over other apps.');
+          return;
+        }
+        setOverlayEnabled(false);
+        setAwaitingOverlayPerm(false);
+        alert.info(
+          'Could Not Start Overlay',
+          'Overlay permission is granted, but Android could not start the floating service. Check battery optimization settings and try again.',
+        );
+        return;
+      }
+
+      const running = await getAndroidOverlayRunning().catch(() => false);
+      setOverlayEnabled(Boolean(running));
+    });
+    return () => sub.remove();
+  }, [
+    nativeOverlayAvailable,
+    awaitingOverlayPerm,
+    unansweredVal,
+    config?.name,
+    merchantId,
+    token,
+    updateConfig,
+    alert,
+  ]);
 
   const accentHex = useMemo(
     () => ACCENT_OPTIONS.find((a) => a.id === draft.overlayAccent)?.color || '#4B7BF5',
@@ -158,16 +232,22 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
     [draft.widgetTheme],
   );
 
-  const unansweredVal = widgetSummary?.unansweredCustomersCount ?? 0;
-  const lowStockVal = widgetSummary?.lowStockCount ?? 0;
-  const ordersVal = widgetSummary?.todayOrdersCount ?? 0;
-  const revenueVal = widgetSummary?.todayRevenueNgn ?? 0;
+  const formatRevenueCompact = (amount: number): string => {
+    const safe = Math.max(0, Math.round(Number(amount || 0)));
+    if (safe >= 1_000_000) {
+      return `₦${(safe / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+    }
+    if (safe >= 100_000) {
+      return `₦${Math.floor(safe / 1000)}k`;
+    }
+    return `₦${safe.toLocaleString('en-US')}`;
+  };
 
   const formatMetricValue = (m: WidgetMetricKey): string => {
     if (m === 'unanswered') return String(unansweredVal);
     if (m === 'low_stock') return String(lowStockVal);
     if (m === 'orders') return String(ordersVal);
-    return `₦${Number(revenueVal || 0).toLocaleString()}`;
+    return formatRevenueCompact(revenueVal);
   };
 
   const formatMetricLabel = (m: WidgetMetricKey): string =>
@@ -182,23 +262,27 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
 
   const toggleQuickAction = (action: OutsideAppQuickAction) => {
     safeHaptics.impact();
-    setDraft((prev) => {
-      const exists = prev.quickActions.includes(action);
-      if (exists && prev.quickActions.length === 1) return prev;
-      return {
-        ...prev,
-        quickActions: exists
-          ? prev.quickActions.filter((a) => a !== action)
-          : [...prev.quickActions, action],
-      };
-    });
+    const exists = draft.quickActions.includes(action);
+    if (exists && draft.quickActions.length <= 1) {
+      alert.info('Keep at Least One Tool', 'The floating panel needs at least one quick tool enabled.');
+      return;
+    }
+    updateDraft((prev) => ({
+      ...prev,
+      quickActions: exists
+        ? prev.quickActions.filter((a) => a !== action)
+        : [...prev.quickActions, action],
+    }));
   };
 
   const toggleWidgetMetric = (metric: WidgetMetricKey) => {
     safeHaptics.impact();
-    setDraft((prev) => {
-      const exists = prev.widgetMetrics.includes(metric);
-      if (exists && prev.widgetMetrics.length === 1) return prev;
+    const exists = draft.widgetMetrics.includes(metric);
+    if (exists && draft.widgetMetrics.length <= 1) {
+      alert.info('Keep at Least One Stat', 'Choose at least one stat to display on the home widget.');
+      return;
+    }
+    updateDraft((prev) => {
       if (!exists && prev.widgetMetrics.length >= 3) {
         return { ...prev, widgetMetrics: [...prev.widgetMetrics.slice(1), metric] };
       }
@@ -213,45 +297,101 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
 
   const appendTrainingSnippet = (snippet: string) => {
     safeHaptics.impact();
-    setDraft((prev) => {
-      const existing = prev.customInstruction.trim();
-      if (existing.includes(snippet)) return prev;
-      return {
-        ...prev,
-        customInstruction: existing ? `${existing}\n• ${snippet}` : `• ${snippet}`,
-      };
-    });
+    const existing = draft.customInstruction.trim();
+    if (existing.includes(snippet)) return;
+    const nextVal = existing ? `${existing}\n• ${snippet}` : `• ${snippet}`;
+    if (nextVal.length > 1200) {
+      alert.info('Character Limit Reached', 'Reply training rules are capped at 1,200 characters.');
+      return;
+    }
+    updateDraft((prev) => ({
+      ...prev,
+      customInstruction: nextVal,
+    }));
   };
+
+  const buildCleanDraft = (): OutsideAppConfig => ({
+    ...DEFAULT_OUTSIDE_APP_CONFIG,
+    ...draft,
+    widgetTitle: draft.widgetTitle.trim() || 'BIBLIO LIVE',
+    customInstruction: draft.customInstruction.trim().slice(0, 1200),
+  });
 
   const handleToggleOverlay = async (next: boolean) => {
     safeHaptics.impact();
-    setOverlayEnabled(next);
-    const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
-    if (Platform.OS === 'android' && isNativeAndroidOverlayAvailable()) {
-      if (!next) {
-        await stopAndroidFloatingOverlay().catch(() => {});
-      } else {
-        const res = await startAndroidFloatingOverlay(unansweredVal, config?.name || 'Biblio', {
-          apiUrl: activeUrl,
-          merchantId,
-          authToken: token,
-        }).catch(() => ({ started: false, needsPermission: false }));
-        if (res.needsPermission) {
-          setOverlayEnabled(false);
-          alert.info(
-            'Allow Display Over Other Apps',
-            'Enable "Allow display over other apps" for Biblio in Android Settings, then return here.',
-          );
-          return;
-        }
-        setOverlayPermGranted(true);
-      }
+    if (!isAndroid) {
+      setOverlayEnabled(false);
+      alert.info('Android Only', 'Floating overlay over other apps is available on Android only right now.');
+      return;
     }
+    const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
+    if (!next) {
+      await stopAndroidFloatingOverlay().catch(() => {});
+      setOverlayEnabled(false);
+      setAwaitingOverlayPerm(false);
+      try {
+        await updateConfig.mutateAsync({ floatingAssistantEnabled: false });
+      } catch (e: any) {
+        const msg = !e?.response
+          ? `Turned off on this phone. Could not sync to ${activeUrl}.`
+          : e?.response?.data?.error || e?.message || 'Could not sync setting.';
+        alert.info('Saved Locally', msg);
+      }
+      return;
+    }
+
+    if (!nativeOverlayAvailable) {
+      setOverlayEnabled(false);
+      alert.info(
+        'Overlay Unavailable',
+        'The native floating overlay module is not included in this build. Install the latest Biblio Android APK.',
+      );
+      return;
+    }
+
+    const res = await startAndroidFloatingOverlay(unansweredVal, config?.name || 'Biblio', {
+      apiUrl: activeUrl,
+      merchantId,
+      authToken: token,
+    }).catch(() => ({ started: false, needsPermission: false, unavailable: false }));
+
+    if (res.unavailable) {
+      setOverlayEnabled(false);
+      setAwaitingOverlayPerm(false);
+      alert.info(
+        'Overlay Unavailable',
+        'The native floating overlay module is unavailable in this build. Install the latest Biblio Android APK.',
+      );
+      return;
+    }
+    if (res.needsPermission) {
+      setOverlayEnabled(false);
+      setOverlayPermGranted(false);
+      setAwaitingOverlayPerm(true);
+      alert.info(
+        'Allow Display Over Other Apps',
+        'Enable "Allow display over other apps" for Biblio in Android Settings, then return here.',
+      );
+      return;
+    }
+    if (res.started !== true) {
+      setOverlayEnabled(false);
+      setAwaitingOverlayPerm(false);
+      alert.info(
+        'Could Not Start Overlay',
+        'Android could not start the floating overlay service. Check overlay permission and battery optimization settings, then try again.',
+      );
+      return;
+    }
+
+    setOverlayPermGranted(true);
+    setOverlayEnabled(true);
+    setAwaitingOverlayPerm(false);
     try {
-      await updateConfig.mutateAsync({ floatingAssistantEnabled: next });
+      await updateConfig.mutateAsync({ floatingAssistantEnabled: true });
     } catch (e: any) {
       const msg = !e?.response
-        ? `Updated on this phone. Could not sync to ${activeUrl}.`
+        ? `Started on this phone. Could not sync to ${activeUrl}.`
         : e?.response?.data?.error || e?.message || 'Could not sync setting.';
       alert.info('Saved Locally', msg);
     }
@@ -259,22 +399,50 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
 
   const handlePinWidget = async () => {
     safeHaptics.impact();
-    await syncOutsideAppAppearance({ ...draft, overlayEnabled }).catch(() => {});
+    if (!isAndroid) {
+      alert.info('Android Only', 'Home screen widget controls are available on Android only right now.');
+      return;
+    }
+    const cleanDraft = buildCleanDraft();
+    const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
+    if (isDirtyRef.current) {
+      try {
+        await updateConfig.mutateAsync({
+          floatingAssistantEnabled: overlayEnabled,
+          settingsPreferences: { outsideApp: cleanDraft },
+        });
+        isDirtyRef.current = false;
+      } catch (e: any) {
+        alert.info(
+          'Saved Locally',
+          !e?.response
+            ? `Applying on this phone, though ${activeUrl} could not be reached to sync.`
+            : e?.response?.data?.error || e?.message || 'Could not sync widget settings before placing.',
+        );
+      }
+    }
+    await syncOutsideAppAppearance({ ...cleanDraft, overlayEnabled }).catch(() => {});
     await syncNativeWidgetSnapshot({
       unansweredCount: unansweredVal,
       lowStockCount: lowStockVal,
       todayOrdersCount: ordersVal,
       todayRevenueNgn: revenueVal,
-      storeName: widgetSummary?.storeName || config?.name || 'Biblio',
+      storeName: storeNameVal,
       channelHealthy: Boolean(widgetSummary?.channelHealthy),
     }).catch(() => {});
 
     const res = await pinAndroidHomeWidget();
+    if (res.requested) {
+      alert.info(
+        'Widget Prompt Sent',
+        'Confirm the popup to place "Biblio Live Summary" on your Home Screen. If nothing appeared, long-press your Home Screen → Widgets → "Biblio Live Summary".',
+      );
+      return;
+    }
     alert.showConfirm({
-      title: res.requested ? 'Widget Prompt Sent' : 'Add Widget Manually',
-      message: res.requested
-        ? 'If no popup appeared (common on Xiaomi/Redmi/HyperOS), open App Permissions → Other permissions → enable "Home screen shortcuts", or long-press your Home Screen → Widgets → "Biblio Live Summary".'
-        : 'Long-press an empty space on your Home Screen → Widgets → drag "Biblio Live Summary" onto your desktop.',
+      title: 'Add Widget Manually',
+      message:
+        'Long-press an empty space on your Home Screen → Widgets → drag "Biblio Live Summary" onto your desktop. On Xiaomi/Redmi/HyperOS, enable "Home screen shortcuts" under App Permissions.',
       confirmLabel: 'App Permissions',
       onConfirm: () => {
         Linking.openSettings().catch(() => {});
@@ -284,14 +452,9 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
 
   const handleSaveAll = async () => {
     safeHaptics.impact();
-    const cleanDraft: OutsideAppConfig = {
-      ...DEFAULT_OUTSIDE_APP_CONFIG,
-      ...draft,
-      widgetTitle: draft.widgetTitle.trim() || 'BIBLIO LIVE',
-      customInstruction: draft.customInstruction.trim(),
-    };
+    const cleanDraft = buildCleanDraft();
     const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
-    if (Platform.OS === 'android') {
+    if (isAndroid) {
       await syncAndroidOverlayContext({ apiUrl: activeUrl, merchantId, authToken: token }).catch(() => {});
       await syncOutsideAppAppearance({ ...cleanDraft, overlayEnabled }).catch(() => {});
       await syncNativeWidgetSnapshot({
@@ -299,16 +462,18 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
         lowStockCount: lowStockVal,
         todayOrdersCount: ordersVal,
         todayRevenueNgn: revenueVal,
-        storeName: widgetSummary?.storeName || config?.name || 'Biblio',
+        storeName: storeNameVal,
         channelHealthy: Boolean(widgetSummary?.channelHealthy),
       }).catch(() => {});
     }
     try {
       await updateConfig.mutateAsync({
-        floatingAssistantEnabled: overlayEnabled,
+        ...(isAndroid ? { floatingAssistantEnabled: overlayEnabled } : {}),
         settingsPreferences: { outsideApp: cleanDraft },
       });
-      alert.success('Saved', 'Floating assistant and home widget preferences updated.');
+      isDirtyRef.current = false;
+      setDraft(cleanDraft);
+      alert.success('Saved', isAndroid ? 'Floating assistant and home widget preferences updated.' : 'Reply training preferences updated.');
       onSave();
     } catch (e: any) {
       alert.error(
@@ -448,13 +613,22 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
               className="p-4"
             >
               <View className="flex-row items-center justify-between mb-3">
-                <Text
-                  style={{ color: widgetThemeStyle.accent }}
-                  className="text-[11px] font-extrabold tracking-wider uppercase"
-                  numberOfLines={1}
-                >
-                  {draft.widgetTitle || 'BIBLIO LIVE'}
-                </Text>
+                <View className="flex-1 pr-2">
+                  <Text
+                    style={{ color: widgetThemeStyle.accent }}
+                    className="text-[11px] font-extrabold tracking-wider uppercase"
+                    numberOfLines={1}
+                  >
+                    {draft.widgetTitle || 'BIBLIO LIVE'}
+                  </Text>
+                  <Text
+                    style={{ color: draft.widgetTheme === 'light' ? '#64748B' : '#94A3B8' }}
+                    className="text-[10px] mt-0.5"
+                    numberOfLines={1}
+                  >
+                    {widgetStatusSubtitle}
+                  </Text>
+                </View>
                 <View
                   style={{
                     width: 8,
@@ -491,6 +665,20 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
         </Animated.View>
       </View>
 
+      {!isAndroid && (
+        <View
+          style={{ backgroundColor: c.wellBg, borderColor: c.border, borderRadius: 16 }}
+          className="px-4 py-3 border"
+        >
+          <Text style={{ color: c.textPrimary }} className="text-xs font-bold">
+            Android only right now
+          </Text>
+          <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5 leading-relaxed">
+            Floating overlay and home screen widget controls are Android only right now. You can still customize Reply Training rules below.
+          </Text>
+        </View>
+      )}
+
       {/* ── 2. Primary Toggles (Calm iOS/M3 Grouped List — Hairline Dividers Only) ── */}
       <View
         style={{ backgroundColor: c.surface, borderColor: c.border, borderRadius: 22 }}
@@ -502,15 +690,20 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
               Display over other apps
             </Text>
             <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
-              {Platform.OS === 'android'
-                ? overlayPermGranted
-                  ? 'Active on WhatsApp & Instagram'
-                  : 'Tap to grant overlay access'
-                : 'Android APK feature'}
+              {!isAndroid
+                ? 'Android only right now'
+                : !nativeOverlayAvailable
+                ? 'Unavailable in this build'
+                : overlayEnabled
+                ? 'Active on WhatsApp & Instagram'
+                : overlayPermGranted
+                ? 'Ready · Toggle to start'
+                : 'Tap to grant overlay access'}
             </Text>
           </View>
           <Switch
-            value={overlayEnabled}
+            value={isAndroid ? overlayEnabled : false}
+            disabled={!isAndroid}
             onValueChange={handleToggleOverlay}
             trackColor={{ false: c.border, true: c.accent }}
             thumbColor="#FFFFFF"
@@ -525,14 +718,15 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
               Unread count badge
             </Text>
             <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
-              Show waiting buyer count on pill
+              {isAndroid ? 'Show waiting buyer count on pill' : 'Android only right now'}
             </Text>
           </View>
           <Switch
-            value={draft.showBadge}
+            value={isAndroid ? draft.showBadge : false}
+            disabled={!isAndroid}
             onValueChange={(v) => {
               safeHaptics.impact();
-              setDraft((p) => ({ ...p, showBadge: v }));
+              updateDraft((p) => ({ ...p, showBadge: v }));
             }}
             trackColor={{ false: c.border, true: c.accent }}
             thumbColor="#FFFFFF"
@@ -570,6 +764,12 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
 
         {openSection === 'appearance' && (
           <Animated.View entering={FadeInDown.duration(180)} className="px-4 pb-4 gap-4">
+            {!isAndroid ? (
+              <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed">
+                Android only right now. Floating overlay position, accent color, and quick tools are available on Android devices.
+              </Text>
+            ) : (
+              <>
             <View>
               <Text style={{ color: c.textTertiary }} className="text-[11px] font-bold uppercase tracking-wider mb-2">
                 Dock Side
@@ -582,7 +782,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                       key={opt.id}
                       onPress={() => {
                         safeHaptics.impact();
-                        setDraft((p) => ({ ...p, dockSide: opt.id }));
+                        updateDraft((p) => ({ ...p, dockSide: opt.id }));
                       }}
                       style={{
                         backgroundColor: active ? c.accent : c.surfaceAlt,
@@ -611,7 +811,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                       key={opt.id}
                       onPress={() => {
                         safeHaptics.impact();
-                        setDraft((p) => ({ ...p, overlayAccent: opt.id }));
+                        updateDraft((p) => ({ ...p, overlayAccent: opt.id }));
                       }}
                       style={{
                         backgroundColor: active ? `${opt.color}20` : c.surfaceAlt,
@@ -658,6 +858,8 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                 })}
               </View>
             </View>
+              </>
+            )}
           </Animated.View>
         )}
 
@@ -688,21 +890,30 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
 
         {openSection === 'training' && (
           <Animated.View entering={FadeInDown.duration(180)} className="px-4 pb-4 gap-3">
-            <TextInput
-              multiline
-              value={draft.customInstruction}
-              onChangeText={(v) => setDraft((p) => ({ ...p, customInstruction: v }))}
-              placeholder="Tell Biblio how to draft replies over WhatsApp or Instagram..."
-              placeholderTextColor={c.textTertiary}
-              style={{
-                backgroundColor: c.wellBg,
-                color: c.textPrimary,
-                borderRadius: 14,
-                minHeight: 88,
-                textAlignVertical: 'top',
-              }}
-              className="px-3.5 py-2.5 text-xs leading-relaxed"
-            />
+            <View>
+              <TextInput
+                multiline
+                maxLength={1200}
+                value={draft.customInstruction}
+                onChangeText={(v) => updateDraft((p) => ({ ...p, customInstruction: v.slice(0, 1200) }))}
+                placeholder="Tell Biblio how to draft replies over WhatsApp or Instagram..."
+                placeholderTextColor={c.textTertiary}
+                style={{
+                  backgroundColor: c.wellBg,
+                  color: c.textPrimary,
+                  borderRadius: 14,
+                  minHeight: 88,
+                  textAlignVertical: 'top',
+                }}
+                className="px-3.5 py-2.5 text-xs leading-relaxed"
+              />
+              <Text
+                style={{ color: draft.customInstruction.length >= 1150 ? c.review : c.textTertiary }}
+                className="text-[10px] text-right mt-1 font-medium"
+              >
+                {draft.customInstruction.length}/1200
+              </Text>
+            </View>
             <View className="flex-row flex-wrap gap-1.5">
               {TRAINING_CHIPS.map((chip) => (
                 <Pressable
@@ -747,13 +958,19 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
 
         {openSection === 'widget' && (
           <Animated.View entering={FadeInDown.duration(180)} className="px-4 pb-4 gap-4">
+            {!isAndroid ? (
+              <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed">
+                Android only right now. Home screen live widgets are available on Android devices.
+              </Text>
+            ) : (
+              <>
             <View>
               <Text style={{ color: c.textTertiary }} className="text-[11px] font-bold uppercase tracking-wider mb-1.5">
                 Header Label
               </Text>
               <TextInput
                 value={draft.widgetTitle}
-                onChangeText={(v) => setDraft((p) => ({ ...p, widgetTitle: v }))}
+                onChangeText={(v) => updateDraft((p) => ({ ...p, widgetTitle: v }))}
                 maxLength={28}
                 placeholder="BIBLIO LIVE"
                 placeholderTextColor={c.textTertiary}
@@ -774,7 +991,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                       key={t.id}
                       onPress={() => {
                         safeHaptics.impact();
-                        setDraft((p) => ({ ...p, widgetTheme: t.id }));
+                        updateDraft((p) => ({ ...p, widgetTheme: t.id }));
                       }}
                       style={{
                         backgroundColor: active ? c.accentSoft : c.surfaceAlt,
@@ -830,7 +1047,7 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
                       key={opt.id}
                       onPress={() => {
                         safeHaptics.impact();
-                        setDraft((p) => ({ ...p, widgetTapAction: opt.id }));
+                        updateDraft((p) => ({ ...p, widgetTapAction: opt.id }));
                       }}
                       style={{
                         backgroundColor: active ? c.accent : c.surfaceAlt,
@@ -847,17 +1064,17 @@ export function OutsideAppStudioPanel({ onSave }: { onSave: () => void }) {
               </View>
             </View>
 
-            {Platform.OS === 'android' && (
-              <SpringPressable
-                onPress={handlePinWidget}
-                style={{ backgroundColor: c.surfaceAlt, borderRadius: 14 }}
-                className="py-3 flex-row items-center justify-center gap-2"
-              >
-                <ExternalLink size={14} color={c.accent} />
-                <Text style={{ color: c.textPrimary }} className="text-xs font-bold">
-                  Place Widget on Home Screen
-                </Text>
-              </SpringPressable>
+            <SpringPressable
+              onPress={handlePinWidget}
+              style={{ backgroundColor: c.surfaceAlt, borderRadius: 14 }}
+              className="py-3 flex-row items-center justify-center gap-2"
+            >
+              <ExternalLink size={14} color={c.accent} />
+              <Text style={{ color: c.textPrimary }} className="text-xs font-bold">
+                Place Widget on Home Screen
+              </Text>
+            </SpringPressable>
+              </>
             )}
           </Animated.View>
         )}

@@ -55,12 +55,13 @@ function getBiblioModelChain(): Array<{ model: LanguageModel; label: string }> {
       }
     }
   }
-  if (isProviderAvailable("anthropic")) {
+  if (isProviderAvailable("google")) {
+    specs.push({ provider: "google", modelId: "gemini-3.5-flash-lite" });
+    specs.push({ provider: "google", modelId: "gemini-3.8-flash" });
+  }
+  if (isProviderAvailable("anthropic") && process.env.ANTHROPIC_API_KEY?.startsWith("sk-ant-")) {
     specs.push({ provider: "anthropic", modelId: "claude-haiku-4-5-20251001" });
     specs.push({ provider: "anthropic", modelId: "claude-sonnet-4-5-20250929" });
-  }
-  if (isProviderAvailable("google")) {
-    specs.push({ provider: "google", modelId: "gemini-2.5-flash" });
   }
   return specs.map((spec) => ({
     model: resolveLanguageModel(spec),

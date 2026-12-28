@@ -54,9 +54,10 @@ export function getModelRegistry(): Record<ModelRole, ModelSpec> {
     { provider: 'groq', modelId: 'llama-3.3-70b-versatile' },
   );
 
-  const fallbackDefault: ModelSpec = process.env.ANTHROPIC_API_KEY
+  const hasValidAnthropicKey = Boolean(process.env.ANTHROPIC_API_KEY?.startsWith('sk-ant-'));
+  const fallbackDefault: ModelSpec = hasValidAnthropicKey
     ? { provider: 'anthropic', modelId: 'claude-sonnet-4-5-20250929' }
-    : { provider: 'google', modelId: 'gemini-2.5-flash' };
+    : { provider: 'google', modelId: 'gemini-3.5-flash-lite' };
 
   const supervisorFallback = parseModelEnv(
     process.env.AI_FALLBACK_MODEL,
@@ -78,9 +79,9 @@ export function getModelRegistry(): Record<ModelRole, ModelSpec> {
     negotiator: parseModelEnv(process.env.AI_NEGOTIATOR_MODEL, supervisorPrimary),
     vision: parseModelEnv(
       process.env.AI_VISION_MODEL || process.env.GEMINI_VISION_MODEL,
-      !(process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY) && process.env.ANTHROPIC_API_KEY
+      !(process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY) && hasValidAnthropicKey
         ? { provider: 'anthropic', modelId: 'claude-sonnet-4-5-20250929' }
-        : { provider: 'google', modelId: process.env.GEMINI_MODEL || 'gemini-2.5-flash' },
+        : { provider: 'google', modelId: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite' },
     ),
   };
 }
@@ -114,7 +115,7 @@ export function isProviderAvailable(provider: ModelProviderName): boolean {
     case 'groq':
       return Boolean(process.env.GROQ_API_KEY);
     case 'anthropic':
-      return Boolean(process.env.ANTHROPIC_API_KEY);
+      return Boolean(process.env.ANTHROPIC_API_KEY?.startsWith('sk-ant-'));
     case 'google':
       return Boolean(process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY);
   }
@@ -133,6 +134,9 @@ export function estimateModelCostUsd(
     'groq:openai/gpt-oss-20b': { inUsd: 0.17, outUsd: 0.36 },
     'anthropic:claude-sonnet-4-5-20250929': { inUsd: 3.0, outUsd: 15.0 },
     'anthropic:claude-haiku-4-5-20251001': { inUsd: 1.0, outUsd: 5.0 },
+    'google:gemini-3.5-flash-lite': { inUsd: 0.30, outUsd: 2.50 },
+    'google:gemini-3.8-flash': { inUsd: 1.50, outUsd: 7.50 },
+    'google:gemini-3.5-flash': { inUsd: 0.50, outUsd: 3.00 },
     'google:gemini-2.5-flash': { inUsd: 0.15, outUsd: 0.6 },
   };
   const rate = ratesPer1M[fullModelId] ?? { inUsd: 0.59, outUsd: 0.79 };

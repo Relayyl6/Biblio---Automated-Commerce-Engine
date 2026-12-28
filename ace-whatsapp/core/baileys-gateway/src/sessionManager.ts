@@ -113,23 +113,8 @@ function startSessionHeartbeat(vendorId: string, merchantId?: string) {
       return;
     }
 
-    const leaseKey = `lease:wa_session:${vendorId}`;
-    const hbKey = `heartbeat:wa_session:${vendorId}`;
-    const payload = JSON.stringify({
-      workerId: WORKER_ID,
-      vendorId,
-      merchantId: merchantId || null,
-      state: sessions.has(vendorId) ? "connected" : "reconnecting",
-      ts: Date.now(),
-    });
-    if (!isRedisQuotaExceeded()) {
-      await redis.set(leaseKey, WORKER_ID, "EX", SESSION_LEASE_TTL_SEC).catch(err =>
-        logger.warn({ err, vendorId }, "[SessionManager] Heartbeat lease Redis write failed")
-      );
-      await redis.set(hbKey, payload, "EX", HEARTBEAT_TTL_SEC).catch(err =>
-        logger.warn({ err, vendorId }, "[SessionManager] Heartbeat Redis write failed")
-      );
-    }
+    // Durable Postgres lease & heartbeat update only (skips 2 redundant Redis SETs/20s
+    // that otherwise consume 259,200 Upstash commands/mo per idle WA vendor).
     await sql`
       UPDATE whatsapp_sessions
       SET state = ${sessions.has(vendorId) ? "connected" : "reconnecting"}, owner_worker_id = ${WORKER_ID},

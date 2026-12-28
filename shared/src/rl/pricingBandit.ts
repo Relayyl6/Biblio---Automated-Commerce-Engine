@@ -106,14 +106,17 @@ function identityMatrix(size: number): number[][] {
   );
 }
 
+const ARM_CACHE_TTL_MS = 10 * 60 * 1000; // Refresh persisted bandit weights from Redis at most once per 10m
+
 export class PricingBanditEngine {
   private static instance: PricingBanditEngine;
   private alpha: number = 0.4; // Exploration parameter
   private memoryA: Map<number, number[][]> = new Map();
   private memoryB: Map<number, number[]> = new Map();
+  private armLoadedAt: Map<number, number> = new Map();
 
   private constructor() {
-    // Initialize in-memory matrices
+    // Initialize in-memory matrices as fallback defaults (hydrated lazily from Redis once per TTL)
     for (const arm of BANDIT_ARMS) {
       this.memoryA.set(arm, identityMatrix(VECTOR_DIMENSION));
       this.memoryB.set(arm, new Array(VECTOR_DIMENSION).fill(0.0));
@@ -160,15 +163,23 @@ export class PricingBanditEngine {
   }
 
   /**
-   * Load state for a specific arm from Redis with fast in-memory fallback.
+   * Load state for a specific arm from in-memory cache first, hitting Redis only on miss or TTL expiry.
    */
   private async loadArmState(arm: BanditArm): Promise<{ A: number[][]; b: number[] }> {
+    const loadedAt = this.armLoadedAt.get(arm) ?? 0;
+    const memA = this.memoryA.get(arm);
+    const memB = this.memoryB.get(arm);
+    if (memA && memB && loadedAt > 0 && Date.now() - loadedAt < ARM_CACHE_TTL_MS) {
+      return { A: memA, b: memB };
+    }
+
     const armKey = Math.round(arm * 100);
     const keyA = `bandit:pricing:arm:${armKey}:A`;
     const keyB = `bandit:pricing:arm:${armKey}:b`;
 
     try {
-      const [rawA, rawB] = await Promise.all([redis.get(keyA), redis.get(keyB)]);
+      const [rawA, rawB] = await redis.mget(keyA, keyB);
+      this.armLoadedAt.set(arm, Date.now());
       if (rawA && rawB) {
         const A = JSON.parse(rawA);
         const b = JSON.parse(rawB);
@@ -177,13 +188,53 @@ export class PricingBanditEngine {
         return { A, b };
       }
     } catch (err) {
+      this.armLoadedAt.set(arm, Date.now());
       logger.warn(`[Bandit] Redis state load failed for arm ${arm}, using memory:`, err);
     }
 
     return {
-      A: this.memoryA.get(arm) || identityMatrix(VECTOR_DIMENSION),
-      b: this.memoryB.get(arm) || new Array(VECTOR_DIMENSION).fill(0.0),
+      A: memA || identityMatrix(VECTOR_DIMENSION),
+      b: memB || new Array(VECTOR_DIMENSION).fill(0.0),
     };
+  }
+
+  /**
+   * Batch-hydrate any stale/uncached eligible arms in a single Redis MGET.
+   */
+  private async hydrateArms(arms: BanditArm[]): Promise<void> {
+    const now = Date.now();
+    const missing = arms.filter((arm) => {
+      const loadedAt = this.armLoadedAt.get(arm) ?? 0;
+      return !(this.memoryA.has(arm) && this.memoryB.has(arm) && loadedAt > 0 && now - loadedAt < ARM_CACHE_TTL_MS);
+    });
+    if (missing.length === 0) return;
+
+    const keys: string[] = [];
+    for (const arm of missing) {
+      const armKey = Math.round(arm * 100);
+      keys.push(`bandit:pricing:arm:${armKey}:A`, `bandit:pricing:arm:${armKey}:b`);
+    }
+
+    try {
+      const values = await redis.mget(...keys);
+      const hydratedAt = Date.now();
+      for (let i = 0; i < missing.length; i++) {
+        const arm = missing[i];
+        const rawA = values[i * 2];
+        const rawB = values[i * 2 + 1];
+        this.armLoadedAt.set(arm, hydratedAt);
+        if (rawA && rawB) {
+          this.memoryA.set(arm, JSON.parse(rawA));
+          this.memoryB.set(arm, JSON.parse(rawB));
+        }
+      }
+    } catch (err) {
+      const hydratedAt = Date.now();
+      for (const arm of missing) {
+        this.armLoadedAt.set(arm, hydratedAt);
+      }
+      logger.warn(`[Bandit] Redis batch state load failed, using memory:`, err);
+    }
   }
 
   /**
@@ -208,7 +259,8 @@ export class PricingBanditEngine {
     let bestArm: BanditArm = activeEligible[0];
     let highestScore = -Infinity;
 
-    // 2. Compute LinUCB score for each eligible arm
+    // 2. Batch-hydrate any uncached arms in one MGET, then compute LinUCB score
+    await this.hydrateArms(activeEligible);
     for (const arm of activeEligible) {
       const { A, b } = await this.loadArmState(arm);
       const AInv = invertMatrix(A);
@@ -263,6 +315,7 @@ export class PricingBanditEngine {
 
     this.memoryA.set(arm, A);
     this.memoryB.set(arm, b);
+    this.armLoadedAt.set(arm, Date.now());
 
     try {
       await Promise.all([

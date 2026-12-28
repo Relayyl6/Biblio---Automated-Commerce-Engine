@@ -92,15 +92,18 @@ const groqTools: Groq.Chat.ChatCompletionTool[] = toolDefinitions.map((t) => ({
 
 export async function runNegotiatorTurn(turn: ConversationTurn): Promise<void> {
   // Align gate with comms-router/src/debounce.ts: killswitches always block; cover_me overrides presence locks.
+  // Batch all 6 Redis reads into a single MGET (1 Upstash command instead of 6).
   const [globalKillswitch, chatKillswitch, coverMe, isHumanOverride, chatPresence, globalVendorPresence] =
-    await Promise.all([
-      redis.get(`killswitch:global:${turn.merchantId}`).catch(() => null),
-      redis.get(`killswitch:chat:${turn.merchantId}:${turn.customerId}`).catch(() => null),
-      redis.get(`vendor:cover_me:${turn.merchantId}`).catch(() => null),
-      redis.get(`human_override:${turn.merchantId}:${turn.customerId}`).catch(() => null),
-      redis.get(`presence:vendor:${turn.merchantId}:chat:${turn.customerId}`).catch(() => null),
-      redis.get(`presence:vendor:${turn.merchantId}:global`).catch(() => null),
-    ]);
+    await redis
+      .mget(
+        `killswitch:global:${turn.merchantId}`,
+        `killswitch:chat:${turn.merchantId}:${turn.customerId}`,
+        `vendor:cover_me:${turn.merchantId}`,
+        `human_override:${turn.merchantId}:${turn.customerId}`,
+        `presence:vendor:${turn.merchantId}:chat:${turn.customerId}`,
+        `presence:vendor:${turn.merchantId}:global`,
+      )
+      .catch(() => [null, null, null, null, null, null]);
 
   if (globalKillswitch || chatKillswitch) {
     logger.info(`[negotiator] Killswitch active (${globalKillswitch ? "global" : "chat"}) for merchant ${turn.merchantId} / customer ${turn.customerId} — suppressing autonomous AI turn`);
@@ -243,9 +246,57 @@ function scanInboundTurnForInjection(messages: ConversationTurn["messages"]): { 
   return null;
 }
 
+function extractGeminiText(data: any): string {
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .filter((p: any) => typeof p?.text === "string" && !p?.thought)
+    .map((p: any) => p.text)
+    .join("")
+    .trim();
+}
+
 async function describeImageWithAnthropic(mimeType: string, base64: string): Promise<string | null> {
+  const promptText =
+    "Briefly describe what the customer sent in this image for a retail sales assistant (product details, color, size, or if it looks like a payment receipt, summarize amount/bank/reference).";
+
+  // 1. Primary live vision provider: Gemini 3.5 Flash-Lite
+  const geminiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY;
+  if (geminiKey) {
+    try {
+      const geminiModel = process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite";
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-goog-api-key": geminiKey },
+          signal: AbortSignal.timeout(15_000),
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { inlineData: { mimeType: mimeType || "image/jpeg", data: base64 } },
+                  { text: promptText },
+                ],
+              },
+            ],
+            generationConfig: { maxOutputTokens: 250, temperature: 0.2 },
+          }),
+        },
+      );
+      if (res.ok) {
+        const text = extractGeminiText(await res.json());
+        if (text) return text;
+      }
+    } catch {
+      // Fall through to Anthropic if available
+    }
+  }
+
+  // 2. Fallback: Anthropic only when a valid sk-ant- key is configured
   const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return null;
+  if (!apiKey?.startsWith("sk-ant-")) return null;
   try {
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
@@ -263,7 +314,7 @@ async function describeImageWithAnthropic(mimeType: string, base64: string): Pro
             role: "user",
             content: [
               { type: "image", source: { type: "base64", media_type: mimeType || "image/jpeg", data: base64 } },
-              { type: "text", text: "Briefly describe what the customer sent in this image for a retail sales assistant (product details, color, size, or if it looks like a payment receipt, summarize amount/bank/reference)." },
+              { type: "text", text: promptText },
             ],
           },
         ],
@@ -279,8 +330,36 @@ async function describeImageWithAnthropic(mimeType: string, base64: string): Pro
 }
 
 async function fallbackReplyWithAnthropic(systemPrompt: string, userText: string): Promise<string | null> {
+  // 1. Primary live fallback provider: Gemini 3.5 Flash-Lite
+  const geminiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GEMINI_API_KEY;
+  if (geminiKey) {
+    try {
+      const geminiModel = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-goog-api-key": geminiKey },
+          signal: AbortSignal.timeout(15_000),
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: "user", parts: [{ text: userText || "Customer sent a message." }] }],
+            generationConfig: { maxOutputTokens: 600, temperature: 0.3 },
+          }),
+        },
+      );
+      if (res.ok) {
+        const text = extractGeminiText(await res.json());
+        if (text) return text;
+      }
+    } catch {
+      // Fall through to Anthropic if available
+    }
+  }
+
+  // 2. Secondary fallback: Anthropic only when a valid sk-ant- key is configured
   const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return null;
+  if (!apiKey?.startsWith("sk-ant-")) return null;
   try {
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",

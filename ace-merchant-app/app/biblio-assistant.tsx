@@ -707,7 +707,7 @@ export default function BiblioAssistantScreen() {
       } catch {
         // Non-fatal progress polling error
       }
-    }, 320);
+    }, 1200);
     activePollIntervalRef.current = pollInterval;
 
     let didReceiveReply = false;

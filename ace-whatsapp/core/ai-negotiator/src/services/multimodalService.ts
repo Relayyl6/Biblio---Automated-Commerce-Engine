@@ -32,8 +32,9 @@ export interface MultimodalAudioResult {
 function getGeminiModelCascade(): string[] {
   const preferredModel = process.env.GEMINI_MODEL;
   const defaultCascade = [
-    "gemini-2.5-flash",
-    "gemini-1.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
   ];
 
   if (preferredModel && !defaultCascade.includes(preferredModel)) {
@@ -51,7 +52,7 @@ async function analyzeImageWithAnthropic(
   prompt: string,
 ): Promise<string | null> {
   const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return null;
+  if (!apiKey?.startsWith("sk-ant-")) return null;
   const startedAt = Date.now();
   const safeMediaType =
     mimeType === "image/png" || mimeType === "image/gif" || mimeType === "image/webp"
@@ -541,8 +542,8 @@ export async function processImageMultimodal(
     }
   }
 
-  // Anthropic Claude vision fallback when GEMINI_API_KEY is missing or Gemini fails
-  if (process.env.ANTHROPIC_API_KEY) {
+  // Anthropic Claude vision fallback only when a valid sk-ant- key is configured
+  if (process.env.ANTHROPIC_API_KEY?.startsWith("sk-ant-")) {
     try {
       logger.info(`[MultimodalService] Analyzing ${attachmentType} image via Anthropic ${ANTHROPIC_VISION_MODEL}...`);
       const analysis = await analyzeImageWithAnthropic(merchantId, cleanBase64, mimeType, userPrompt);

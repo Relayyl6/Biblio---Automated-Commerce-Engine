@@ -24,7 +24,7 @@ import {
 export function FloatingBibloBubble() {
   const merchantId = useAuthStore((s) => s.merchantId);
   const token = useAuthStore((s) => s.token);
-  const [liveApiUrl, setLiveApiUrl] = useState<string>(() => getActiveApiUrl());
+  const [liveApiUrl, setLiveApiUrl] = useState<string | null>(null);
   const { data: merchantConfig } = useMerchantConfig();
   const { data: widgetSummary } = useWidgetSummary();
 
@@ -32,9 +32,18 @@ export function FloatingBibloBubble() {
     let mounted = true;
     hydrateCustomApiUrl()
       .then((resolved) => {
-        if (mounted && resolved) setLiveApiUrl(resolved);
+        if (mounted) {
+          setLiveApiUrl(resolved || getActiveApiUrl());
+        }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (__DEV__) {
+          console.warn('[FloatingBibloBubble] hydrateCustomApiUrl failed:', err);
+        }
+        if (mounted) {
+          setLiveApiUrl(getActiveApiUrl());
+        }
+      });
     const unsub = subscribeApiUrl((nextUrl) => {
       if (mounted && nextUrl) setLiveApiUrl(nextUrl);
     });
@@ -42,13 +51,23 @@ export function FloatingBibloBubble() {
       if (state === 'active' && merchantId) {
         hydrateCustomApiUrl()
           .then((resolved) => {
+            const url = resolved || getActiveApiUrl();
+            if (mounted && url) setLiveApiUrl(url);
             syncAndroidOverlayContext({
-              apiUrl: resolved || getActiveApiUrl(),
+              apiUrl: url,
               merchantId,
               authToken: token,
-            }).catch(() => {});
+            }).catch((err) => {
+              if (__DEV__) {
+                console.warn('[FloatingBibloBubble] syncAndroidOverlayContext (active) failed:', err);
+              }
+            });
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (__DEV__) {
+              console.warn('[FloatingBibloBubble] hydrateCustomApiUrl (active) failed:', err);
+            }
+          });
       }
     });
     return () => {
@@ -59,12 +78,16 @@ export function FloatingBibloBubble() {
   }, [merchantId, token]);
 
   useEffect(() => {
-    if (!merchantId) return;
+    if (!merchantId || !liveApiUrl) return;
     syncAndroidOverlayContext({
-      apiUrl: liveApiUrl || getActiveApiUrl(),
+      apiUrl: liveApiUrl,
       merchantId,
       authToken: token,
-    }).catch(() => {});
+    }).catch((err) => {
+      if (__DEV__) {
+        console.warn('[FloatingBibloBubble] syncAndroidOverlayContext failed:', err);
+      }
+    });
   }, [merchantId, token, liveApiUrl]);
 
   useEffect(() => {
@@ -73,7 +96,11 @@ export function FloatingBibloBubble() {
     syncOutsideAppAppearance({
       ...outsideConfig,
       overlayEnabled: Boolean(merchantConfig.floating_assistant_enabled),
-    }).catch(() => {});
+    }).catch((err) => {
+      if (__DEV__) {
+        console.warn('[FloatingBibloBubble] syncOutsideAppAppearance failed:', err);
+      }
+    });
   }, [merchantConfig?.settings_preferences, merchantConfig?.floating_assistant_enabled]);
 
   useEffect(() => {
@@ -85,7 +112,11 @@ export function FloatingBibloBubble() {
       todayRevenueNgn: widgetSummary.todayRevenueNgn ?? 0,
       storeName: widgetSummary.storeName || merchantConfig?.name || 'Biblio',
       channelHealthy: Boolean(widgetSummary.channelHealthy),
-    }).catch(() => {});
+    }).catch((err) => {
+      if (__DEV__) {
+        console.warn('[FloatingBibloBubble] syncNativeWidgetSnapshot failed:', err);
+      }
+    });
   }, [
     widgetSummary?.unansweredCustomersCount,
     widgetSummary?.lowStockCount,

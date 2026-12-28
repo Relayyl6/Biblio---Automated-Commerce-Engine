@@ -4,7 +4,11 @@ import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 
-import { stopAndroidFloatingOverlay, syncAndroidOverlayContext } from '../utils/nativeOverlayBridge';
+import {
+  clearAndroidWidgetData,
+  stopAndroidFloatingOverlay,
+  syncAndroidOverlayContext,
+} from '../utils/nativeOverlayBridge';
 
 // Store auth credentials in OS-encrypted SecureStore on iOS/Android (never plaintext AsyncStorage)
 const secureAuthStorage: StateStorage = {
@@ -91,6 +95,7 @@ export const useAuthStore = create<AuthState>()(
         } catch {}
         syncAndroidOverlayContext({ apiUrl: '', merchantId: '', authToken: '' }).catch(() => {});
         stopAndroidFloatingOverlay().catch(() => {});
+        clearAndroidWidgetData().catch(() => {});
         AsyncStorage.multiRemove(SENSITIVE_ASYNC_KEYS).catch(() => {});
       },
       setHasHydrated: (state) => set({ _hasHydrated: state }),

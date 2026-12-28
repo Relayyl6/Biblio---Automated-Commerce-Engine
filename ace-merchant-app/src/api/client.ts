@@ -57,6 +57,10 @@ export function getActiveApiUrl(): string {
   return API_URL;
 }
 
+export function getApiBaseUrl(): string {
+  return getActiveApiUrl() || DEFAULT_API_URL;
+}
+
 export function subscribeApiUrl(listener: (url: string) => void): () => void {
   apiUrlListeners.add(listener);
   return () => {
@@ -275,7 +279,6 @@ export const useUpdateMerchantConfig = () => {
       return res.data;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
       queryClient.invalidateQueries({ queryKey: ['merchantConfig', merchantId] });
       queryClient.invalidateQueries({ queryKey: ['widgetSummary', merchantId] });
     },
@@ -1137,7 +1140,7 @@ export const useVendorPresenceStatus = () => {
       return res.data;
     },
     enabled: !!merchantId,
-    refetchInterval: 5000,
+    refetchInterval: 20_000,
     refetchIntervalInBackground: false,
   });
 };
@@ -2330,7 +2333,8 @@ export function parseOutsideAppConfig(settingsPreferences: any): OutsideAppConfi
     overlayAccent,
     showBadge: raw.showBadge !== false,
     quickActions: validActions.length > 0 ? validActions : DEFAULT_OUTSIDE_APP_CONFIG.quickActions,
-    customInstruction: typeof raw.customInstruction === 'string' ? raw.customInstruction : '',
+    customInstruction:
+      typeof raw.customInstruction === 'string' ? raw.customInstruction.slice(0, 1200) : '',
     widgetTheme,
     widgetTitle:
       typeof raw.widgetTitle === 'string' && raw.widgetTitle.trim()
@@ -2359,18 +2363,26 @@ export const useWidgetSummary = () => {
       return res.data;
     },
     enabled: Boolean(merchantId),
+    staleTime: 60_000,
   });
 };
 
 export const useAssistantScreenDraft = () => {
   const merchantId = useAuthStore((state) => state.merchantId);
   return useMutation({
-    mutationFn: async (data: { pastedMessage: string; activeScreen?: string }) => {
+    mutationFn: async (data: {
+      pastedMessage?: string;
+      imageBase64?: string;
+      activeScreen?: string;
+    }) => {
       const res = await api.post(`/merchants/${merchantId}/assistant/screen-draft`, data);
       return res.data as {
         summary: string;
         drafts: { tone: 'friendly' | 'firm' | 'discount'; reply: string }[];
         ephemeralProcessed: boolean;
+        missingDataWarning?: string | null;
+        modelUsed?: string;
+        degraded?: boolean;
       };
     },
   });

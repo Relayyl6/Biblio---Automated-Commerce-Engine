@@ -54,6 +54,7 @@ import { useAuthStore } from '../src/store/authStore';
 import { useAlert } from '../src/store/alertStore';
 import {
   getActiveApiUrl,
+  getApiBaseUrl,
   hydrateCustomApiUrl,
   parseOutsideAppConfig,
   setCustomApiUrl,
@@ -74,6 +75,7 @@ import {
 import { StatusPill } from '../src/components/StatusPill';
 import { safeHaptics, sanitizeDisplayPhone } from '../src/utils/sanitizers';
 import {
+  checkAndroidOverlayPermission,
   getAndroidOverlayRunning,
   isNativeAndroidOverlayAvailable,
   pinAndroidHomeWidget,
@@ -124,8 +126,13 @@ export default function SettingsScreen() {
   const [dataConsent, setDataConsent] = useState(true);
   const [maxAutoValue, setMaxAutoValue] = useState('50000');
   const [maxDiscount, setMaxDiscount] = useState('8');
+  const isAndroid = Platform.OS === 'android';
+  const nativeOverlayAvailable = isAndroid && isNativeAndroidOverlayAvailable();
+
   const [customServerUrl, setCustomServerUrl] = useState(() => getActiveApiUrl());
-  const [overAppsOverlayOn, setOverAppsOverlayOn] = useState(false);
+  const [overlayRunning, setOverlayRunning] = useState(false);
+  const [overlayPermGranted, setOverlayPermGranted] = useState(false);
+  const [overlayPrefEnabled, setOverlayPrefEnabled] = useState(false);
   const [awaitingOverlayPerm, setAwaitingOverlayPerm] = useState(false);
   const [savingNotice, setSavingNotice] = useState<string | null>(null);
 
@@ -138,35 +145,69 @@ export default function SettingsScreen() {
   }, []);
 
   useEffect(() => {
-    if (Platform.OS === 'android' && isNativeAndroidOverlayAvailable()) {
-      getAndroidOverlayRunning()
-        .then((running) => setOverAppsOverlayOn(running))
-        .catch(() => {});
-    }
-  }, []);
+    if (!nativeOverlayAvailable) return;
+    checkAndroidOverlayPermission()
+      .then((res) => setOverlayPermGranted(Boolean(res.granted)))
+      .catch(() => {});
+    getAndroidOverlayRunning()
+      .then((running) => setOverlayRunning(Boolean(running)))
+      .catch(() => {});
+  }, [nativeOverlayAvailable]);
 
   useEffect(() => {
-    if (!awaitingOverlayPerm || Platform.OS !== 'android') return;
+    if (!nativeOverlayAvailable) return;
     const sub = AppState.addEventListener('change', async (nextState) => {
-      if (nextState === 'active') {
+      if (nextState !== 'active') return;
+      const perm = await checkAndroidOverlayPermission().catch(() => ({
+        available: true,
+        granted: false,
+      }));
+      setOverlayPermGranted(Boolean(perm.granted));
+
+      if (awaitingOverlayPerm && perm.granted) {
         const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
-        const res = await startAndroidFloatingOverlay(0, config?.name || 'Biblio', {
-          apiUrl: activeUrl,
-          merchantId,
-          authToken: token,
-        }).catch(() => ({
+        const res = await startAndroidFloatingOverlay(
+          widgetSummary?.unansweredCustomersCount ?? 0,
+          config?.name || 'Biblio',
+          {
+            apiUrl: activeUrl,
+            merchantId,
+            authToken: token,
+          },
+        ).catch(() => ({
           started: false,
-          needsPermission: true,
+          needsPermission: false,
+          unavailable: false,
         }));
-        if (res.started) {
-          setOverAppsOverlayOn(true);
+        if (res.started === true) {
+          setOverlayRunning(true);
+          setOverlayPermGranted(true);
+          setOverlayPrefEnabled(true);
           setAwaitingOverlayPerm(false);
           void persistSetting({ floatingAssistantEnabled: true }, 'Overlay active over other apps');
+          return;
         }
+        setOverlayRunning(false);
+        setAwaitingOverlayPerm(false);
+        alert.info(
+          'Could Not Start Overlay',
+          'Overlay permission is granted, but Android could not start the floating service. Check battery optimization settings and try again.',
+        );
+        return;
       }
+
+      const running = await getAndroidOverlayRunning().catch(() => false);
+      setOverlayRunning(Boolean(running));
     });
     return () => sub.remove();
-  }, [awaitingOverlayPerm, config?.name, merchantId, token]);
+  }, [
+    nativeOverlayAvailable,
+    awaitingOverlayPerm,
+    config?.name,
+    merchantId,
+    token,
+    widgetSummary?.unansweredCustomersCount,
+  ]);
 
   useEffect(() => {
     if (!config) return;
@@ -193,12 +234,16 @@ export default function SettingsScreen() {
       setDataConsent(config.ai_research_consent);
     }
     if (config.floating_assistant_enabled !== undefined) {
-      if (Platform.OS === 'android' && isNativeAndroidOverlayAvailable()) {
+      setOverlayPrefEnabled(Boolean(config.floating_assistant_enabled));
+      if (nativeOverlayAvailable) {
+        checkAndroidOverlayPermission()
+          .then((res) => setOverlayPermGranted(Boolean(res.granted)))
+          .catch(() => {});
         getAndroidOverlayRunning()
-          .then((running) => setOverAppsOverlayOn(running || Boolean(config.floating_assistant_enabled)))
-          .catch(() => setOverAppsOverlayOn(Boolean(config.floating_assistant_enabled)));
+          .then((running) => setOverlayRunning(Boolean(running)))
+          .catch(() => setOverlayRunning(false));
       } else {
-        setOverAppsOverlayOn(Boolean(config.floating_assistant_enabled));
+        setOverlayRunning(false);
       }
     }
   }, [config]);
@@ -253,51 +298,82 @@ export default function SettingsScreen() {
 
   const handleToggleOverApps = async (next: boolean) => {
     safeHaptics.impact();
-    const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
-    if (Platform.OS === 'android' && isNativeAndroidOverlayAvailable()) {
-      if (!next) {
-        await stopAndroidFloatingOverlay().catch(() => {});
-        setOverAppsOverlayOn(false);
-        setAwaitingOverlayPerm(false);
-        void persistSetting({ floatingAssistantEnabled: false }, 'Outside-app overlay turned off');
-        return;
-      }
-      const res = await startAndroidFloatingOverlay(widgetSummary?.unansweredCustomersCount ?? 0, config?.name || 'Biblio', {
-        apiUrl: activeUrl,
-        merchantId,
-        authToken: token,
-      }).catch(() => ({
-        started: false,
-        needsPermission: false,
-      }));
-      if (res.needsPermission) {
-        setAwaitingOverlayPerm(true);
-        alert.info(
-          'Allow Display Over Other Apps',
-          'Turn on "Allow display over other apps" for Biblio on the Android Settings page that just opened, then come back here.',
-        );
-        return;
-      } else if (res.started) {
-        setOverAppsOverlayOn(true);
-        void persistSetting({ floatingAssistantEnabled: true }, 'Overlay active over other apps');
-        return;
-      }
+    if (!isAndroid) {
+      setOverlayRunning(false);
+      alert.info('Android Only', 'Floating overlay over other apps is available on Android only right now.');
+      return;
     }
-    const prev = overAppsOverlayOn;
-    setOverAppsOverlayOn(next);
-    void persistSetting(
-      { floatingAssistantEnabled: next },
-      next ? 'Outside-app overlay enabled' : 'Outside-app overlay disabled',
-      () => setOverAppsOverlayOn(prev),
+    const activeUrl = await hydrateCustomApiUrl().catch(() => getActiveApiUrl());
+    if (!next) {
+      await stopAndroidFloatingOverlay().catch(() => {});
+      setOverlayRunning(false);
+      setOverlayPrefEnabled(false);
+      setAwaitingOverlayPerm(false);
+      void persistSetting({ floatingAssistantEnabled: false }, 'Outside-app overlay turned off');
+      return;
+    }
+    if (!nativeOverlayAvailable) {
+      setOverlayRunning(false);
+      alert.info(
+        'Overlay Unavailable',
+        'The native floating overlay module is not included in this build. Install the latest Biblio Android APK.',
+      );
+      return;
+    }
+    const res = await startAndroidFloatingOverlay(widgetSummary?.unansweredCustomersCount ?? 0, config?.name || 'Biblio', {
+      apiUrl: activeUrl,
+      merchantId,
+      authToken: token,
+    }).catch(() => ({
+      started: false,
+      needsPermission: false,
+      unavailable: false,
+    }));
+    if (res.unavailable) {
+      setOverlayRunning(false);
+      setAwaitingOverlayPerm(false);
+      alert.info(
+        'Overlay Unavailable',
+        'The native floating overlay module is unavailable in this build. Install the latest Biblio Android APK.',
+      );
+      return;
+    }
+    if (res.needsPermission) {
+      setOverlayRunning(false);
+      setOverlayPermGranted(false);
+      setAwaitingOverlayPerm(true);
+      alert.info(
+        'Allow Display Over Other Apps',
+        'Turn on "Allow display over other apps" for Biblio on the Android Settings page that just opened, then come back here.',
+      );
+      return;
+    }
+    if (res.started === true) {
+      setOverlayRunning(true);
+      setOverlayPermGranted(true);
+      setOverlayPrefEnabled(true);
+      setAwaitingOverlayPerm(false);
+      void persistSetting({ floatingAssistantEnabled: true }, 'Overlay active over other apps');
+      return;
+    }
+    setOverlayRunning(false);
+    setAwaitingOverlayPerm(false);
+    alert.info(
+      'Could Not Start Overlay',
+      'Android could not start the floating overlay service. Check overlay permission and battery optimization settings, then try again.',
     );
   };
 
   const handlePinWidget = async () => {
     safeHaptics.impact();
+    if (!isAndroid) {
+      alert.info('Android Only', 'Home screen widget controls are available on Android only right now.');
+      return;
+    }
     const outsideCfg = parseOutsideAppConfig(config?.settings_preferences);
     await syncOutsideAppAppearance({
       ...outsideCfg,
-      overlayEnabled: overAppsOverlayOn,
+      overlayEnabled: overlayRunning,
     }).catch(() => {});
     await syncNativeWidgetSnapshot({
       unansweredCount: widgetSummary?.unansweredCustomersCount ?? 0,
@@ -308,11 +384,17 @@ export default function SettingsScreen() {
       channelHealthy: Boolean(widgetSummary?.channelHealthy),
     }).catch(() => {});
     const res = await pinAndroidHomeWidget();
+    if (res.requested) {
+      alert.info(
+        'Widget Prompt Sent',
+        'Confirm the popup to place "Biblio Live Summary" on your Home Screen. If nothing appeared, long-press your Home Screen → Widgets → "Biblio Live Summary".',
+      );
+      return;
+    }
     alert.showConfirm({
-      title: res.requested ? 'Widget Prompt Sent' : 'Add Widget Manually',
-      message: res.requested
-        ? 'If no popup appeared (common on Xiaomi/Redmi/HyperOS), tap "App Permissions" → Other permissions → enable "Home screen shortcuts", or long-press your Home Screen → Widgets → "Biblio Live Summary".'
-        : 'Long-press an empty space on your phone Home Screen → tap Widgets → find "Biblio Live Summary" and drag it onto your desktop.',
+      title: 'Add Widget Manually',
+      message:
+        'Long-press an empty space on your phone Home Screen → tap Widgets → find "Biblio Live Summary" and drag it onto your desktop. On Xiaomi/Redmi/HyperOS, enable "Home screen shortcuts" under App Permissions.',
       confirmLabel: 'App Permissions',
       onConfirm: () => {
         Linking.openSettings().catch(() => {});
@@ -357,7 +439,23 @@ export default function SettingsScreen() {
     });
   };
 
-  const apiBase = getActiveApiUrl() || process.env.EXPO_PUBLIC_API_URL || 'http://127.0.0.1:3004';
+  const apiBase = getApiBaseUrl();
+  const overlayStatusLabel = !isAndroid
+    ? 'Android only right now'
+    : !nativeOverlayAvailable
+    ? 'Unavailable in this build'
+    : overlayRunning
+    ? 'Active'
+    : overlayPrefEnabled && !overlayPermGranted
+    ? 'Permission needed'
+    : overlayPrefEnabled
+    ? 'Enabled · Tap to start'
+    : 'Off';
+  const overlayStatusTone: 'settled' | 'review' | 'neutral' = overlayRunning
+    ? 'settled'
+    : isAndroid && overlayPrefEnabled
+    ? 'review'
+    : 'neutral';
   const savedBankAcc = String(
     config?.bank_details?.accountNumber || config?.bank_account_number || '',
   ).trim();
@@ -633,26 +731,32 @@ export default function SettingsScreen() {
           {/* ── 3. Outside-App & Desktop Widget ── */}
           <BentoSectionHeader title="Outside-App & Desktop Widget" icon={Layers} delay={75} />
           <Animated.View entering={FadeInDown.delay(85).springify()} className="gap-3.5">
-            <BentoCard accentTint={overAppsOverlayOn}>
+            <BentoCard accentTint={isAndroid && overlayRunning}>
               <View className="flex-row items-center justify-between gap-3">
                 <View className="flex-row items-center gap-3.5 flex-1 min-w-0">
                   <View
-                    style={{ backgroundColor: overAppsOverlayOn ? `${c.accent}28` : c.surfaceAlt }}
+                    style={{ backgroundColor: isAndroid && overlayRunning ? `${c.accent}28` : c.surfaceAlt }}
                     className="w-11 h-11 rounded-2xl items-center justify-center"
                   >
-                    <Sparkles size={21} color={overAppsOverlayOn ? c.accent : c.textTertiary} />
+                    <Sparkles size={21} color={isAndroid && overlayRunning ? c.accent : c.textTertiary} />
                   </View>
                   <View className="flex-1 min-w-0">
-                    <Text style={{ color: c.textPrimary }} className="font-bold text-base">
-                      Ask Biblio Over Other Apps
-                    </Text>
+                    <View className="flex-row items-center gap-2 flex-wrap">
+                      <Text style={{ color: c.textPrimary }} className="font-bold text-base">
+                        Ask Biblio Over Other Apps
+                      </Text>
+                      <StatusPill label={overlayStatusLabel} tone={overlayStatusTone} />
+                    </View>
                     <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed mt-0.5">
-                      Float a Gemini-style sparkle orb over WhatsApp, Instagram & Gmail to read screens and draft floor-safe replies without switching apps.
+                      {isAndroid
+                        ? 'Float a Gemini-style sparkle orb over WhatsApp, Instagram & Gmail to read screens and draft floor-safe replies without switching apps.'
+                        : 'Android only right now. Floating overlay and home widget controls are unavailable on iOS.'}
                     </Text>
                   </View>
                 </View>
                 <Switch
-                  value={overAppsOverlayOn}
+                  value={isAndroid ? overlayRunning : false}
+                  disabled={!isAndroid}
                   onValueChange={handleToggleOverApps}
                   trackColor={{ false: c.border, true: c.accent }}
                   thumbColor={c.surface}
@@ -664,12 +768,16 @@ export default function SettingsScreen() {
               <BentoNavTile
                 flex={1.15}
                 title="Overlay & Widget Studio"
-                subtitle={`Customize orb side, accent, reply training & widget (${widgetSummary?.lowStockCount ?? 0} low stock live).`}
+                subtitle={
+                  isAndroid
+                    ? `Customize orb side, accent, reply training & widget (${widgetSummary?.lowStockCount ?? 0} low stock live).`
+                    : 'Reply training rules (overlay & widget are Android only right now).'
+                }
                 icon={Sparkles}
                 badge="Studio"
                 onPress={() => openPanel('outside_app')}
               />
-              {Platform.OS === 'android' ? (
+              {isAndroid ? (
                 <BentoNavTile
                   flex={0.95}
                   title="Pin Desktop Widget"

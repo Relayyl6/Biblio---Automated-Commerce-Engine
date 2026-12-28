@@ -22,6 +22,7 @@ interface BibloOverlayNativeModule {
     storeName: string,
     channelHealthy: boolean,
   ): Promise<boolean>;
+  clearWidgetData?(): Promise<boolean>;
 }
 
 const nativeMod: BibloOverlayNativeModule | undefined =
@@ -145,4 +146,15 @@ export async function syncNativeWidgetSnapshot(params: {
     );
   }
   return syncNativeWidgetSummary(params);
+}
+
+export async function clearAndroidWidgetData(): Promise<void> {
+  if (!nativeMod || typeof nativeMod.clearWidgetData !== 'function') return;
+  try {
+    await nativeMod.clearWidgetData();
+  } catch (err) {
+    if (__DEV__) {
+      console.warn('[nativeOverlayBridge] clearWidgetData failed:', err);
+    }
+  }
 }
