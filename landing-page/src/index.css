@@ -161,6 +161,37 @@ body {
   animation: screenSwap 360ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes bentoOrbit {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(-360deg);
+  }
+}
+
+@keyframes bentoSheen {
+  0%, 100% {
+    transform: translate3d(-18%, -10%, 0) rotate(12deg);
+  }
+  50% {
+    transform: translate3d(18%, 12%, 0) rotate(12deg);
+  }
+}
+
+.animate-bento-orbit {
+  animation: bentoOrbit 26s linear infinite;
+  will-change: transform;
+}
+
+.animate-bento-orbit:hover {
+  animation-play-state: paused;
+}
+
+.animate-bento-sheen {
+  animation: bentoSheen 7s ease-in-out infinite;
+}
+
 /* Continuous Infinite Horizontal Marquee */
 @keyframes biblio-marquee {
   0% {

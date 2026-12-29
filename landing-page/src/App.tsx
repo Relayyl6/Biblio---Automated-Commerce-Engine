@@ -35,7 +35,7 @@ export const App: React.FC = () => {
         <PartnerTicker />
 
         {/* Core Autonomous Features Bento */}
-        <BentoFeatures />
+        <BentoFeatures onOpenWaitlist={() => handleOpenWaitlist()} />
 
         {/* Real Merchant Performance Metrics */}
         <MetricsSection />

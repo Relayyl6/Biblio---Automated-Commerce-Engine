@@ -282,8 +282,38 @@ export const WhatsAppSimulator: React.FC = () => {
     e.preventDefault();
     if (!inputMsg.trim()) return;
 
-    const userText = inputMsg;
+    const userText = inputMsg.trim();
     setInputMsg('');
+
+    // Live human veto command support
+    if (userText.toLowerCase() === '/pause') {
+      setAiPaused(true);
+      setMessages((prev) => [
+        ...prev,
+        { id: Date.now().toString(), sender: 'customer', text: '/pause', timestamp: 'Now' },
+        {
+          id: (Date.now() + 1).toString(),
+          sender: 'biblio',
+          text: 'Autopilot paused. You now have direct manual control of this chat. Type /resume anytime.',
+          timestamp: 'Now',
+        },
+      ]);
+      return;
+    }
+    if (userText.toLowerCase() === '/resume') {
+      setAiPaused(false);
+      setMessages((prev) => [
+        ...prev,
+        { id: Date.now().toString(), sender: 'customer', text: '/resume', timestamp: 'Now' },
+        {
+          id: (Date.now() + 1).toString(),
+          sender: 'biblio',
+          text: 'Autopilot resumed. Monitoring messages and floor margins live.',
+          timestamp: 'Now',
+        },
+      ]);
+      return;
+    }
 
     const newMsg: ChatMessage = {
       id: Date.now().toString(),
@@ -293,6 +323,7 @@ export const WhatsAppSimulator: React.FC = () => {
     };
 
     setMessages((prev) => [...prev, newMsg]);
+    if (aiPaused) return;
     setIsTyping(true);
 
     setTimeout(() => {
@@ -1141,87 +1172,156 @@ export const WhatsAppSimulator: React.FC = () => {
                 </div>
               </div>
 
-              {/* Exterior Telemetry: Sticky for its section on desktop (no transform on sticky wrapper itself) */}
-              <div className="lg:col-span-5 lg:sticky lg:top-32 lg:self-start space-y-4">
-                <Reveal direction="right" distance={36} delay={180} duration={750}>
-                <div className="rounded-3xl bg-[#0D0F14] border border-white/[0.08] p-6 sm:p-7 space-y-5 shadow-xl">
-                  <div className="flex items-center justify-between pb-3 border-b border-white/[0.06]">
-                    <span className="text-xs font-bold text-white uppercase tracking-wider font-mono">
-                      Telemetry: 1.84s Response
-                    </span>
-                    <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
-                      100% Autopilot
-                    </span>
-                  </div>
+              {/* Exterior Telemetry: Clean Light Theme, Scenario-Reactive & Sticky on Desktop */}
+              {(() => {
+                const telemetryByDialect = {
+                  pidgin: {
+                    latency: '1.84s',
+                    steps: [
+                      {
+                        num: '01',
+                        title: 'Floor Price Enforced',
+                        desc: 'Countered ₦37,000 with ₦38,500 + free brush to protect your margin.',
+                      },
+                      {
+                        num: '02',
+                        title: 'Paystack VAN Escrow',
+                        desc: '30-minute Wema Bank account locked to order. Zero fake alerts.',
+                      },
+                      {
+                        num: '03',
+                        title: 'Automated Kwik Dispatch',
+                        desc: 'Rider summoned automatically on bank webhook with pickup PIN.',
+                      },
+                    ],
+                  },
+                  lagos: {
+                    latency: '1.42s',
+                    steps: [
+                      {
+                        num: '01',
+                        title: 'Voice Note Transcribed',
+                        desc: 'Extracted 2× 30" bone straight bundles & Ikeja GRA address from audio.',
+                      },
+                      {
+                        num: '02',
+                        title: 'Titan Trust VAN Locked',
+                        desc: 'One-time ₦360,000 virtual account generated before dispatch.',
+                      },
+                      {
+                        num: '03',
+                        title: 'Same-Day Ikeja Rider',
+                        desc: 'Kwik bike placed on standby for instant handoff upon NIBSS credit.',
+                      },
+                    ],
+                  },
+                  formal: {
+                    latency: '0.96s',
+                    steps: [
+                      {
+                        num: '01',
+                        title: 'Wholesale Tier Quoted',
+                        desc: 'Applied 50-unit cotton polo rate (₦7,500/unit) instantly.',
+                      },
+                      {
+                        num: '02',
+                        title: 'Corporate Escrow Issued',
+                        desc: 'Generated dedicated ₦375,000 Wema Bank settlement account.',
+                      },
+                      {
+                        num: '03',
+                        title: 'Victoria Island Dispatch',
+                        desc: 'Booked Kwik #KW-902 (18m ETA) with live SMS tracking.',
+                      },
+                    ],
+                  },
+                }[selectedDialect];
 
-                  <div className="space-y-4 text-xs">
-                    {/* Step 1 */}
-                    <div className="flex items-start gap-3">
-                      <div className="w-6 h-6 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0 text-xs">
-                        1
-                      </div>
-                      <div>
-                        <div className="font-bold text-white text-sm">Floor Price Enforced</div>
-                        <div className="text-zinc-400 mt-0.5 leading-relaxed">
-                          Buyer offered ₦37,000. Biblio countered at ₦38,500 with a free shoe brush without losing margin.
+                return (
+                  <div className="lg:col-span-5 lg:sticky lg:top-28 lg:self-start space-y-3.5">
+                    <Reveal direction="right" distance={24} delay={120} duration={560}>
+                      <div className="rounded-3xl bg-white border border-ink-950/10 p-6 sm:p-7 shadow-elev-1">
+                        {/* Header Row */}
+                        <div className="flex items-center justify-between pb-4 mb-5 border-b border-ink-950/8">
+                          <span className="text-xs font-bold text-ink-950 uppercase tracking-[0.12em] font-mono">
+                            Telemetry • {telemetryByDialect.latency}
+                          </span>
+                          <span className="flex items-center gap-1.5 text-[11px] font-mono font-semibold text-settled-600">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                aiPaused ? 'bg-amber-500' : 'bg-settled-600 animate-pulse'
+                              }`}
+                            />
+                            {aiPaused ? 'Paused' : 'Autopilot Live'}
+                          </span>
+                        </div>
+
+                        {/* Clean Hairline-Divided Telemetry Steps */}
+                        <div className="divide-y divide-ink-950/[0.07]">
+                          {telemetryByDialect.steps.map((step) => (
+                            <div key={step.num} className="py-3.5 first:pt-0 last:pb-0 flex items-start gap-3.5">
+                              <span className="font-mono text-xs font-bold text-ember-600 pt-0.5 flex-shrink-0">
+                                {step.num}
+                              </span>
+                              <div>
+                                <div className="font-bold text-ink-950 text-sm leading-snug">
+                                  {step.title}
+                                </div>
+                                <div className="text-xs text-ink-700 mt-0.5 leading-relaxed">
+                                  {step.desc}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Desktop-Only 3D Dual-Screen Switch Button (hidden on mobile where Foldable isn't supported) */}
+                        <div className="hidden md:block pt-5 mt-5 border-t border-ink-950/8">
+                          <button
+                            type="button"
+                            onClick={() => setDeviceMode('foldable')}
+                            className="w-full py-2.5 px-4 rounded-xl bg-ink-950 hover:bg-ember-500 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-all duration-200 group active:scale-[0.98]"
+                          >
+                            <BookOpen className="w-3.5 h-3.5" />
+                            <span>Unfold 3D Dual-Screen</span>
+                            <span className="group-hover:translate-x-0.5 transition-transform">→</span>
+                          </button>
                         </div>
                       </div>
-                    </div>
+                    </Reveal>
 
-                    {/* Step 2 */}
-                    <div className="flex items-start gap-3">
-                      <div className="w-6 h-6 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0 text-xs">
-                        2
-                      </div>
-                      <div>
-                        <div className="font-bold text-white text-sm">Dynamic Paystack VAN Escrow</div>
-                        <div className="text-zinc-400 mt-0.5 leading-relaxed">
-                          Generates unique 30-minute Wema Bank account locked to order. Zero exposure to fake transfer alerts.
+                    {/* Interactive Human Veto Control Bar */}
+                    <Reveal direction="right" distance={20} delay={180} duration={540}>
+                      <div className="rounded-2xl bg-white border border-ink-950/10 px-4 py-3.5 flex items-center justify-between gap-3 text-xs shadow-elev-1">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <ShieldCheck
+                            className={`w-4 h-4 flex-shrink-0 ${
+                              aiPaused ? 'text-amber-600' : 'text-settled-600'
+                            }`}
+                          />
+                          <span className="text-ink-700 truncate">
+                            Human veto:{' '}
+                            <code className="font-mono font-bold text-ink-950">
+                              {aiPaused ? '/resume' : '/pause'}
+                            </code>
+                          </span>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => setAiPaused((prev) => !prev)}
+                          className={`px-3 py-1 rounded-lg font-mono text-[11px] font-bold transition-colors flex-shrink-0 ${
+                            aiPaused
+                              ? 'bg-ember-50 text-ember-600 hover:bg-ember-500 hover:text-white'
+                              : 'bg-paper-100 text-ink-950 hover:bg-ink-950 hover:text-white'
+                          }`}
+                        >
+                          {aiPaused ? 'Resume AI' : 'Pause AI'}
+                        </button>
                       </div>
-                    </div>
-
-                    {/* Step 3 */}
-                    <div className="flex items-start gap-3">
-                      <div className="w-6 h-6 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0 text-xs">
-                        3
-                      </div>
-                      <div>
-                        <div className="font-bold text-white text-sm">Automated Courier Dispatch</div>
-                        <div className="text-zinc-400 mt-0.5 leading-relaxed">
-                          On payment webhook, Kwik Bike is summoned automatically. Rider pickup code texted to both parties.
-                        </div>
-                      </div>
-                    </div>
+                    </Reveal>
                   </div>
-
-                  {/* Open Canvas Teaser */}
-                  <div className="pt-2 border-t border-white/[0.06]">
-                    <button
-                      onClick={() => setDeviceMode('foldable')}
-                      className="w-full py-2.5 px-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-emerald-400 text-xs font-semibold flex items-center justify-center gap-2 transition-all group"
-                    >
-                      <BookOpen className="w-3.5 h-3.5" />
-                      <span>Unfold into WhatsApp Dual-Screen</span>
-                      <span className="text-zinc-400 group-hover:translate-x-0.5 transition-transform">→</span>
-                    </button>
-                  </div>
-                </div>
-                </Reveal>
-
-                {/* Human Veto Guarantee Card */}
-                <Reveal direction="right" distance={30} delay={260} duration={700}>
-                <div className="rounded-2xl bg-[#0D0F14] border border-white/[0.08] p-4 flex items-center justify-between text-xs shadow-md">
-                  <div className="flex items-center gap-2.5">
-                    <ShieldCheck className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-                    <span className="text-zinc-300">
-                      Human Veto Always Active: type <code className="text-emerald-400 font-mono">/pause</code>
-                    </span>
-                  </div>
-                  <span className="text-[10px] text-zinc-500 font-mono">100% Control</span>
-                </div>
-                </Reveal>
-              </div>
+                );
+              })()}
 
             </div>
           ) : (
@@ -1281,16 +1381,11 @@ export const WhatsAppSimulator: React.FC = () => {
                 >
                   {/* Open-Book Bi-Fold Display Stage */}
                   <div
-                    className="flex flex-col md:flex-row rounded-[26px] sm:rounded-[34px] h-[660px] md:h-[620px] relative"
-                    style={{ transformStyle: 'preserve-3d' }}
+                    className="flex flex-col md:flex-row rounded-[24px] sm:rounded-[30px] h-[660px] md:h-[620px] relative overflow-hidden bg-black"
                   >
                     {/* ====== LEFT WING (38% WIDTH): ANGLED SLIGHTLY INWARD LIKE A REAL OPEN BOOK ====== */}
                     <div
-                      className="w-full md:w-[38%] flex flex-col h-[260px] md:h-full bg-[#111B21] rounded-t-[26px] md:rounded-tr-none md:rounded-l-[32px] overflow-hidden border-b md:border-b-0 border-white/10 flex-shrink-0 relative shadow-[inset_-14px_0_24px_rgba(0,0,0,0.45)]"
-                      style={{
-                        transform: 'rotateY(6deg)',
-                        transformOrigin: 'right center',
-                      }}
+                      className="w-full md:w-[38%] flex flex-col h-[260px] md:h-full bg-[#111B21] overflow-hidden border-b md:border-b-0 border-white/10 flex-shrink-0 relative shadow-[inset_-14px_0_24px_rgba(0,0,0,0.45)]"
                     >
                       {/* Subtle specular glass reflection across left display */}
                       <div
@@ -1320,7 +1415,6 @@ export const WhatsAppSimulator: React.FC = () => {
                           'linear-gradient(90deg, #090A0D 0%, #3a3e47 22%, #6c7280 48%, #262930 76%, #090A0D 100%)',
                         boxShadow:
                           'inset 0 2px 6px rgba(255,255,255,0.2), 0 0 22px rgba(0,0,0,0.7)',
-                        transform: 'translateZ(-4px)',
                       }}
                     >
                       <div className="w-2.5 h-6 rounded-full bg-gradient-to-b from-zinc-400 via-zinc-700 to-zinc-900 border border-white/15 shadow-inner" />
@@ -1330,11 +1424,7 @@ export const WhatsAppSimulator: React.FC = () => {
 
                     {/* ====== RIGHT WING (62% WIDTH): ANGLED GENTLY INWARD WITH REALISTIC FOLD CREASE ====== */}
                     <div
-                      className="flex-1 flex flex-col h-full bg-[#0B141A] rounded-b-[26px] md:rounded-bl-none md:rounded-r-[32px] overflow-hidden relative shadow-[inset_16px_0_28px_rgba(0,0,0,0.52)]"
-                      style={{
-                        transform: 'rotateY(-5deg)',
-                        transformOrigin: 'left center',
-                      }}
+                      className="flex-1 flex flex-col h-full bg-[#0B141A] overflow-hidden relative shadow-[inset_16px_0_28px_rgba(0,0,0,0.52)]"
                     >
                       {/* Subtle fold shadow & ambient glass sheen on right display */}
                       <div
