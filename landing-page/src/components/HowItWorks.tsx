@@ -5,79 +5,83 @@ import { Reveal } from './Reveal';
 export const HowItWorks: React.FC = () => {
   const steps = [
     {
-      step: '01',
+      num: '01',
       title: 'Link Your WhatsApp',
-      description: 'Scan the QR code to pair your store in 20 seconds. Zero code or technical setup.',
+      description:
+        'Scan the QR code to pair your store in 20 seconds. Zero code, zero laptop required, personal chats stay untouched.',
       icon: Smartphone,
-      points: ['Preserves personal family chats', 'Zero laptop required'],
+      detail: '20s QR pairing • Android & iOS',
     },
     {
-      step: '02',
+      num: '02',
       title: 'Set Your Floor Margins',
-      description: 'Tell Biblio the lowest price you will accept for each product. Your profit is locked.',
+      description:
+        'Set the lowest price you accept per item and your Lagos delivery zones. Biblio defends your margin on every haggle.',
       icon: Sliders,
-      points: ['Strict profit guardrails', 'Custom Lagos delivery fees'],
+      detail: 'Strict profit guardrails • Custom fees',
     },
     {
-      step: '03',
+      num: '03',
       title: 'Sell on Autopilot',
-      description: 'Biblio negotiates in Pidgin, verifies VAN escrow, and summons dispatch riders.',
+      description:
+        'Biblio negotiates in Pidgin, verifies Paystack VAN escrow, summons Kwik riders, and sweeps funds to your bank.',
       icon: Rocket,
-      points: ['Zero fake transfer alerts', 'Instant Providus bank sweeps'],
+      detail: 'Zero fake alerts • Instant sweeps',
     },
   ];
 
   return (
-    <section id="how-it-works" className="scroll-mt-24 py-16 sm:py-28 bg-paper-100/60 border-b border-ink-950/8 relative w-full max-w-[100vw] overflow-hidden">
-      <div className="max-w-6xl mx-auto px-4 sm:px-6">
-        <Reveal direction="up" distance={34} duration={700} className="text-center max-w-xl mx-auto mb-10 sm:mb-16">
-          <h2 className="text-3xl sm:text-4xl lg:text-5xl font-black tracking-tight text-ink-950 mb-3">
-            Get started in 3 simple steps
+    <section
+      id="how-it-works"
+      className="scroll-mt-24 py-16 sm:py-24 bg-paper-50 border-b border-ink-950/8 relative w-full max-w-[100vw] overflow-hidden"
+    >
+      <div className="max-w-6xl mx-auto px-5 sm:px-6">
+        <Reveal direction="up" distance={22} duration={540} className="max-w-xl mb-10 sm:mb-16">
+          <h2 className="text-3xl sm:text-4xl lg:text-5xl font-black tracking-tight text-ink-950 leading-[1.06] mb-2.5">
+            Live in 3 minutes.
           </h2>
-          <p className="text-ink-700 text-sm sm:text-base leading-relaxed">
-            Close deals and collect verified bank payments 24/7.
+          <p className="text-ink-700 text-sm sm:text-base">
+            Close deals and collect verified bank transfers around the clock.
           </p>
         </Reveal>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5 sm:gap-6">
+        {/* Clean, box-free 3-column editorial strip divided by single hairlines */}
+        <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-ink-950/10 border-t border-ink-950/10">
           {steps.map((item, idx) => {
             const Icon = item.icon;
             return (
               <Reveal
-                key={idx}
+                key={item.num}
                 direction="up"
-                distance={40}
-                delay={idx * 110}
-                duration={750}
-                className="flex"
+                distance={24}
+                delay={idx * 80}
+                duration={540}
+                className={`py-8 md:py-10 flex flex-col justify-between ${
+                  idx === 0
+                    ? 'md:pr-8'
+                    : idx === 1
+                    ? 'md:px-8'
+                    : 'md:pl-8'
+                }`}
               >
-                <div className="w-full rounded-2xl sm:rounded-3xl bg-white p-6 sm:p-8 border border-ink-950/8 shadow-elev-1 hover:border-ember-500/30 hover:shadow-elev-2 flex flex-col justify-between transition-all duration-300">
-                  <div>
-                    <div className="flex items-center justify-between mb-6">
-                      <span className="text-xs font-mono font-bold text-ember-600 bg-ember-50 px-3 py-1 rounded-full border border-ember-500/20">
-                        Step {item.step}
-                      </span>
-                      <div className="w-10 h-10 rounded-2xl bg-paper-100 border border-ink-950/8 flex items-center justify-center text-ink-950 shadow-sm">
-                        <Icon className="w-5 h-5 text-ember-500" />
-                      </div>
-                    </div>
-
-                    <h3 className="text-xl font-bold text-ink-950 mb-2">
-                      {item.title}
-                    </h3>
-                    <p className="text-ink-700 text-sm leading-relaxed mb-6">
-                      {item.description}
-                    </p>
+                <div>
+                  <div className="flex items-center justify-between mb-6">
+                    <span className="font-mono text-xs font-bold tracking-[0.16em] text-ember-600">
+                      {item.num}
+                    </span>
+                    <Icon className="w-4 h-4 text-ink-400" />
                   </div>
 
-                  <div className="pt-4 border-t border-ink-950/8 space-y-2">
-                    {item.points.map((pt, pIdx) => (
-                      <div key={pIdx} className="flex items-center gap-2 text-xs text-ink-700">
-                        <span className="w-1.5 h-1.5 rounded-full bg-settled-600" />
-                        <span>{pt}</span>
-                      </div>
-                    ))}
-                  </div>
+                  <h3 className="text-xl font-extrabold tracking-tight text-ink-950 mb-2">
+                    {item.title}
+                  </h3>
+                  <p className="text-ink-700 text-sm leading-relaxed mb-5">
+                    {item.description}
+                  </p>
+                </div>
+
+                <div className="pt-4 border-t border-ink-950/[0.06] text-[11px] font-mono text-settled-600 font-semibold">
+                  {item.detail}
                 </div>
               </Reveal>
             );

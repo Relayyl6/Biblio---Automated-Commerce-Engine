@@ -159,18 +159,6 @@ export const Navbar: React.FC<NavbarProps> = ({ onOpenWaitlist }) => {
                 <ChevronRight className="w-3.5 h-3.5 opacity-50" />
               </a>
             ))}
-            <div className={`pt-2 mt-1 border-t ${overDark ? 'border-white/10' : 'border-ink-950/8'}`}>
-              <button
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onOpenWaitlist();
-                }}
-                className="w-full flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-ember-500 hover:bg-ember-600 text-white text-xs font-bold transition-colors"
-              >
-                <span>Get early access</span>
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
           </div>
         )}
       </div>

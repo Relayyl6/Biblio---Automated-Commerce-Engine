@@ -170,10 +170,10 @@ export const WhatsAppSimulator: React.FC = () => {
         timestamp: '10:44 AM',
         hasVanCard: true,
         vanDetails: {
-          bank: 'Wema Bank (Paystack Escrow)',
-          accountNo: '9928174520',
+          bank: 'Wema Bank • Escrow',
+          accountNo: '9928 1745 20',
           amount: '₦38,500',
-          expiresIn: '28:45 left',
+          expiresIn: '28:45',
         },
       },
     ],
@@ -211,10 +211,10 @@ export const WhatsAppSimulator: React.FC = () => {
         timestamp: '11:16 AM',
         hasVanCard: true,
         vanDetails: {
-          bank: 'Titan Trust (Paystack Escrow)',
-          accountNo: '7821094311',
+          bank: 'Titan Trust • Escrow',
+          accountNo: '7821 0943 11',
           amount: '₦360,000',
-          expiresIn: '29:10 left',
+          expiresIn: '29:10',
         },
       },
     ],
@@ -244,16 +244,16 @@ export const WhatsAppSimulator: React.FC = () => {
         timestamp: '02:22 PM',
         hasVanCard: true,
         vanDetails: {
-          bank: 'Wema Bank (Corporate Escrow)',
-          accountNo: '8810239401',
+          bank: 'Wema Bank • Escrow',
+          accountNo: '8810 2394 01',
           amount: '₦375,000',
-          expiresIn: '29:55 left',
+          expiresIn: '29:55',
         },
         hasRiderCard: true,
         riderDetails: {
-          courier: 'Kwik Delivery #KW-902',
+          courier: 'Kwik #KW-902',
           trackingId: 'KW-LAG-8829',
-          eta: 'ETA: 18 mins',
+          eta: '18m ETA',
         },
       },
     ],
@@ -317,7 +317,7 @@ export const WhatsAppSimulator: React.FC = () => {
           timestamp: 'Now',
           hasRiderCard: userText.toLowerCase().includes('pay'),
           riderDetails: userText.toLowerCase().includes('pay')
-            ? { courier: 'Kwik Express Delivery', trackingId: 'KW-LIVE-2049', eta: 'ETA: 12 mins' }
+            ? { courier: 'Kwik #KW-81', trackingId: 'KW-LIVE-2049', eta: '12m ETA' }
             : undefined,
         },
       ]);
@@ -1033,47 +1033,49 @@ export const WhatsAppSimulator: React.FC = () => {
 
                               {/* Paystack VAN Card */}
                               {msg.hasVanCard && msg.vanDetails && (
-                                <div className="mt-2 p-2.5 rounded-xl bg-[#182229] border border-emerald-500/25 space-y-1.5 shadow-sm">
-                                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                                    <span className="flex items-center gap-1 font-medium text-white">
-                                      <Building className="w-3 h-3 text-emerald-400" />
-                                      {msg.vanDetails.bank}
+                                <div className="mt-2.5 p-3 rounded-xl bg-[#141E24] border border-white/[0.08] space-y-2">
+                                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="flex items-center gap-1.5 font-semibold text-white truncate min-w-0">
+                                      <Building className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                                      <span className="truncate">{msg.vanDetails.bank}</span>
                                     </span>
-                                    <span className="text-[10px] text-emerald-400 font-mono bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/20">
+                                    <span className="text-[10px] text-emerald-400 font-mono whitespace-nowrap flex-shrink-0">
                                       {msg.vanDetails.expiresIn}
                                     </span>
                                   </div>
 
-                                  <div className="flex items-center justify-between bg-black/50 px-2.5 py-1.5 rounded-lg border border-white/5">
-                                    <span className="font-mono font-bold text-white tracking-wider text-xs">
+                                  <div className="flex items-center justify-between gap-2 bg-black/45 px-3 py-2 rounded-lg border border-white/[0.06]">
+                                    <span className="font-mono font-bold text-white tracking-wider text-xs whitespace-nowrap">
                                       {msg.vanDetails.accountNo}
                                     </span>
                                     <button
-                                      onClick={() => handleCopyAccount(msg.vanDetails!.accountNo)}
-                                      className="text-[10px] text-emerald-400 hover:text-emerald-300 flex items-center gap-1 font-semibold"
+                                      onClick={() => handleCopyAccount(msg.vanDetails!.accountNo.replace(/\s+/g, ''))}
+                                      className="text-[10px] text-emerald-400 hover:text-emerald-300 flex items-center gap-1 font-semibold whitespace-nowrap flex-shrink-0"
                                     >
                                       {copiedAccount ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                                       <span>{copiedAccount ? 'Copied' : 'Copy'}</span>
                                     </button>
                                   </div>
 
-                                  <div className="flex justify-between items-center text-[10px] text-zinc-400">
-                                    <span>Escrow locked amount:</span>
-                                    <span className="font-bold text-emerald-300 text-xs">{msg.vanDetails.amount}</span>
+                                  <div className="flex justify-between items-center gap-2 text-[10px] text-zinc-400">
+                                    <span className="whitespace-nowrap">Locked amount</span>
+                                    <span className="font-bold font-mono text-emerald-300 text-xs whitespace-nowrap">
+                                      {msg.vanDetails.amount}
+                                    </span>
                                   </div>
                                 </div>
                               )}
 
                               {/* Kwik Rider Card */}
                               {msg.hasRiderCard && msg.riderDetails && (
-                                <div className="mt-2 p-2 rounded-xl bg-[#182229] border border-amber-500/30 text-zinc-200">
-                                  <div className="flex items-center justify-between text-[11px] font-bold text-amber-400">
-                                    <span className="flex items-center gap-1">
-                                      <Bike className="w-3.5 h-3.5" />
-                                      {msg.riderDetails.courier}
-                                    </span>
-                                    <span className="text-emerald-400 text-[10px] font-mono">{msg.riderDetails.eta}</span>
-                                  </div>
+                                <div className="mt-2 px-3 py-2 rounded-xl bg-[#141E24] border border-amber-400/25 flex items-center justify-between gap-2">
+                                  <span className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300 whitespace-nowrap">
+                                    <Bike className="w-3.5 h-3.5 flex-shrink-0" />
+                                    <span>{msg.riderDetails.courier}</span>
+                                  </span>
+                                  <span className="text-emerald-400 text-[10px] font-mono font-semibold whitespace-nowrap flex-shrink-0">
+                                    {msg.riderDetails.eta}
+                                  </span>
                                 </div>
                               )}
 
@@ -1493,43 +1495,47 @@ export const WhatsAppSimulator: React.FC = () => {
 
                             {/* Paystack VAN Escrow Card */}
                             {msg.hasVanCard && msg.vanDetails && (
-                              <div className="mt-2 p-2.5 rounded-xl bg-[#182229] border border-emerald-500/25 space-y-1.5 shadow-sm">
-                                <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                                  <span className="flex items-center gap-1 font-medium text-white">
-                                    <Building className="w-3 h-3 text-emerald-400" />
-                                    {msg.vanDetails.bank}
+                              <div className="mt-2.5 p-3 rounded-xl bg-[#141E24] border border-white/[0.08] space-y-2">
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="flex items-center gap-1.5 font-semibold text-white truncate min-w-0">
+                                    <Building className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                                    <span className="truncate">{msg.vanDetails.bank}</span>
                                   </span>
-                                  <span className="text-[10px] text-emerald-400 font-mono bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/20">
+                                  <span className="text-[10px] text-emerald-400 font-mono whitespace-nowrap flex-shrink-0">
                                     {msg.vanDetails.expiresIn}
                                   </span>
                                 </div>
-                                <div className="flex items-center justify-between bg-black/50 px-2.5 py-1.5 rounded-lg border border-white/5 font-mono text-xs">
-                                  <span className="text-white font-bold tracking-wider">{msg.vanDetails.accountNo}</span>
+                                <div className="flex items-center justify-between gap-2 bg-black/45 px-3 py-2 rounded-lg border border-white/[0.06] font-mono text-xs">
+                                  <span className="text-white font-bold tracking-wider whitespace-nowrap">
+                                    {msg.vanDetails.accountNo}
+                                  </span>
                                   <button
-                                    onClick={() => handleCopyAccount(msg.vanDetails!.accountNo)}
-                                    className="text-emerald-400 hover:text-emerald-300 text-[10px] font-semibold flex items-center gap-1"
+                                    onClick={() => handleCopyAccount(msg.vanDetails!.accountNo.replace(/\s+/g, ''))}
+                                    className="text-emerald-400 hover:text-emerald-300 text-[10px] font-semibold flex items-center gap-1 whitespace-nowrap flex-shrink-0"
                                   >
                                     {copiedAccount ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                                     <span>{copiedAccount ? 'Copied' : 'Copy'}</span>
                                   </button>
                                 </div>
-                                <div className="flex justify-between items-center text-[10px] text-zinc-400">
-                                  <span>Escrow locked amount:</span>
-                                  <span className="font-bold text-emerald-300 text-xs">{msg.vanDetails.amount}</span>
+                                <div className="flex justify-between items-center gap-2 text-[10px] text-zinc-400">
+                                  <span className="whitespace-nowrap">Locked amount</span>
+                                  <span className="font-bold font-mono text-emerald-300 text-xs whitespace-nowrap">
+                                    {msg.vanDetails.amount}
+                                  </span>
                                 </div>
                               </div>
                             )}
 
                             {/* Kwik Rider Card */}
                             {msg.hasRiderCard && msg.riderDetails && (
-                              <div className="mt-2 p-2 rounded-xl bg-[#182229] border border-amber-500/30 text-zinc-200">
-                                <div className="flex items-center justify-between text-[11px] font-bold text-amber-400">
-                                  <span className="flex items-center gap-1">
-                                    <Bike className="w-3.5 h-3.5" />
-                                    {msg.riderDetails.courier}
-                                  </span>
-                                  <span className="text-emerald-400 text-[10px] font-mono">{msg.riderDetails.eta}</span>
-                                </div>
+                              <div className="mt-2 px-3 py-2 rounded-xl bg-[#141E24] border border-amber-400/25 flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300 whitespace-nowrap">
+                                  <Bike className="w-3.5 h-3.5 flex-shrink-0" />
+                                  <span>{msg.riderDetails.courier}</span>
+                                </span>
+                                <span className="text-emerald-400 text-[10px] font-mono font-semibold whitespace-nowrap flex-shrink-0">
+                                  {msg.riderDetails.eta}
+                                </span>
                               </div>
                             )}
 
