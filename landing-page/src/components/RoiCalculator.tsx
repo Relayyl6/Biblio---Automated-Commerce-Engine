@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Calculator, ArrowRight, Clock, ShieldCheck } from 'lucide-react';
+import { ArrowRight, Clock, ShieldCheck } from 'lucide-react';
 
 interface RoiCalculatorProps {
   onOpenAuth: (mode?: 'login' | 'signup') => void;
@@ -23,10 +23,6 @@ export const RoiCalculator: React.FC<RoiCalculatorProps> = ({ onOpenAuth }) => {
     <section id="calculator" className="py-24 bg-gradient-to-b from-slate-50 to-emerald-50/30">
       <div className="max-w-6xl mx-auto px-4 sm:px-6">
         <div className="text-center max-w-3xl mx-auto mb-16">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold mb-3">
-            <Calculator className="w-3.5 h-3.5" />
-            <span>Interactive Profit Estimator</span>
-          </div>
           <h2 className="text-3xl sm:text-5xl font-extrabold tracking-tight text-slate-900 mb-4">
             Calculate your recovered revenue
           </h2>

@@ -1,8 +1,8 @@
 import React from 'react';
+import { Reveal } from './Reveal';
 
-// Actual Brand SVGs
 const WhatsAppIcon = () => (
-  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none">
+  <svg className="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none">
     <path
       d="M12 2C6.48 2 2 6.48 2 12C2 13.85 2.5 15.58 3.38 17.08L2.05 21.95L7.07 20.65C8.53 21.5 10.22 22 12 22C17.52 22 22 17.52 22 12C22 6.48 17.52 2 12 2Z"
       fill="#25D366"
@@ -15,7 +15,7 @@ const WhatsAppIcon = () => (
 );
 
 const PaystackIcon = () => (
-  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none">
+  <svg className="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none">
     <rect x="3" y="4" width="18" height="3" rx="1.5" fill="#00C3F7" />
     <rect x="3" y="9" width="14" height="3" rx="1.5" fill="#00C3F7" />
     <rect x="3" y="14" width="18" height="3" rx="1.5" fill="#09A5DB" />
@@ -24,34 +24,34 @@ const PaystackIcon = () => (
 );
 
 const KwikIcon = () => (
-  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none">
+  <svg className="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none">
     <path d="M13 2L3 14H12L11 22L21 10H12L13 2Z" fill="#FF6B00" />
   </svg>
 );
 
 const GroqIcon = () => (
-  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none">
+  <svg className="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none">
     <circle cx="12" cy="12" r="9" stroke="#E8552D" strokeWidth="2.5" />
     <path d="M12 7V17M7 12H17" stroke="#E8552D" strokeWidth="2.5" strokeLinecap="round" />
   </svg>
 );
 
 const MoniepointIcon = () => (
-  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none">
+  <svg className="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none">
     <rect width="24" height="24" rx="6" fill="#034EA2" />
     <path d="M7 17V7L12 12L17 7V17" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 
 const WemaIcon = () => (
-  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none">
+  <svg className="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none">
     <rect width="24" height="24" rx="6" fill="#99004B" />
     <path d="M6 8L9.5 16L12 11L14.5 16L18 8" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 
 const GokadaIcon = () => (
-  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none">
+  <svg className="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none">
     <circle cx="12" cy="12" r="10" fill="#2ECC71" />
     <path d="M8 12L11 15L16 9" stroke="black" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
@@ -59,51 +59,51 @@ const GokadaIcon = () => (
 
 export const PartnerTicker: React.FC = () => {
   const partners = [
-    { name: 'Paystack', label: 'Escrow & VAN', icon: PaystackIcon },
-    { name: 'WhatsApp', label: 'Cloud Protocol', icon: WhatsAppIcon },
-    { name: 'Kwik Delivery', label: 'Auto-Dispatch', icon: KwikIcon },
-    { name: 'Groq Llama 3', label: 'Sub-Second AI', icon: GroqIcon },
-    { name: 'Gokada', label: 'City Riders', icon: GokadaIcon },
-    { name: 'Moniepoint', label: 'Settlement', icon: MoniepointIcon },
-    { name: 'Wema Bank', label: 'Virtual NIBSS', icon: WemaIcon },
+    { name: 'Paystack', icon: PaystackIcon },
+    { name: 'WhatsApp', icon: WhatsAppIcon },
+    { name: 'Kwik Delivery', icon: KwikIcon },
+    { name: 'Groq AI', icon: GroqIcon },
+    { name: 'Gokada', icon: GokadaIcon },
+    { name: 'Moniepoint', icon: MoniepointIcon },
+    { name: 'Wema Bank', icon: WemaIcon },
   ];
 
-  // Dual array for pixel-perfect seamless 0% to -50% infinite marquee loop
-  const marqueePartners = [...partners, ...partners];
+  // Quad-repeat so -50% marquee translates exactly 2 full cycles seamlessly even on ultrawide monitors
+  const marqueePartners = [...partners, ...partners, ...partners, ...partners];
 
   return (
-    <section className="py-8 sm:py-10 bg-paper-100/60 border-y border-ink-950/8 relative overflow-hidden w-full">
-      {/* Edge Fade Gradients for smooth disappearing/reappearing effect */}
-      <div className="pointer-events-none absolute inset-y-0 left-0 w-16 sm:w-36 bg-gradient-to-r from-[#F7F4EE] to-transparent z-10" />
-      <div className="pointer-events-none absolute inset-y-0 right-0 w-16 sm:w-36 bg-gradient-to-l from-[#F7F4EE] to-transparent z-10" />
+    <section className="py-7 sm:py-9 bg-paper-50 border-y border-ink-950/[0.06] relative overflow-hidden w-full">
+      {/* Soft edge fade masks */}
+      <div className="pointer-events-none absolute inset-y-0 left-0 w-20 sm:w-40 bg-gradient-to-r from-[#FAF8F4] to-transparent z-10" />
+      <div className="pointer-events-none absolute inset-y-0 right-0 w-20 sm:w-40 bg-gradient-to-l from-[#FAF8F4] to-transparent z-10" />
 
       <div className="w-full relative z-0 overflow-hidden">
-        <p className="text-center text-[11px] font-mono uppercase tracking-widest text-ink-400 mb-6 font-semibold px-4">
-          Native integration with Nigeria's trusted commerce infrastructure
-        </p>
+        <Reveal direction="up" distance={14} duration={480}>
+          <p className="text-center text-[10px] font-mono uppercase tracking-[0.2em] text-ink-400 mb-5 font-medium px-4">
+            Built on Nigeria&apos;s commerce rails
+          </p>
+        </Reveal>
 
-        {/* Continuous Infinite Scrolling Marquee */}
-        <div className="biblio-marquee-track py-1">
-          {marqueePartners.map((partner, idx) => {
-            const Icon = partner.icon;
-            return (
-              <div
-                key={idx}
-                className="mx-2 py-3 px-5 rounded-xl border border-ink-950/8 bg-white text-center flex flex-col items-center justify-center min-w-[150px] sm:min-w-[165px] min-h-[72px] hover:border-ember-500/40 hover:shadow-elev-2 transition-all duration-200 group shadow-elev-1 select-none flex-shrink-0"
-              >
-                <div className="mb-1.5 flex items-center justify-center">
+        {/* Clean, borderless editorial logo strip (zero boxy card clutter) */}
+        <Reveal direction="up" distance={16} delay={80} duration={520}>
+          <div className="biblio-marquee-track items-center py-0.5">
+            {marqueePartners.map((partner, idx) => {
+              const Icon = partner.icon;
+              return (
+                <div
+                  key={idx}
+                  className="inline-flex items-center gap-2.5 mx-6 sm:mx-9 opacity-75 hover:opacity-100 transition-opacity duration-200 select-none flex-shrink-0 group"
+                >
                   <Icon />
+                  <span className="font-display font-bold text-sm sm:text-[15px] tracking-[-0.02em] text-ink-950/85 group-hover:text-ink-950 whitespace-nowrap transition-colors">
+                    {partner.name}
+                  </span>
+                  <span className="ml-6 sm:ml-9 w-1 h-1 rounded-full bg-ink-950/15" aria-hidden="true" />
                 </div>
-                <div className="font-bold text-xs text-ink-950 tracking-tight group-hover:text-ember-500 transition-colors whitespace-nowrap">
-                  {partner.name}
-                </div>
-                <div className="text-[10px] text-ink-400 mt-0.5 whitespace-nowrap">
-                  {partner.label}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        </Reveal>
       </div>
     </section>
   );

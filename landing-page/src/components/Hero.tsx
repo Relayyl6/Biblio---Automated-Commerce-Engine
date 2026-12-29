@@ -1,135 +1,207 @@
 import React from 'react';
-import { ShieldCheck, Zap } from 'lucide-react';
+import { ArrowDown, ArrowUpRight } from 'lucide-react';
+import { Reveal } from './Reveal';
 
 interface HeroProps {
   onOpenWaitlist: (phone?: string) => void;
 }
 
+const UNSPLASH_MERCHANT_PHOTO =
+  'https://images.unsplash.com/photo-1655682597128-2b10c079cf83?auto=format&fit=crop&w=2200&q=85';
+
 export const Hero: React.FC<HeroProps> = ({ onOpenWaitlist }) => {
   return (
-    <section className="relative w-full pt-28 sm:pt-36 pb-12 sm:pb-20 overflow-hidden bg-paper-50 text-ink-950 paper-pattern">
-      {/* Editorial Grid Container */}
-      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8">
-        
-        {/* Editorial Stepped Headline Section */}
-        <div className="relative w-full mb-16 sm:mb-24 lg:mb-32">
-          
-          {/* Top Line & Description Block */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end relative z-30">
-            
-            {/* Headline Line 1: "Your business" */}
-            <div className="lg:col-span-8 animate-entrance">
-              <h1 className="hero-stagger-title font-black text-ink-950 text-5xl sm:text-7xl md:text-8xl lg:text-[130px] xl:text-[150px] tracking-tight leading-[0.88] select-none">
-                Your business
-              </h1>
-            </div>
+    <section className="relative w-full overflow-x-clip bg-paper-50 text-ink-950">
+      {/* ================= FIRST VIEWPORT PANE (100svh on mobile & desktop) ================= */}
+      {/* Single editorial hero screen visible before scrolling to the Unsplash merchant photo */}
+      <div className="relative w-full min-h-[100svh] flex flex-col justify-between pt-20 sm:pt-28 lg:pt-32 pb-5 sm:pb-10">
+        {/* Subtle dotted paper pattern fading smoothly into pure white at the bottom edge */}
+        <div
+          className="absolute inset-0 pointer-events-none paper-pattern"
+          style={{
+            maskImage: 'linear-gradient(to bottom, black 68%, transparent 100%)',
+            WebkitMaskImage: 'linear-gradient(to bottom, black 68%, transparent 100%)',
+          }}
+        />
+        <div
+          className="absolute inset-x-0 bottom-0 h-28 sm:h-36 pointer-events-none"
+          style={{
+            background: 'linear-gradient(to bottom, rgba(250,248,244,0) 0%, #FFFFFF 100%)',
+          }}
+        />
 
-            {/* Short Editorial Description (Tucked under/alongside Line 1, max 320px) */}
-            <div className="lg:col-span-4 pb-2 sm:pb-4 animate-entrance [animation-delay:150ms]">
-              <div className="max-w-[320px] text-ink-700 text-sm sm:text-base font-normal leading-relaxed border-l-2 border-ember-500/40 pl-3">
-                biblio handles your WhatsApp orders, payments, and restocking while you focus on what you make.
-              </div>
-            </div>
+        {/* ===== MOBILE / TABLET STEPPED STAIRCASE HERO (< lg) — TRANSLATES EXACT DESKTOP TYPOGRAPHY ===== */}
+        <div className="lg:hidden relative z-10 flex-1 flex flex-col justify-between w-full max-w-xl mx-auto px-5 pt-2 pb-1">
+          {/* Upper-Left Stacked "Your / business" */}
+          <Reveal direction="left" distance={24} duration={520} immediate>
+            <h1 className="hero-stagger-title font-black text-ink-950 text-[52px] xs:text-[58px] sm:text-[74px] tracking-tight leading-[0.86] select-none text-left">
+              <span className="block">Your</span>
+              <span className="block">business</span>
+            </h1>
+          </Reveal>
+
+          {/* Centerpiece Live 3D Phone Anchor (glides cleanly down to the merchant's hand on scroll) */}
+          <div className="my-1 flex items-center justify-center">
+            <div
+              data-phone-anchor="hero-mobile"
+              className="w-[144px] h-[256px] sm:w-[178px] sm:h-[316px] pointer-events-none"
+              aria-hidden="true"
+            />
           </div>
 
-          {/* Headline Line 2: "runs itself." (Pushed right so the two lines step down like stairs - fully unobstructed) */}
-          <div className="w-full flex items-end justify-between mt-3 sm:mt-6 animate-entrance [animation-delay:200ms] relative z-30">
-            {/* Mobile 3D Phone Cutout: Nestled in the open left whitespace below description, free of text collisions */}
-            <div 
-              onClick={() => onOpenWaitlist()}
-              className="md:hidden flex-shrink-0 cursor-pointer -mb-8 -mt-2 z-40 transform rotate-0 active:scale-95 transition-transform"
-              title="Join early access"
-            >
-              <div className="w-24 xs:w-28 filter drop-shadow-[0_20px_40px_rgba(15,17,21,0.28)]">
-                <img
-                  src="/hero-cutout-phone.png"
-                  alt="Biblio Autonomous Commerce Engine 3D interface"
-                  className="w-full h-auto object-contain pointer-events-auto"
+          {/* Lower-Right Stepped "Biblio is your business's unpaid employee." + "runs itself." */}
+          <div className="space-y-3">
+            <Reveal direction="right" distance={20} delay={90} duration={500} immediate className="flex justify-end">
+              <p className="text-ink-950 text-[13px] sm:text-base font-medium leading-snug border-l-2 border-ember-500 pl-3 max-w-[235px] sm:max-w-[280px] text-left">
+                Biblio is your business&apos;s unpaid employee.
+              </p>
+            </Reveal>
+
+            <Reveal direction="right" distance={28} delay={130} duration={540} immediate>
+              <h1 className="hero-stagger-title font-black text-ink-950 text-[52px] xs:text-[58px] sm:text-[74px] tracking-tight leading-[0.86] text-right select-none">
+                runs <span className="text-ember-500">itself.</span>
+              </h1>
+            </Reveal>
+
+            {/* Compact Action Bar */}
+            <Reveal direction="up" distance={14} delay={170} duration={500} immediate className="pt-2 flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => onOpenWaitlist()}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-full bg-ink-950 hover:bg-ember-500 text-white text-xs sm:text-sm font-semibold shadow-elev-2 transition-all active:scale-[0.98]"
+              >
+                <span>Reserve your store</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+              <a
+                href="#app-flow"
+                className="inline-flex items-center justify-center py-2.5 px-4 rounded-full bg-white border border-ink-950/12 text-ink-950 text-xs sm:text-sm font-semibold shadow-elev-1 active:scale-[0.98]"
+              >
+                See flow
+              </a>
+            </Reveal>
+          </div>
+        </div>
+
+        {/* ===== DESKTOP EDITORIAL STEPPED TYPOGRAPHY COMPOSITION (lg+) ===== */}
+        <div className="hidden lg:flex relative z-10 flex-1 flex-col justify-center w-full max-w-[1400px] mx-auto px-5 sm:px-8 lg:px-10">
+          <div className="w-full space-y-6">
+            {/* Upper Row: Stacked "Your / business" Left + Clean Dedicated 3D Phone Anchor Center + Description Right */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+              <Reveal direction="left" distance={36} duration={580} immediate className="lg:col-span-5">
+                <h1 className="hero-stagger-title font-black text-ink-950 lg:text-[116px] xl:text-[138px] tracking-tight leading-[0.88] select-none">
+                  <span className="block">Your</span>
+                  <span className="block">business</span>
+                </h1>
+              </Reveal>
+
+              {/* Dedicated non-overlapping anchor slot for the 3D scroll-choreographed phone on desktop */}
+              <div className="lg:col-span-3 flex items-center justify-center">
+                <div
+                  data-phone-anchor="hero"
+                  className="w-[216px] h-[390px] pointer-events-none"
+                  aria-hidden="true"
                 />
               </div>
-            </div>
 
-            <h1 className="hero-stagger-title font-black text-ink-950 text-5xl sm:text-7xl md:text-8xl lg:text-[130px] xl:text-[150px] tracking-tight leading-[0.88] text-right select-none ml-auto">
-              runs <span className="text-ember-500">itself.</span>
-            </h1>
-          </div>
-
-          {/* 3D Cut-out Brand Object (Only shown on md+ screens to avoid mobile text collisions; upright by default, bends only on hover) */}
-          <div 
-            onClick={() => onOpenWaitlist()}
-            className="hidden md:block absolute top-[9%] lg:top-[7%] left-[52%] lg:left-[54%] xl:left-[54%] -translate-x-1/2 z-20 cursor-pointer transform rotate-0 hover:-rotate-12 hover:scale-105 transition-all duration-500"
-            title="Join the early access"
-          >
-            <div className="relative md:w-44 lg:w-52 xl:w-56 filter drop-shadow-[0_24px_48px_rgba(15,17,21,0.28)]">
-              <img
-                src="/hero-cutout-phone.png"
-                alt="Biblio Autonomous Commerce Engine 3D interface"
-                className="w-full h-auto object-contain pointer-events-auto"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Real Lagos Merchant Warm Photography Full-Bleed Frame (12px rounded corners, 24px margins, warm light) */}
-        <div className="relative w-full rounded-xl sm:rounded-2xl lg:rounded-3xl overflow-hidden border border-ink-950/10 shadow-elev-2 bg-paper-100">
-          
-          {/* Real Photo Asset */}
-          <div className="relative aspect-[16/9] sm:aspect-[21/9] w-full max-h-[640px] overflow-hidden">
-            <img
-              src="/hero-merchant.jpg"
-              alt="Lagos merchant managing orders via Biblio WhatsApp Autonomous Engine"
-              className="w-full h-full object-cover object-center transform hover:scale-[1.01] transition-transform duration-700"
-            />
-            
-            {/* Subtle Warm Gradient Overlay at bottom */}
-            <div className="absolute inset-0 bg-gradient-to-t from-ink-950/70 via-transparent to-transparent pointer-events-none" />
-
-            {/* In-Photo Trust Elements (Hospitality & Autonomous Verifications) */}
-            <div className="absolute bottom-4 sm:bottom-8 left-4 sm:left-8 right-4 sm:right-8 flex flex-col sm:flex-row items-start sm:items-end justify-between gap-4 pointer-events-none">
-              
-              {/* Photo Caption / Merchant Context */}
-              <div 
-                onClick={() => onOpenWaitlist()}
-                className="biblio-glass-dark px-4 py-2.5 rounded-xl pointer-events-auto max-w-sm cursor-pointer hover:border-white/30 transition-colors"
+              <Reveal
+                direction="right"
+                distance={24}
+                delay={110}
+                duration={560}
+                immediate
+                className="lg:col-span-4 lg:self-end lg:pb-6 flex lg:justify-end"
               >
-                <div className="flex items-center gap-2 mb-1">
-                  <span className="w-2 h-2 rounded-full bg-settled-600" />
-                  <span className="text-xs font-bold text-white tracking-wide">
-                    Adeola Fabrics • Balogun Market, Lagos
-                  </span>
+                <div className="max-w-[300px] text-ink-950 text-base sm:text-lg font-medium tracking-[-0.01em] leading-snug border-l-2 border-ember-500 pl-4">
+                  Biblio is your business&apos;s unpaid employee.
                 </div>
-                <p className="text-[11px] text-zinc-300 leading-snug">
-                  "Biblio closed 42 customer orders and verified ₦185,000 in bank transfers while I was at the textile mill."
-                </p>
-              </div>
+              </Reveal>
+            </div>
 
-              {/* Floating Real-Time Metrics Badge */}
-              <div className="hidden md:flex items-center gap-3 biblio-glass-dark px-4 py-2 rounded-xl pointer-events-auto">
-                <div className="flex items-center gap-2 text-xs font-mono text-zinc-300">
-                  <Zap className="w-3.5 h-3.5 text-ember-500" />
-                  <span>24/7 WhatsApp Autonomy</span>
-                </div>
-                <span className="text-zinc-600">|</span>
-                <div className="flex items-center gap-1.5 text-xs font-mono text-emerald-400">
-                  <ShieldCheck className="w-3.5 h-3.5 text-settled-600" />
-                  <span>Instant VAN Escrow</span>
-                </div>
-              </div>
+            {/* Lower Row: Stepped "runs itself." pushed cleanly to the right */}
+            <div className="w-full flex justify-end pt-1">
+              <Reveal direction="right" distance={40} delay={160} duration={600} immediate>
+                <h1 className="hero-stagger-title font-black text-ink-950 lg:text-[116px] xl:text-[138px] tracking-tight leading-[0.88] text-right select-none">
+                  runs <span className="text-ember-500">itself.</span>
+                </h1>
+              </Reveal>
             </div>
           </div>
         </div>
 
-        {/* Microcopy Bar under photo */}
-        <div className="mt-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-ink-400 px-2">
-          <div className="flex items-center gap-2">
-            <span className="w-1.5 h-1.5 rounded-full bg-ember-500" />
-            <span>Designed for Lagos merchants running 30–150 WhatsApp conversations daily</span>
-          </div>
-          <div className="font-mono text-[11px]">
-            No laptop required • 100% Android & iOS native • Works offline
+        {/* Quiet bottom scroll cue anchoring the first viewport */}
+        <Reveal
+          direction="up"
+          distance={14}
+          delay={220}
+          duration={520}
+          immediate
+          className="relative z-10 w-full max-w-[1400px] mx-auto px-5 sm:px-8 lg:px-10 pt-3 flex items-center justify-between text-xs text-ink-400"
+        >
+          <span className="font-mono text-[10px] sm:text-[11px] tracking-wide">
+            Lagos • Built for WhatsApp commerce
+          </span>
+          <a
+            href="#merchant-showcase"
+            className="inline-flex items-center gap-1.5 font-mono text-[10px] sm:text-[11px] text-ink-700 hover:text-ember-500 transition-colors"
+          >
+            <span>Scroll</span>
+            <ArrowDown className="w-3.5 h-3.5 animate-bounce" />
+          </a>
+        </Reveal>
+      </div>
+
+      {/* ================= FULL-WIDTH UNSPLASH MERCHANT SHOWCASE (BELOW FIRST FOLD) ================= */}
+      <div className="relative w-full bg-white">
+        <div
+          id="merchant-showcase"
+          className="relative w-full aspect-[4/3] sm:aspect-[16/9] lg:aspect-[21/9] min-h-[440px] max-h-[720px] overflow-hidden bg-white"
+        >
+          <img
+            src={UNSPLASH_MERCHANT_PHOTO}
+            alt="African textile merchant arranging Ankara fabrics at her market stall (Photo by Iwaria Inc. on Unsplash)"
+            className="w-full h-full object-cover object-[center_28%]"
+          />
+
+          {/* Top linear gradient: reveals smoothly from pure white above into the real photograph */}
+          <div
+            className="absolute inset-x-0 top-0 h-[42%] pointer-events-none"
+            style={{
+              background:
+                'linear-gradient(to bottom, #FFFFFF 0%, rgba(255,255,255,0.88) 20%, rgba(255,255,255,0.42) 52%, rgba(255,255,255,0) 100%)',
+            }}
+          />
+
+          {/* Desktop Merchant Hand Anchor Target */}
+          <div
+            data-phone-anchor="merchant"
+            className="hidden lg:block absolute left-[59%] top-[53%] -translate-x-1/2 -translate-y-1/2 w-[180px] h-[330px] pointer-events-none"
+            aria-hidden="true"
+          />
+
+          {/* Mobile Merchant Hand Anchor Target */}
+          <div
+            data-phone-anchor="merchant-mobile"
+            className="lg:hidden absolute left-[66%] top-[48%] -translate-x-1/2 -translate-y-1/2 w-[132px] h-[238px] pointer-events-none"
+            aria-hidden="true"
+          />
+
+          {/* Subtle Warm Gradient Overlay at bottom for clean photo caption */}
+          <div className="absolute inset-x-0 bottom-0 h-[32%] bg-gradient-to-t from-ink-950/60 via-ink-950/15 to-transparent pointer-events-none" />
+
+          {/* Minimal, box-free photo caption */}
+          <div className="absolute bottom-4 sm:bottom-6 inset-x-0 pointer-events-none z-20">
+            <div className="max-w-[1400px] mx-auto px-5 sm:px-8 lg:px-10 flex items-center justify-between text-[11px] font-mono text-white/85">
+              <span className="flex items-center gap-2">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                Adeola Fabrics • Balogun Market, Lagos
+              </span>
+              <span className="hidden sm:inline text-white/65">
+                24/7 WhatsApp Autonomy
+              </span>
+            </div>
           </div>
         </div>
-
       </div>
     </section>
   );

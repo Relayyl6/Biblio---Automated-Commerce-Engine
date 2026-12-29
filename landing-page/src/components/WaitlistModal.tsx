@@ -10,14 +10,11 @@ import {
   ChevronDown,
 } from 'lucide-react';
 
-export type PlanType = 'starter' | 'professional' | 'enterprise';
-
 interface WaitlistModalProps {
   isOpen: boolean;
   onClose: () => void;
   defaultPhone?: string;
   initialValue?: string;
-  initialPlan?: PlanType;
 }
 
 const CATEGORIES = [
@@ -40,14 +37,13 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
   onClose,
   defaultPhone = '',
   initialValue = '',
-  initialPlan = 'professional',
 }) => {
   const [step, setStep] = useState<'form' | 'success'>('form');
-  const [selectedPlan, setSelectedPlan] = useState<PlanType>(initialPlan);
   const [phone, setPhone] = useState(defaultPhone || initialValue);
   const [storeName, setStoreName] = useState('');
   const [email, setEmail] = useState('');
   const [category, setCategory] = useState('fashion');
+  const [categoryOpen, setCategoryOpen] = useState(false);
   const [orderVolume, setOrderVolume] = useState('50_to_200');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -56,15 +52,10 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
     cohort: string;
     referralCode: string;
     referralLink: string;
-    plan: string;
   } | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
-  // Sync incoming input seed & plan whenever modal opens or props change
   useEffect(() => {
-    if (initialPlan) {
-      setSelectedPlan(initialPlan);
-    }
     const seed = (initialValue || defaultPhone || '').trim();
     if (seed) {
       if (seed.includes('@')) {
@@ -75,10 +66,10 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
     }
     if (isOpen) {
       setErrorMsg(null);
+      setCategoryOpen(false);
     }
-  }, [initialValue, defaultPhone, initialPlan, isOpen]);
+  }, [initialValue, defaultPhone, isOpen]);
 
-  // Close on Escape key
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -96,7 +87,7 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email || !email.includes('@')) {
-      setErrorMsg('Please enter a valid email address to receive your VIP early access ticket.');
+      setErrorMsg('Please enter a valid email address to receive your early access invite.');
       return;
     }
     if (!phone.trim()) {
@@ -111,7 +102,7 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
       email: email.trim().toLowerCase(),
       phone: phone.trim(),
       storeName: storeName.trim() || 'Lagos Social Store',
-      plan: selectedPlan,
+      plan: 'early_access',
       category,
       volume: orderVolume,
       dialect: 'pidgin_english',
@@ -119,7 +110,6 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
 
     try {
       let response: Response | null = null;
-      // 1. Try /api/waitlist (Vercel Serverless) or /waitlist (Vite proxied to Fastify :3004)
       try {
         response = await fetch('/api/waitlist', {
           method: 'POST',
@@ -153,7 +143,6 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
           cohort: data.cohort,
           referralCode: data.referralCode,
           referralLink: data.referralLink,
-          plan: selectedPlan,
         });
         setStep('success');
       } else {
@@ -181,27 +170,29 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
   };
 
   const handleShareWhatsApp = () => {
-    const planName =
-      selectedPlan === 'enterprise'
-        ? 'Enterprise Plan'
-        : selectedPlan === 'starter'
-        ? 'Starter Plan'
-        : 'Professional Plan';
     const text = encodeURIComponent(
-      `Hey! I just claimed ticket #${waitlistData?.position || 1} for the ${planName} on Biblio — an autonomous WhatsApp sales agent that haggles in Pidgin, stops fake transfer alerts, and auto-dispatches riders. Join Lagos Batch 1 here: ${waitlistData?.referralLink || 'https://biblio.africa'}`
+      `Hey! I just claimed early access ticket #${waitlistData?.position || 1} on Biblio — your business's unpaid employee on WhatsApp that haggles in Pidgin, stops fake transfer alerts, and dispatches riders. Join Lagos Batch 1 here: ${waitlistData?.referralLink || 'https://biblio.africa'}`
     );
     window.open(`https://api.whatsapp.com/send?text=${text}`, '_blank');
   };
 
   return (
-    <div onClick={onClose} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn cursor-pointer">
-      {/* Modal Card - Clean, spacious, Apple/Linear aesthetic */}
-      <div onClick={(e) => e.stopPropagation()} className="relative w-full max-w-[460px] bg-[#0E1117] rounded-3xl border border-white/10 shadow-[0_25px_60px_-15px_rgba(0,0,0,0.9)] overflow-hidden text-white p-6 sm:p-8 max-h-[92vh] overflow-y-auto no-scrollbar [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden cursor-default">
-        
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink-950/45 backdrop-blur-sm animate-fadeIn cursor-pointer"
+    >
+      {/* Modal Card - Clean warm light theme matching the landing page */}
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Reserve your store handle"
+        onClick={(e) => e.stopPropagation()}
+        className="relative w-full max-w-[450px] bg-white rounded-3xl border border-ink-950/10 shadow-[0_28px_70px_-15px_rgba(15,17,21,0.22)] overflow-hidden text-ink-950 p-6 sm:p-8 max-h-[92vh] overflow-y-auto no-scrollbar [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden cursor-default animate-modalPop"
+      >
         {/* Top-Right Quiet Dismiss Button */}
         <button
           onClick={onClose}
-          className="absolute top-5 right-5 p-1.5 rounded-full text-zinc-400 hover:text-white hover:bg-white/10 transition-colors z-20"
+          className="absolute top-5 right-5 p-1.5 rounded-full text-ink-400 hover:text-ink-950 hover:bg-paper-100 transition-colors z-20"
           aria-label="Close modal"
         >
           <X className="w-5 h-5" />
@@ -210,78 +201,27 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
         {/* ================= STEP 1: INTAKE FORM ================= */}
         {step === 'form' && (
           <div className="flex flex-col text-left">
-            {/* Header: Clean Brand Icon & Title */}
+            {/* Header: Crisp Vector Emblem & Title */}
             <div className="text-center mb-6">
-              <div className="w-12 h-12 mx-auto mb-3.5 rounded-2xl bg-white/[0.04] border border-white/10 flex items-center justify-center p-2.5 shadow-sm">
-                <img
-                  src="/biblio-logo.png"
-                  alt="Biblio Logo"
-                  className="w-full h-full object-contain"
-                  onError={(e) => {
-                    // Fallback to green dot icon if logo asset isn't present
-                    (e.currentTarget as HTMLElement).style.display = 'none';
-                  }}
-                />
+              <div className="w-12 h-12 mx-auto mb-3.5 rounded-2xl bg-gradient-to-br from-[#F0643C] to-[#C93B17] flex items-center justify-center shadow-[0_10px_24px_rgba(232,85,45,0.28)]">
+                <svg className="w-6 h-6 text-white" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path
+                    d="M6.5 4.5H13.2C15.85 4.5 17.75 6.05 17.75 8.35C17.75 9.95 16.8 11.15 15.35 11.65C17.25 12.15 18.5 13.6 18.5 15.6C18.5 18.2 16.35 19.75 13.45 19.75H6.5V4.5ZM10.1 10.6H12.7C13.75 10.6 14.4 10.05 14.4 9.15C14.4 8.25 13.75 7.7 12.7 7.7H10.1V10.6ZM10.1 16.55H13.05C14.2 16.55 14.95 15.95 14.95 14.95C14.95 13.95 14.2 13.4 13.05 13.4H10.1V16.55Z"
+                    fill="currentColor"
+                  />
+                </svg>
               </div>
 
-              <h2 className="text-2xl sm:text-[26px] font-extrabold tracking-tight text-white mb-2">
+              <h2 className="text-2xl sm:text-[26px] font-extrabold tracking-tight text-ink-950 mb-2">
                 Reserve your store handle
               </h2>
-              <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed max-w-sm mx-auto">
-                Join 4,200+ Nigerian merchants closing sales automatically on WhatsApp without losing profit.
+              <p className="text-xs sm:text-sm text-ink-700 leading-relaxed max-w-sm mx-auto">
+                Join 4,200+ Nigerian merchants putting their WhatsApp sales on autopilot with Biblio.
               </p>
             </div>
 
-            {/* Clean Segmented Tier Switcher */}
-            <div className="mb-5">
-              <div className="grid grid-cols-3 p-1 bg-[#141822] rounded-xl border border-white/[0.08]">
-                <button
-                  type="button"
-                  onClick={() => setSelectedPlan('starter')}
-                  className={`py-2 px-1 rounded-lg text-xs font-medium transition-all text-center flex flex-col items-center justify-center ${
-                    selectedPlan === 'starter'
-                      ? 'bg-zinc-800 text-white font-semibold shadow-sm'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  <span>Starter</span>
-                  <span className="text-[10px] text-zinc-500 font-mono">₦0 free</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setSelectedPlan('professional')}
-                  className={`py-2 px-1 rounded-lg text-xs font-medium transition-all text-center flex flex-col items-center justify-center ${
-                    selectedPlan === 'professional'
-                      ? 'bg-emerald-500 text-black font-bold shadow-md shadow-emerald-500/20'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  <span>Professional</span>
-                  <span className={`text-[10px] font-mono ${selectedPlan === 'professional' ? 'text-black/80 font-semibold' : 'text-ember-400'}`}>
-                    ₦15,000/mo
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setSelectedPlan('enterprise')}
-                  className={`py-2 px-1 rounded-lg text-xs font-medium transition-all text-center flex flex-col items-center justify-center ${
-                    selectedPlan === 'enterprise'
-                      ? 'bg-emerald-500 text-black font-bold shadow-md shadow-emerald-500/20'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  <span>Enterprise</span>
-                  <span className={`text-[10px] font-mono ${selectedPlan === 'enterprise' ? 'text-black/80 font-semibold' : 'text-zinc-400'}`}>
-                    ₦50,000/mo
-                  </span>
-                </button>
-              </div>
-            </div>
-
             {errorMsg && (
-              <div className="w-full mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-300 text-xs flex items-center gap-2">
+              <div className="w-full mb-4 p-3 rounded-xl bg-alert-50 border border-alert-600/20 text-alert-600 text-xs flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 flex-shrink-0" />
                 <span>{errorMsg}</span>
               </div>
@@ -291,7 +231,7 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
             <form onSubmit={handleSubmit} className="w-full space-y-4">
               {/* Store or Brand Name */}
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                <label className="block text-xs font-semibold text-ink-950 mb-1.5">
                   Store or Brand Name (Optional)
                 </label>
                 <input
@@ -299,14 +239,14 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
                   placeholder="e.g. The Sneaker Hub, Glam Hair"
                   value={storeName}
                   onChange={(e) => setStoreName(e.target.value)}
-                  className="w-full h-11 px-3.5 rounded-xl bg-[#141822] border border-white/10 text-white placeholder-zinc-500 text-sm focus:outline-none focus:border-emerald-500/80 transition-colors"
+                  className="w-full h-11 px-3.5 rounded-xl bg-paper-50 border border-ink-950/15 text-ink-950 placeholder-ink-400 text-sm focus:outline-none focus:bg-white focus:border-settled-600 focus:ring-2 focus:ring-settled-600/15 transition-colors"
                 />
               </div>
 
               {/* WhatsApp Phone Number */}
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  WhatsApp Phone Number <span className="text-ember-400">*</span>
+                <label className="block text-xs font-semibold text-ink-950 mb-1.5">
+                  WhatsApp Phone Number <span className="text-ember-500">*</span>
                 </label>
                 <input
                   type="tel"
@@ -314,14 +254,14 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
                   placeholder="+234 803 123 4567"
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
-                  className="w-full h-11 px-3.5 rounded-xl bg-[#141822] border border-white/10 text-white placeholder-zinc-500 text-sm focus:outline-none focus:border-emerald-500/80 transition-colors font-mono"
+                  className="w-full h-11 px-3.5 rounded-xl bg-paper-50 border border-ink-950/15 text-ink-950 placeholder-ink-400 text-sm focus:outline-none focus:bg-white focus:border-settled-600 focus:ring-2 focus:ring-settled-600/15 transition-colors font-mono"
                 />
               </div>
 
               {/* Business Email */}
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  Business Email Address <span className="text-ember-400">*</span>
+                <label className="block text-xs font-semibold text-ink-950 mb-1.5">
+                  Business Email Address <span className="text-ember-500">*</span>
                 </label>
                 <input
                   type="email"
@@ -329,34 +269,74 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
                   placeholder="founder@yourstore.com"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  className="w-full h-11 px-3.5 rounded-xl bg-[#141822] border border-white/10 text-white placeholder-zinc-500 text-sm focus:outline-none focus:border-emerald-500/80 transition-colors"
+                  className="w-full h-11 px-3.5 rounded-xl bg-paper-50 border border-ink-950/15 text-ink-950 placeholder-ink-400 text-sm focus:outline-none focus:bg-white focus:border-settled-600 focus:ring-2 focus:ring-settled-600/15 transition-colors"
                 />
               </div>
 
-              {/* Clean Styled Category Select Dropdown */}
+              {/* Clean Custom Category Dropdown */}
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                <label className="block text-xs font-semibold text-ink-950 mb-1.5">
                   What do you sell on WhatsApp?
                 </label>
                 <div className="relative">
-                  <select
-                    value={category}
-                    onChange={(e) => setCategory(e.target.value)}
-                    className="w-full h-11 px-3.5 pr-10 rounded-xl bg-[#141822] border border-white/10 text-white text-sm focus:outline-none focus:border-emerald-500/80 transition-colors appearance-none cursor-pointer"
+                  <button
+                    type="button"
+                    aria-haspopup="listbox"
+                    aria-expanded={categoryOpen}
+                    onClick={() => setCategoryOpen((prev) => !prev)}
+                    className={`w-full h-11 px-3.5 pr-10 rounded-xl bg-paper-50 border text-ink-950 text-sm text-left flex items-center transition-colors cursor-pointer ${
+                      categoryOpen
+                        ? 'bg-white border-settled-600 ring-2 ring-settled-600/15'
+                        : 'border-ink-950/15 hover:border-ink-950/25'
+                    }`}
                   >
-                    {CATEGORIES.map((cat) => (
-                      <option key={cat.id} value={cat.id} className="bg-[#141822] text-white py-1">
-                        {cat.label}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="w-4 h-4 text-zinc-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <span className="truncate">
+                      {CATEGORIES.find((cat) => cat.id === category)?.label || CATEGORIES[0].label}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 text-ink-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none transition-transform duration-200 ${
+                        categoryOpen ? 'rotate-180 text-settled-600' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {categoryOpen && (
+                    <ul
+                      role="listbox"
+                      className="absolute left-0 right-0 bottom-full mb-1.5 bg-white rounded-xl border border-ink-950/10 shadow-elev-2 py-1.5 z-30 max-h-56 overflow-y-auto"
+                    >
+                      {CATEGORIES.map((cat) => {
+                        const isSelected = cat.id === category;
+                        return (
+                          <li key={cat.id}>
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => {
+                                setCategory(cat.id);
+                                setCategoryOpen(false);
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-sm text-left flex items-center justify-between transition-colors ${
+                                isSelected
+                                  ? 'bg-settled-50 text-settled-600 font-semibold'
+                                  : 'text-ink-950 hover:bg-paper-50'
+                              }`}
+                            >
+                              <span>{cat.label}</span>
+                              {isSelected && <Check className="w-4 h-4 text-settled-600 flex-shrink-0" />}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
                 </div>
               </div>
 
               {/* Order Volume Minimal Radio Pills */}
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                <label className="block text-xs font-semibold text-ink-950 mb-1.5">
                   Estimated Monthly Orders
                 </label>
                 <div className="grid grid-cols-3 gap-2">
@@ -365,10 +345,10 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
                       key={vol.id}
                       type="button"
                       onClick={() => setOrderVolume(vol.id)}
-                      className={`py-2 px-1 rounded-xl text-xs font-medium border text-center transition-all ${
+                      className={`py-2 px-1 rounded-xl text-xs font-medium border text-center transition-all duration-150 ${
                         orderVolume === vol.id
-                          ? 'bg-emerald-500/15 border-emerald-500/60 text-ember-400 font-semibold'
-                          : 'bg-[#141822] border-white/[0.08] text-zinc-400 hover:text-zinc-200'
+                          ? 'bg-settled-50 border-settled-600 text-settled-600 font-semibold shadow-sm'
+                          : 'bg-paper-50 border-ink-950/10 text-ink-700 hover:bg-paper-100 hover:text-ink-950'
                       }`}
                     >
                       {vol.label}
@@ -382,10 +362,10 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
                 <button
                   type="submit"
                   disabled={isLoading}
-                  className="w-full h-12 rounded-xl font-bold text-sm text-black bg-ember-500 hover:bg-ember-600 text-white transition-all flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 active:scale-[0.99] disabled:opacity-50 cursor-pointer"
+                  className="w-full h-12 rounded-xl font-bold text-sm bg-ember-500 hover:bg-ember-600 text-white transition-all duration-150 flex items-center justify-center gap-2 shadow-lg shadow-ember-500/20 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
                 >
                   {isLoading ? (
-                    <div className="w-5 h-5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+                    <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
                   ) : (
                     <>
                       <span>Claim Early Access Pass</span>
@@ -400,13 +380,13 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="text-xs text-zinc-500 hover:text-zinc-300 transition-colors"
+                  className="text-xs font-medium text-ink-400 hover:text-ink-950 transition-colors"
                 >
                   Not now
                 </button>
 
-                <div className="flex items-center justify-center gap-1.5 text-[11px] text-zinc-500">
-                  <Lock className="w-3 h-3 text-emerald-500/70" />
+                <div className="flex items-center justify-center gap-1.5 text-[11px] text-ink-400">
+                  <Lock className="w-3 h-3 text-settled-600/80" />
                   <span>Instant reservation • Invitation pass dispatched to your email</span>
                 </div>
               </div>
@@ -417,75 +397,73 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
         {/* ================= STEP 2: SUCCESS ACCESS PASS ================= */}
         {step === 'success' && waitlistData && (
           <div className="flex flex-col items-center text-center py-2 animate-fadeIn">
-            {/* VIP Access Badge */}
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-ember-500/30 text-xs font-mono font-bold mb-4">
-              <span>LAGOS BATCH 1 RESERVED</span>
+            <div className="text-settled-600 text-xs font-mono font-bold tracking-wider uppercase mb-3">
+              Lagos Batch 1 Reserved
             </div>
 
-            {/* Queue Number */}
-            <div className="text-5xl font-black text-white tracking-tight mb-2 font-mono">
+            <div className="text-5xl font-black text-ink-950 tracking-tight mb-2 font-mono">
               #{waitlistData.position.toLocaleString()}
             </div>
 
-            <h3 className="text-xl font-bold text-white mb-1.5">
-              You're officially on the waitlist!
+            <h3 className="text-xl font-bold text-ink-950 mb-1.5">
+              You&apos;re officially on the waitlist!
             </h3>
-            <p className="text-xs text-zinc-400 max-w-xs mb-6 leading-relaxed">
-              Your VIP onboarding pass has been dispatched to{' '}
-              <strong className="text-zinc-200">{email}</strong>.
+            <p className="text-xs text-ink-700 max-w-xs mb-6 leading-relaxed">
+              Your early access onboarding pass has been dispatched to{' '}
+              <strong className="text-ink-950">{email}</strong>.
             </p>
 
             {/* Ticket Card Details */}
-            <div className="w-full bg-[#141822] rounded-2xl border border-white/10 p-4 mb-5 text-left space-y-2.5 text-xs">
-              <div className="flex items-center justify-between pb-2 border-b border-white/[0.06]">
-                <span className="text-zinc-400">Reserved Tier:</span>
-                <span className="font-bold text-ember-400 uppercase font-mono">
-                  {selectedPlan} Plan
+            <div className="w-full bg-paper-50 rounded-2xl border border-ink-950/10 p-4 mb-5 text-left space-y-2.5 text-xs">
+              <div className="flex items-center justify-between pb-2 border-b border-ink-950/8">
+                <span className="text-ink-400">Access Cohort:</span>
+                <span className="font-bold text-ember-600 uppercase font-mono">
+                  Lagos Batch 1
                 </span>
               </div>
-              <div className="flex items-center justify-between pb-2 border-b border-white/[0.06]">
-                <span className="text-zinc-400">Store / Merchant:</span>
-                <span className="font-semibold text-white truncate max-w-[170px]">
+              <div className="flex items-center justify-between pb-2 border-b border-ink-950/8">
+                <span className="text-ink-400">Store / Merchant:</span>
+                <span className="font-semibold text-ink-950 truncate max-w-[170px]">
                   {storeName || 'Verified Merchant'}
                 </span>
               </div>
-              <div className="flex items-center justify-between pb-2 border-b border-white/[0.06]">
-                <span className="text-zinc-400">Product Category:</span>
-                <span className="text-zinc-300 font-medium">
+              <div className="flex items-center justify-between pb-2 border-b border-ink-950/8">
+                <span className="text-ink-400">Product Category:</span>
+                <span className="text-ink-700 font-medium">
                   {CATEGORIES.find((c) => c.id === category)?.label || category}
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-zinc-400">WhatsApp Phone:</span>
-                <span className="font-mono text-zinc-300">{phone}</span>
+                <span className="text-ink-400">WhatsApp Phone:</span>
+                <span className="font-mono text-ink-950">{phone}</span>
               </div>
             </div>
 
             {/* Referral Code Box */}
-            <div className="w-full bg-[#090B0F] rounded-2xl border border-white/10 p-3.5 mb-5 text-left">
-              <div className="text-[10px] text-zinc-400 font-mono uppercase mb-1.5 flex items-center justify-between">
+            <div className="w-full bg-paper-100/70 rounded-2xl border border-ink-950/10 p-3.5 mb-5 text-left">
+              <div className="text-[10px] text-ink-700 font-mono uppercase mb-1.5 flex items-center justify-between">
                 <span>Skip 50 spots per merchant referral:</span>
-                <span className="text-ember-400 font-bold">{waitlistData.referralCode}</span>
+                <span className="text-ember-600 font-bold">{waitlistData.referralCode}</span>
               </div>
               <div className="flex items-center gap-2">
                 <input
                   type="text"
                   readOnly
                   value={waitlistData.referralLink}
-                  className="flex-1 bg-transparent text-xs text-zinc-300 font-mono outline-none truncate"
+                  className="flex-1 bg-transparent text-xs text-ink-950 font-mono outline-none truncate"
                 />
                 <button
                   onClick={handleCopy}
-                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white font-medium flex items-center gap-1 transition-colors flex-shrink-0"
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-paper-50 border border-ink-950/10 text-xs text-ink-950 font-medium flex items-center gap-1 transition-colors flex-shrink-0 shadow-sm"
                 >
                   {copiedLink ? (
                     <>
-                      <Check className="w-3.5 h-3.5 text-ember-400" />
-                      <span className="text-ember-400">Copied</span>
+                      <Check className="w-3.5 h-3.5 text-settled-600" />
+                      <span className="text-settled-600">Copied</span>
                     </>
                   ) : (
                     <>
-                      <Copy className="w-3.5 h-3.5" />
+                      <Copy className="w-3.5 h-3.5 text-ink-700" />
                       <span>Copy</span>
                     </>
                   )}
@@ -496,9 +474,9 @@ export const WaitlistModal: React.FC<WaitlistModalProps> = ({
             {/* Share to WhatsApp Button */}
             <button
               onClick={handleShareWhatsApp}
-              className="w-full h-12 rounded-xl font-bold text-xs sm:text-sm text-black bg-[#25D366] hover:bg-[#20ba59] transition-all flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 active:scale-[0.99] cursor-pointer"
+              className="w-full h-12 rounded-xl font-bold text-xs sm:text-sm text-white bg-[#1FA855] hover:bg-[#198f47] transition-all flex items-center justify-center gap-2 shadow-lg shadow-[#1FA855]/20 active:scale-[0.98] cursor-pointer"
             >
-              <Share2 className="w-4 h-4 text-black" />
+              <Share2 className="w-4 h-4 text-white" />
               <span>Share Pass with Merchants on WhatsApp</span>
             </button>
           </div>
