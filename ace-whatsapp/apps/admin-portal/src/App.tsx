@@ -1,163 +1,451 @@
-import { useState, useEffect } from "react";
-import { BrowserRouter, Routes, Route, Link, useNavigate, Navigate } from "react-router-dom";
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip as ChartTooltip, ResponsiveContainer, PieChart, Pie, Cell } from "recharts";
-import { LayoutDashboard, Users, LogOut, Smartphone, Zap, CheckCircle2, MessageSquare, RefreshCw, ShoppingBag, ShieldCheck } from "lucide-react";
-import { api, type Merchant, type Product, type StatusLogEntry, type QueueItem, type VendorSummary } from "./api";
+import { useEffect, useState } from "react";
+import { BrowserRouter, Navigate, Route, Routes, Link, useLocation } from "react-router-dom";
+import { BarChart, Bar, XAxis, YAxis, Tooltip as ChartTooltip, ResponsiveContainer, CartesianGrid } from "recharts";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  CreditCard,
+  DollarSign,
+  Eye,
+  FileText,
+  KeyRound,
+  Lock,
+  LogOut,
+  Mail,
+  Moon,
+  PauseCircle,
+  RefreshCw,
+  Settings,
+  ShieldCheck,
+  Sun,
+  Tag,
+  Users,
+  XCircle,
+} from "lucide-react";
+import { adminApi, setAdminSessionToken, type AdminProfile } from "./adminApi";
 
-const DEMO_ID = "11111111-1111-1111-1111-111111111111";
+function formatUsdMinor(minor: number): string {
+  return `$${(Number(minor || 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
+}
+
+function StatusBadge({ state }: { state: string }) {
+  const s = String(state || "unknown").toLowerCase();
+  const cfg =
+    s === "connected" || s === "active" || s === "approved" || s === "success"
+      ? { bg: "var(--success-soft)", color: "var(--success)", icon: CheckCircle2 }
+      : s === "degraded" || s === "reconnecting" || s === "pending_approval" || s === "pending"
+        ? { bg: "var(--warning-soft)", color: "var(--warning)", icon: AlertTriangle }
+        : s === "paused"
+          ? { bg: "var(--info-soft)", color: "var(--info)", icon: PauseCircle }
+          : { bg: "var(--danger-soft)", color: "var(--danger)", icon: XCircle };
+  const Icon = cfg.icon;
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 5,
+        padding: "2px 8px",
+        borderRadius: "var(--radius-sm)",
+        background: cfg.bg,
+        color: cfg.color,
+        fontWeight: 600,
+        fontSize: 12,
+      }}
+    >
+      <Icon size={13} />
+      <span>{s}</span>
+    </span>
+  );
+}
 
 export function App() {
+  const [admin, setAdmin] = useState<AdminProfile | null>(null);
+  const [dark, setDark] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+  }, [dark]);
+
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/login" element={<Login />} />
-        <Route path="/*" element={<AuthGuard><DashboardLayout /></AuthGuard>} />
+        <Route
+          path="/login"
+          element={
+            admin ? (
+              <Navigate to="/" replace />
+            ) : (
+              <LoginView onLogin={setAdmin} />
+            )
+          }
+        />
+        <Route
+          path="/*"
+          element={
+            !admin ? (
+              <Navigate to="/login" replace />
+            ) : admin.mustChangePassword ? (
+              <ForcePasswordChangeView onDone={(nextAdmin) => setAdmin(nextAdmin)} />
+            ) : admin.requiresTwoFactorSetup && !admin.twoFactorEnabled ? (
+              <MandatoryTotpSetupView onDone={(nextAdmin) => setAdmin(nextAdmin)} />
+            ) : (
+              <PortalShell
+                admin={admin}
+                dark={dark}
+                onToggleDark={() => setDark((d) => !d)}
+                onLogout={async () => {
+                  await adminApi.logout().catch(() => {});
+                  setAdminSessionToken(null);
+                  setAdmin(null);
+                }}
+              />
+            )
+          }
+        />
       </Routes>
     </BrowserRouter>
   );
 }
 
-function AuthGuard({ children }: { children: React.ReactNode }) {
-  const token = localStorage.getItem("ace_admin_token");
+function LoginView({ onLogin }: { onLogin: (a: AdminProfile) => void }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [useRecovery, setUseRecovery] = useState(false);
+  const [needsTotp, setNeedsTotp] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
-  if (!token) {
-    return <Navigate to="/login" replace />;
-  }
-
-  return <>{children}</>;
-}
-
-function Login() {
-  const [merchantId, setMerchantId] = useState(DEMO_ID);
-  const navigate = useNavigate();
-
-  const handleLogin = async () => {
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
     try {
-      const res = await fetch("http://localhost:3004/auth/token", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ merchantId, role: "admin" })
+      const res = await adminApi.login({
+        email,
+        password,
+        totpCode: needsTotp && !useRecovery ? totpCode : undefined,
+        recoveryCode: needsTotp && useRecovery ? totpCode : undefined,
       });
-      const data = await res.json();
-      if (data.token) {
-        localStorage.setItem("ace_admin_token", data.token);
-        navigate("/");
-      }
-    } catch (e) {
-      alert("Login error: " + String(e));
+      setAdminSessionToken(res.sessionToken);
+      onLogin(res.admin);
+    } catch (err: any) {
+      if (err?.code === "TOTP_REQUIRED") setNeedsTotp(true);
+      setError(err?.message || "Sign-in failed");
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
-    <div style={{ ...S.page, display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
-      <div style={{ ...S.card, width: 420, textAlign: 'center', padding: 32 }}>
-        <div style={{ display: 'inline-flex', padding: 12, borderRadius: 16, background: '#0b3a22', color: '#fff', marginBottom: 16 }}>
-          <Zap size={28} />
+    <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 16 }}>
+      <form onSubmit={submit} className="panel" style={{ width: "100%", maxWidth: 420, padding: 24 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
+          <ShieldCheck size={24} color="var(--primary)" />
+          <h1 style={{ margin: 0, fontSize: 20 }}>Biblo Admin Portal</h1>
         </div>
-        <h2 style={{ color: '#0b3a22', margin: '0 0 8px' }}>ACE Admin Portal</h2>
-        <p style={{ color: '#5a6b62', fontSize: 14, margin: '0 0 24px' }}>Automated Commerce Engine Control Plane</p>
-        <input
-          style={{ ...S.input, width: '100%', marginBottom: 16, boxSizing: 'border-box' }}
-          value={merchantId}
-          onChange={e => setMerchantId(e.target.value)}
-          placeholder="Admin / Merchant ID"
-        />
-        <button style={{ ...S.btn, width: '100%', padding: '12px 16px' }} onClick={handleLogin}>Authenticate</button>
+        <p style={{ color: "var(--text-muted)", marginTop: 0 }}>
+          Closed control plane · Seeded super admin + 2FA enforced
+        </p>
+        {error && (
+          <div style={{ background: "var(--danger-soft)", color: "var(--danger)", padding: 10, borderRadius: 8, marginBottom: 12 }}>
+            {error}
+          </div>
+        )}
+        <label style={{ display: "block", marginBottom: 10 }}>
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Admin Email</div>
+          <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+        </label>
+        <label style={{ display: "block", marginBottom: 12 }}>
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Password</div>
+          <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+        </label>
+        {needsTotp && (
+          <div style={{ marginBottom: 12 }}>
+            <label style={{ display: "block", marginBottom: 6 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                {useRecovery ? "Single-Use Recovery Code" : "6-Digit Authenticator Code"}
+              </div>
+              <input
+                className="input mono"
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                placeholder={useRecovery ? "A1B2C3D4" : "123456"}
+                required
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                setUseRecovery((v) => !v);
+                setTotpCode("");
+              }}
+              style={{ background: "none", border: "none", color: "var(--primary)", cursor: "pointer", padding: 0, fontSize: 12 }}
+            >
+              {useRecovery ? "Use authenticator app code instead" : "Lost authenticator? Use a single-use recovery code"}
+            </button>
+          </div>
+        )}
+        <button className="btn btn-primary" style={{ width: "100%", justifyContent: "center" }} disabled={busy}>
+          <Lock size={14} />
+          <span>{busy ? "Signing in..." : "Sign in"}</span>
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function ForcePasswordChangeView({ onDone }: { onDone: (a: AdminProfile) => void }) {
+  const [pw, setPw] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 16 }}>
+      <div className="panel" style={{ maxWidth: 420, width: "100%", padding: 24 }}>
+        <h2 style={{ marginTop: 0 }}>Change Initial Password</h2>
+        <p style={{ color: "var(--text-muted)" }}>Minimum 12 characters; revokes temporary seed credentials.</p>
+        {err && <p style={{ color: "var(--danger)" }}>{err}</p>}
+        <input className="input" type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="New strong passphrase (12+ chars)" style={{ marginBottom: 12 }} />
+        <button
+          className="btn btn-primary"
+          onClick={async () => {
+            try {
+              await adminApi.changePassword(pw);
+              const { admin } = await adminApi.me();
+              onDone(admin);
+            } catch (e: any) {
+              setErr(e?.message || "Failed to update password");
+            }
+          }}
+        >
+          Update Password
+        </button>
       </div>
     </div>
   );
 }
 
-function DashboardLayout() {
-  const navigate = useNavigate();
+function MandatoryTotpSetupView({ onDone }: { onDone: (a: AdminProfile) => void }) {
+  const [secret, setSecret] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    adminApi.setupTotp().then((r) => setSecret(r.manualSecret)).catch((e) => setErr(e?.message));
+  }, []);
+
   return (
-    <div style={{ display: 'flex', minHeight: '100vh', backgroundColor: '#f4f7f5' }}>
-      <aside style={{ width: 260, backgroundColor: '#0b3a22', color: 'white', padding: 24, display: 'flex', flexDirection: 'column' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <Zap size={24} color="#2a9d8f" />
-          <h2 style={{ margin: 0, fontSize: 20, letterSpacing: -0.5 }}>ACE Admin</h2>
+    <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 16 }}>
+      <div className="panel" style={{ maxWidth: 440, width: "100%", padding: 24 }}>
+        <h2 style={{ marginTop: 0 }}>Mandatory 2FA Setup</h2>
+        {recoveryCodes ? (
+          <div>
+            <p style={{ color: "var(--warning)", fontWeight: 600 }}>
+              Save these single-use recovery codes somewhere safe now. They will not be shown again:
+            </p>
+            <div className="mono panel" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, background: "var(--surface-raised)" }}>
+              {recoveryCodes.map((rc) => (
+                <div key={rc}>{rc}</div>
+              ))}
+            </div>
+            <button
+              className="btn btn-primary"
+              style={{ marginTop: 12 }}
+              onClick={async () => {
+                const { admin } = await adminApi.me();
+                onDone(admin);
+              }}
+            >
+              I Saved My Recovery Codes
+            </button>
+          </div>
+        ) : (
+          <>
+            <p style={{ color: "var(--text-muted)" }}>Add this TOTP secret to your authenticator app, then enter the 6-digit code:</p>
+            {secret && <div className="mono panel" style={{ background: "var(--surface-raised)" }}>{secret}</div>}
+            {err && <p style={{ color: "var(--danger)" }}>{err}</p>}
+            <input className="input mono" value={code} onChange={(e) => setCode(e.target.value)} placeholder="6-digit code" style={{ marginBottom: 12 }} />
+            <button
+              className="btn btn-primary"
+              onClick={async () => {
+                try {
+                  const res = await adminApi.confirmTotp(code);
+                  setRecoveryCodes(res.recoveryCodes || []);
+                } catch (e: any) {
+                  setErr(e?.message || "Verification failed");
+                }
+              }}
+            >
+              <KeyRound size={14} /> Enable 2FA & Generate Recovery Codes
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const NAV_GROUPS = [
+  {
+    label: "Operate",
+    items: [
+      { to: "/", title: "Overview", icon: Activity },
+      { to: "/connections", title: "Connections Health", icon: RefreshCw },
+    ],
+  },
+  {
+    label: "Customers",
+    items: [
+      { to: "/merchants", title: "Merchants 360", icon: Users },
+      { to: "/interactions", title: "Interactions", icon: Eye },
+    ],
+  },
+  {
+    label: "Money",
+    items: [
+      { to: "/pricing", title: "Pricing & Price Book", icon: Tag },
+      { to: "/revenue", title: "Revenue (MRR / ARR)", icon: DollarSign },
+      { to: "/costs", title: "Costs & Free-Tier Watch", icon: CreditCard },
+    ],
+  },
+  {
+    label: "Grow",
+    items: [
+      { to: "/campaigns", title: "Mass Email & Promos", icon: Mail },
+      { to: "/telemetry", title: "Telemetry", icon: Activity },
+    ],
+  },
+  {
+    label: "Control",
+    items: [
+      { to: "/settings", title: "Platform Settings", icon: Settings },
+      { to: "/admins", title: "Staff & Approvals", icon: ShieldCheck },
+      { to: "/audit", title: "Audit Log", icon: FileText },
+    ],
+  },
+];
+
+function PortalShell({
+  admin,
+  dark,
+  onToggleDark,
+  onLogout,
+}: {
+  admin: AdminProfile;
+  dark: boolean;
+  onToggleDark: () => void;
+  onLogout: () => void;
+}) {
+  const loc = useLocation();
+  return (
+    <div className="admin-shell">
+      <aside className="admin-sidebar">
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "4px 6px" }}>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 16 }}>Biblo Admin</div>
+            <div style={{ color: "var(--text-muted)", fontSize: 12 }}>{admin.email}</div>
+          </div>
+          <button className="btn" onClick={onToggleDark} aria-label="Toggle color theme" style={{ padding: 6 }}>
+            {dark ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
         </div>
-        <span style={{ fontSize: 12, color: '#8fb89e', marginTop: 4 }}>Merchant & WhatsApp Engine</span>
 
-        <nav style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 40, flex: 1 }}>
-          <Link to="/" style={S.navLink}><LayoutDashboard size={18} /> Data Intelligence</Link>
-          <Link to="/vendor-status" style={S.navLink}><Smartphone size={18} /> WhatsApp Auto-Pairing</Link>
-          <Link to="/merchants" style={S.navLink}><Users size={18} /> Merchants & Catalog</Link>
-        </nav>
+        {NAV_GROUPS.map((g) => (
+          <div key={g.label}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase", padding: "4px 8px" }}>
+              {g.label}
+            </div>
+            {g.items.map((item) => {
+              const active = loc.pathname === item.to;
+              const Icon = item.icon;
+              return (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    textDecoration: "none",
+                    color: active ? "var(--primary)" : "var(--text)",
+                    background: active ? "var(--primary-soft)" : "transparent",
+                    fontWeight: active ? 600 : 500,
+                    fontSize: 13,
+                  }}
+                >
+                  <Icon size={15} />
+                  <span>{item.title}</span>
+                </Link>
+              );
+            })}
+          </div>
+        ))}
 
-        <button style={{ ...S.navLink, background: 'none', border: 'none', textAlign: 'left', cursor: 'pointer', color: '#e76f51', padding: '10px 14px' }} onClick={() => {
-          localStorage.removeItem("ace_admin_token");
-          navigate("/login");
-        }}><LogOut size={18} /> Logout</button>
+        <div style={{ marginTop: "auto" }}>
+          <button className="btn btn-danger" style={{ width: "100%", justifyContent: "center" }} onClick={onLogout}>
+            <LogOut size={14} /> Sign out
+          </button>
+        </div>
       </aside>
-      <main style={{ flex: 1, padding: 40, overflowY: 'auto' }}>
+
+      <main className="admin-main">
         <Routes>
-          <Route path="/" element={<DataIntelligenceDashboard />} />
-          <Route path="/vendor-status" element={<VendorStatusPanel />} />
-          <Route path="/merchants" element={<MerchantManagement />} />
+          <Route path="/" element={<OverviewPage />} />
+          <Route path="/connections" element={<ConnectionsPage />} />
+          <Route path="/merchants" element={<MerchantsPage />} />
+          <Route path="/interactions" element={<InteractionsPage />} />
+          <Route path="/pricing" element={<PricingPage />} />
+          <Route path="/revenue" element={<RevenuePage />} />
+          <Route path="/costs" element={<CostsPage />} />
+          <Route path="/campaigns" element={<CampaignsPage />} />
+          <Route path="/telemetry" element={<TelemetryPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/admins" element={<AdminsAndApprovalsPage />} />
+          <Route path="/audit" element={<AuditPage />} />
         </Routes>
       </main>
     </div>
   );
 }
 
-function DataIntelligenceDashboard() {
-  const [data, setData] = useState<any>(null);
-  const navigate = useNavigate();
+function OverviewPage() {
+  const [rev, setRev] = useState<any>(null);
+  const [conn, setConn] = useState<any>(null);
+  const [costs, setCosts] = useState<any>(null);
 
   useEffect(() => {
-    fetch("http://localhost:3004/telemetry/dashboard", {
-      headers: { "Authorization": `Bearer ${localStorage.getItem("ace_admin_token")}` }
-    })
-      .then(r => {
-        if (r.status === 401) {
-          localStorage.removeItem("ace_admin_token");
-          navigate("/login");
-          return null;
-        }
-        return r.json();
-      })
-      .then(d => {
-        if (d && !d.error) setData(d);
-      })
-      .catch(console.error);
-  }, [navigate]);
+    adminApi.revenueSummary().then(setRev).catch(() => {});
+    adminApi.connectionsHealth().then(setConn).catch(() => {});
+    adminApi.costsSummary().then(setCosts).catch(() => {});
+  }, []);
 
-  if (!data) return <p style={{ color: '#5a6b62' }}>Loading metrics...</p>;
-
-  const COLORS = ['#0b6b3a', '#2a9d8f', '#e9c46a', '#e76f51'];
-
+  const m = rev?.metrics;
   return (
     <div>
-      <h1 style={{ color: '#0b3a22', marginBottom: 24, fontSize: 28 }}>Data Intelligence & Telemetry</h1>
-      <div style={{ display: 'flex', gap: 24 }}>
-        <div style={{ ...S.card, flex: 2 }}>
-          <h3 style={{ margin: '0 0 16px', color: '#0b3a22' }}>Network Price Elasticity Signal</h3>
-          <div style={{ height: 300 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={data.elasticity}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#eef2f0" />
-                <XAxis dataKey="name" stroke="#5a6b62" />
-                <YAxis domain={[0, 1]} stroke="#5a6b62" />
-                <ChartTooltip />
-                <Line type="monotone" dataKey="score" stroke="#0b6b3a" strokeWidth={3} />
-              </LineChart>
-            </ResponsiveContainer>
+      <h1 style={{ marginTop: 0 }}>Operate Overview</h1>
+      <div className="kpi-grid">
+        <div className="panel">
+          <div style={{ color: "var(--text-muted)", fontSize: 12 }}>MRR (Biblo Revenue)</div>
+          <div className="tabular" style={{ fontSize: 24, fontWeight: 700 }}>{m ? formatUsdMinor(m.mrrMinor) : "—"}</div>
+        </div>
+        <div className="panel">
+          <div style={{ color: "var(--text-muted)", fontSize: 12 }}>ARR</div>
+          <div className="tabular" style={{ fontSize: 24, fontWeight: 700 }}>{m ? formatUsdMinor(m.arrMinor) : "—"}</div>
+        </div>
+        <div className="panel">
+          <div style={{ color: "var(--text-muted)", fontSize: 12 }}>Connected / Degraded / Disconnected</div>
+          <div className="tabular" style={{ fontSize: 22, fontWeight: 700 }}>
+            {conn ? `${conn.counts.connected} / ${conn.counts.degraded} / ${conn.counts.disconnected}` : "—"}
           </div>
         </div>
-        <div style={{ ...S.card, flex: 1 }}>
-          <h3 style={{ margin: '0 0 16px', color: '#0b3a22' }}>Negotiation Outcomes</h3>
-          <div style={{ height: 300 }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie data={data.outcomes} cx="50%" cy="50%" innerRadius={60} outerRadius={80} paddingAngle={5} dataKey="value">
-                  {data.outcomes.map((entry: any, index: number) => (
-                    <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                  ))}
-                </Pie>
-                <ChartTooltip />
-              </PieChart>
-            </ResponsiveContainer>
+        <div className="panel">
+          <div style={{ color: "var(--text-muted)", fontSize: 12 }}>Free-Tier Cost Watch (MTD)</div>
+          <div className="tabular" style={{ fontSize: 22, fontWeight: 700 }}>
+            ${Number(costs?.freeTierWatch?.free_tier_cost_usd ?? 0).toFixed(4)} USD
           </div>
         </div>
       </div>
@@ -165,537 +453,590 @@ function DataIntelligenceDashboard() {
   );
 }
 
-// ─── Vendor Status & Auto-Provisioning Panel ──────────────────────────────────
+function ConnectionsPage() {
+  const [data, setData] = useState<{ counts: Record<string, number>; sessions: any[] } | null>(null);
+  const load = () => adminApi.connectionsHealth().then(setData).catch(() => {});
+  useEffect(() => { load(); }, []);
 
-function VendorStatusPanel() {
-  const [vendorList, setVendorList] = useState<VendorSummary[]>([]);
-  const [selectedVendorId, setSelectedVendorId] = useState<string>("");
-  const [status, setStatus] = useState<{ dbStatus: string; inMemory?: boolean; businessLineNumber?: string | null } | null>(null);
-  const [log, setLog] = useState<StatusLogEntry[]>([]);
-  const [queue, setQueue] = useState<QueueItem[]>([]);
-  const [msg, setMsg] = useState("");
-  const [loading, setLoading] = useState(false);
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+        <h1 style={{ margin: 0 }}>Connections Health</h1>
+        <button className="btn" onClick={() => adminApi.sendTestAlert().then(() => load())}>Send Test Alert</button>
+      </div>
+      {data && (
+        <div className="kpi-grid">
+          {["connected", "degraded", "disconnected", "paused", "reconnecting"].map((k) => (
+            <div className="panel" key={k}>
+              <StatusBadge state={k} />
+              <div className="tabular" style={{ fontSize: 24, fontWeight: 700, marginTop: 6 }}>{data.counts[k] ?? 0}</div>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="panel" style={{ overflowX: "auto" }}>
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Merchant</th>
+              <th>Mode</th>
+              <th>State</th>
+              <th>HB Age</th>
+              <th>Reconnects</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(data?.sessions || []).map((s) => (
+              <tr key={s.merchant_id}>
+                <td>{s.merchant_name}</td>
+                <td>{s.connection_mode}</td>
+                <td><StatusBadge state={s.computedState} /></td>
+                <td className="tabular">{s.heartbeatAgeSeconds}s</td>
+                <td className="tabular">{s.reconnect_count ?? 0}</td>
+                <td>
+                  <button
+                    className="btn"
+                    onClick={() => adminApi.controlConnection(s.merchant_id, s.computedState === "paused" ? "resume" : "pause", "Ops review").then(load)}
+                  >
+                    {s.computedState === "paused" ? "Resume" : "Pause"}
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
-  // Auto-provisioning form state
-  const [autoPhone, setAutoPhone] = useState("234");
-  const [merchantName, setMerchantName] = useState("");
-  const [dialect, setDialect] = useState("pidgin");
-  const [pairCode, setPairCode] = useState("");
+function MerchantsPage() {
+  const [rows, setRows] = useState<any[]>([]);
+  useEffect(() => { adminApi.merchants().then((r) => setRows(r.merchants)).catch(() => {}); }, []);
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <h1 style={{ marginTop: 0 }}>Merchants Directory</h1>
+        <a className="btn" href={adminApi.exportCsvUrl("merchants")} target="_blank" rel="noreferrer">
+          Download CSV
+        </a>
+      </div>
+      <div className="panel" style={{ overflowX: "auto" }}>
+        <table className="data-table">
+          <thead>
+            <tr><th>Business</th><th>Tier</th><th>Session</th><th>City</th><th>Language</th><th>AI Cost MTD</th></tr>
+          </thead>
+          <tbody>
+            {rows.map((m) => (
+              <tr key={m.id}>
+                <td><strong>{m.name}</strong><div className="mono">{m.id}</div></td>
+                <td>{m.subscription_tier}</td>
+                <td><StatusBadge state={m.session_status || "disconnected"} /></td>
+                <td>{m.city_area || "—"}</td>
+                <td>{m.preferred_language}</td>
+                <td className="tabular">${Number(m.ai_cost_month_usd || 0).toFixed(4)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
-  const refreshVendors = async () => {
-    try {
-      const list = await api.listVendors();
-      setVendorList(list || []);
-      if (list && list.length > 0 && !selectedVendorId) {
-        setSelectedVendorId(list[0].vendor_id);
-        loadVendorData(list[0].vendor_id);
-      }
-    } catch (e) {
-      console.warn("Failed to list vendors", e);
-    }
-  };
+function InteractionsPage() {
+  const [merchants, setMerchants] = useState<any[]>([]);
+  const [merchantId, setMerchantId] = useState("");
+  const [reasonCode, setReasonCode] = useState("support");
+  const [note, setNote] = useState("");
+  const [threads, setThreads] = useState<{ watermark: string; traces: any[]; leadMessages: any[] } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    refreshVendors();
+    adminApi.merchants().then((r) => {
+      const list = r.merchants || [];
+      setMerchants(list);
+      if (list[0]?.id) setMerchantId(list[0].id);
+    }).catch(() => {});
   }, []);
 
-  const loadVendorData = async (vId: string) => {
-    if (!vId) return;
-    setSelectedVendorId(vId);
-    setLoading(true);
-    try {
-      const [s, l, q] = await Promise.all([
-        api.getVendorStatus(vId).catch(() => null),
-        api.getStatusLog(vId).catch(() => []),
-        api.getQueue(vId).catch(() => []),
-      ]);
-      if (s) setStatus(s);
-      setLog(l || []);
-      setQueue(q || []);
-    } catch (e) {
-      setMsg("Error loading vendor: " + String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // 1-Click Instant Auto-Provisioning & Pairing
-  const handleAutoProvision = async () => {
-    const cleanPhone = autoPhone.replace(/^\+/, "").replace(/\s/g, "");
-    if (!/^\d{11,15}$/.test(cleanPhone)) {
-      setMsg("⚠️ Invalid phone format. Please enter a valid WhatsApp phone number with country code (e.g. 2348012345678)");
+  const inspect = async () => {
+    setErr(null);
+    if (!merchantId.trim()) {
+      setErr("Select a merchant account first.");
       return;
     }
-
-    setLoading(true);
-    setMsg("⚡ Auto-provisioning merchant, vendor, pricing rules, and generating WhatsApp code...");
-    setPairCode("");
-
-    try {
-      const res = await api.autoPair({
-        phoneNumber: cleanPhone,
-        merchantName: merchantName.trim() || undefined,
-        dialect: dialect || "pidgin",
-      });
-
-      if (res.ok && res.code) {
-        setPairCode(res.code);
-        if (res.vendorId) {
-          setSelectedVendorId(res.vendorId);
-          loadVendorData(res.vendorId);
-        }
-        await refreshVendors();
-        setMsg(`✅ Auto-provisioned successfully! Enter the 8-digit code below into WhatsApp.`);
-
-        // Auto-poll status every 4s for 60s
-        const pollId = setInterval(() => {
-          if (res.vendorId) loadVendorData(res.vendorId);
-        }, 4000);
-        setTimeout(() => clearInterval(pollId), 60000);
-      } else {
-        setMsg("❌ Provisioning error: " + (res.error || "Unknown"));
-      }
-    } catch (e) {
-      setMsg("❌ Provisioning failed: " + String(e));
-    } finally {
-      setLoading(false);
+    if (note.trim().length < 4) {
+      setErr("Enter an inspection reason note (at least 4 characters).");
+      return;
     }
-  };
-
-  const triggerCron = async () => {
-    setMsg("🚀 Triggering Status posting cron...");
     try {
-      const res = await api.triggerStatusCron();
-      if (res.ok) {
-        setMsg("✅ Status cron executed! Refreshing logs in 3s...");
-        setTimeout(() => {
-          if (selectedVendorId) loadVendorData(selectedVendorId);
-        }, 3000);
-      }
-    } catch (e) {
-      setMsg("Error triggering cron: " + String(e));
+      const { grant } = await adminApi.requestInteractionGrant(merchantId, reasonCode, note);
+      const data = await adminApi.fetchRedactedThreads(merchantId, grant.id);
+      setThreads(data);
+    } catch (e: any) {
+      setErr(e?.message || "Failed to acquire grant");
     }
-  };
-
-  const approve = async (queueId: string) => {
-    if (!selectedVendorId) return;
-    setMsg("Approving...");
-    try {
-      await api.approveQueueItem(selectedVendorId, queueId);
-      const q = await api.getQueue(selectedVendorId);
-      setQueue(q);
-      setMsg("Approved ✅");
-    } catch (e) {
-      setMsg("Approval error: " + String(e));
-    }
-  };
-
-  const sessionColor = (dbStatus?: string) => {
-    if (dbStatus === "connected") return "#0b6b3a";
-    if (dbStatus === "reconnecting") return "#e9c46a";
-    if (dbStatus === "logged_out") return "#e76f51";
-    return "#5a6b62";
   };
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
-        <div>
-          <h1 style={{ color: "#0b3a22", margin: "0 0 6px", fontSize: 28 }}>WhatsApp Business Line & Auto-Provisioning</h1>
-          <p style={{ color: "#5a6b62", margin: 0, fontSize: 14 }}>
-            Instant zero-config onboarding: supply any phone number to provision merchant identity, pricing rules, dialect, and WhatsApp socket.
-          </p>
-        </div>
-        <button style={S.btnGhost} onClick={refreshVendors}><RefreshCw size={16} /> Refresh Directory</button>
-      </div>
-
-      {msg && (
-        <div style={{ background: msg.startsWith("❌") ? "#fce8e6" : msg.startsWith("⚠️") ? "#fef3d6" : "#e6f4ea", color: msg.startsWith("❌") ? "#c5221f" : msg.startsWith("⚠️") ? "#b06000" : "#137333", padding: 14, borderRadius: 10, marginBottom: 24, fontWeight: 600, border: "1px solid rgba(0,0,0,0.06)" }}>
-          {msg}
-        </div>
-      )}
-
-      {/* ── 1-Step Auto-Provisioning Card ── */}
-      <section style={{ ...S.card, border: "2px solid #0b6b3a", background: "linear-gradient(180deg, #ffffff 0%, #f6faf7 100%)" }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-          <div style={{ background: '#0b6b3a', color: 'white', padding: 8, borderRadius: 10 }}>
-            <Zap size={22} />
-          </div>
-          <div>
-            <h3 style={{ margin: 0, color: '#0b3a22', fontSize: 18 }}>Instant 1-Step WhatsApp Auto-Provisioning</h3>
-            <span style={{ fontSize: 13, color: '#5a6b62' }}>Automatically provisions PostgreSQL merchant ID, vendor ID, pricing rules, and issues WhatsApp pairing code</span>
-          </div>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '2fr 2fr 1.5fr auto', gap: 12, alignItems: 'flex-end', marginTop: 16 }}>
-          <div>
-            <label style={S.label}>WhatsApp Phone Number (E.164)</label>
-            <input
-              style={S.input}
-              value={autoPhone}
-              onChange={e => setAutoPhone(e.target.value)}
-              placeholder="e.g. 2349064982841"
-            />
-          </div>
-          <div>
-            <label style={S.label}>Store / Merchant Name (Optional)</label>
-            <input
-              style={S.input}
-              value={merchantName}
-              onChange={e => setMerchantName(e.target.value)}
-              placeholder="e.g. Biblio Store"
-            />
-          </div>
-          <div>
-            <label style={S.label}>Cultural Dialect Voice</label>
-            <select
-              style={S.select}
-              value={dialect}
-              onChange={e => setDialect(e.target.value)}
-            >
-              <option value="pidgin">Nigerian Pidgin (Default)</option>
-              <option value="yoruba">Yoruba-inflected</option>
-              <option value="igbo">Igbo-inflected</option>
-              <option value="hausa">Hausa-inflected</option>
-              <option value="english">Nigerian English</option>
-            </select>
-          </div>
-          <button
-            style={{ ...S.btn, padding: "12px 20px", display: "flex", alignItems: "center", gap: 8, height: 42, background: "#0b6b3a" }}
-            onClick={handleAutoProvision}
-            disabled={loading}
-          >
-            <Zap size={18} /> {loading ? "Generating..." : "Auto-Provision & Pair"}
-          </button>
-        </div>
-
-        {/* Pairing Code Display Modal / Box */}
-        {pairCode && (
-          <div style={{ marginTop: 24, padding: 24, background: "#ffffff", borderRadius: 12, border: "2px dashed #0b6b3a", textAlign: "center" }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, background: '#e6f4ea', color: '#137333', padding: '6px 14px', borderRadius: 20, fontSize: 13, fontWeight: 700, marginBottom: 12 }}>
-              <CheckCircle2 size={16} /> WhatsApp 8-Digit Pairing Code Ready
-            </div>
-            <div style={{ fontSize: 40, fontWeight: 900, letterSpacing: 10, color: "#0b3a22", fontFamily: "monospace", margin: "8px 0" }}>
-              {pairCode}
-            </div>
-            <div style={{ maxWidth: 540, margin: "12px auto 0", fontSize: 13, color: "#5a6b62", lineHeight: 1.6, textAlign: 'left', background: '#f8faf9', padding: 14, borderRadius: 8 }}>
-              <strong>Follow these steps on your WhatsApp phone:</strong>
-              <ol style={{ margin: "6px 0 0", paddingLeft: 20 }}>
-                <li>Open WhatsApp on phone <strong>+{autoPhone.replace(/^\+/, '')}</strong></li>
-                <li>Go to <strong>Settings</strong> (or <strong>⋮</strong> on Android) &gt; <strong>Linked Devices</strong></li>
-                <li>Tap <strong>Link a Device</strong> &gt; Select <strong>"Link with phone number instead"</strong></li>
-                <li>Enter the 8-character code: <strong>{pairCode}</strong></li>
-              </ol>
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* ── Registered Vendors Directory Table ── */}
-      <section style={S.card}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-          <h3 style={{ margin: 0, color: '#0b3a22' }}>Provisioned WhatsApp Business Lines ({vendorList.length})</h3>
-        </div>
-
-        {vendorList.length === 0 ? (
-          <p style={{ color: "#5a6b62", margin: 0 }}>No vendors provisioned yet. Use the 1-Step form above to auto-provision your first line.</p>
-        ) : (
-          <table style={S.table}>
-            <thead>
-              <tr>
-                <th style={S.th}>Merchant / Store</th>
-                <th style={S.th}>WhatsApp Number</th>
-                <th style={S.th}>Status</th>
-                <th style={S.th}>Dialect</th>
-                <th style={S.th}>Auto-Status</th>
-                <th style={S.th}>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {vendorList.map((v) => {
-                const isSelected = selectedVendorId === v.vendor_id;
-                return (
-                  <tr key={v.vendor_id} style={{ background: isSelected ? "#eef7f2" : "transparent" }}>
-                    <td style={{ ...S.td, fontWeight: 700 }}>{v.merchant_name || "Biblio Merchant"}</td>
-                    <td style={S.td}>+{v.business_line_number || v.personal_number || "—"}</td>
-                    <td style={S.td}>
-                      <span style={{ background: sessionColor(v.session_status), color: "#fff", padding: "3px 10px", borderRadius: 12, fontSize: 11, fontWeight: 700 }}>
-                        {v.session_status.toUpperCase()}
-                      </span>
-                    </td>
-                    <td style={S.td}><span style={{ textTransform: 'capitalize' }}>{v.dialect || "pidgin"}</span></td>
-                    <td style={S.td}>{v.auto_status_enabled ? "✅ Enabled" : "⏸️ Disabled"}</td>
-                    <td style={S.td}>
-                      <button
-                        style={isSelected ? S.btn : S.btnGhost}
-                        onClick={() => loadVendorData(v.vendor_id)}
-                      >
-                        {isSelected ? "Active Inspect" : "Inspect"}
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        )}
-      </section>
-
-      {/* ── Active Line Health & Stateful Business Mode Card ── */}
-      {status && (
-        <section style={S.card}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-            <div>
-              <h3 style={{ margin: "0 0 4px", color: '#0b3a22' }}>Live Session Health & Note-to-Self Control</h3>
-              <span style={{ fontSize: 13, color: '#5a6b62' }}>Vendor ID: {selectedVendorId}</span>
-            </div>
-            <button style={{ ...S.btn, background: "#2a9d8f", display: 'flex', alignItems: 'center', gap: 6 }} onClick={triggerCron}>
-              <Zap size={16} /> Trigger Status Posting Cron
-            </button>
-          </div>
-
-          <div style={{ display: "flex", gap: 20, alignItems: "center", flexWrap: "wrap", marginBottom: 20, padding: 16, background: '#f8faf9', borderRadius: 10 }}>
-            <div style={{ background: sessionColor(status.dbStatus), color: "white", borderRadius: 20, padding: "6px 16px", fontWeight: 800, fontSize: 13 }}>
-              {status.dbStatus.toUpperCase()}
-            </div>
-            <span style={{ color: "#0b3a22", fontSize: 14, fontWeight: 600 }}>
-              {status.inMemory ? "⚡ Baileys WebSocket In-Memory: CONNECTED" : "📦 No active in-process socket"}
-            </span>
-            {status.businessLineNumber && (
-              <span style={{ color: "#5a6b62", fontSize: 14, fontWeight: 700 }}>
-                📱 +{status.businessLineNumber}
-              </span>
-            )}
-          </div>
-
-          {/* Stateful Business Mode User Guidance */}
-          <div style={{ background: '#eef4fd', border: '1px solid #c8dafc', borderRadius: 10, padding: 16, display: 'flex', gap: 14, alignItems: 'flex-start' }}>
-            <div style={{ background: '#1a73e8', color: 'white', padding: 8, borderRadius: 8, marginTop: 2 }}>
-              <MessageSquare size={20} />
-            </div>
-            <div>
-              <h4 style={{ margin: "0 0 4px", color: '#174ea6' }}>Stateful "Note-to-Self" WhatsApp Business Mode</h4>
-              <p style={{ margin: 0, fontSize: 13, color: '#185abc', lineHeight: 1.5 }}>
-                To manage inventory directly from your WhatsApp: open your <strong>"Message yourself"</strong> chat and type <strong><code>business</code></strong>.
-                All product images, voice notes, and price descriptions will be automatically parsed and posted to WhatsApp Status until you type <strong><code>end-business</code></strong>.
-              </p>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* ── Status Approval Queue ── */}
-      {queue.length > 0 && (
-        <section style={S.card}>
-          <h3 style={{ margin: "0 0 16px", color: '#0b3a22' }}>Pending Status Approval ({queue.length})</h3>
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            {queue.map((item) => (
-              <div key={item.id} style={{ display: "flex", alignItems: "center", gap: 16, padding: 14, borderRadius: 10, background: "#f8faf9", border: "1px solid #e3e8e5" }}>
-                {item.image_url && (
-                  <img src={item.image_url} alt={item.product_name ?? item.sku} style={{ width: 64, height: 64, objectFit: "cover", borderRadius: 8 }} />
-                )}
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontWeight: 700, marginBottom: 2 }}>{item.product_name ?? item.sku}</div>
-                  <div style={{ fontSize: 13, color: "#5a6b62", whiteSpace: "pre-line" }}>{item.caption}</div>
-                  <div style={{ fontSize: 11, color: "#aab8b2", marginTop: 4 }}>Queued {new Date(item.queued_at).toLocaleString()}</div>
-                </div>
-                <button id={`approve-${item.id}`} style={{ ...S.btn, fontSize: 13 }} onClick={() => approve(item.id)}>
-                  Approve & Post ✅
-                </button>
-              </div>
+      <h1 style={{ marginTop: 0 }}>Controlled Interaction Inspection (§9)</h1>
+      <p style={{ color: "var(--text-muted)" }}>Requires 2FA + logged reason for a 30-minute grant. Shopper PII is redacted automatically.</p>
+      <div className="panel" style={{ display: "grid", gap: 10, maxWidth: 560 }}>
+        {merchants.length > 0 ? (
+          <select className="input" value={merchantId} onChange={(e) => setMerchantId(e.target.value)}>
+            {merchants.map((m) => (
+              <option key={m.id} value={m.id}>{m.name} ({m.id.slice(0, 8)}…)</option>
             ))}
-          </div>
-        </section>
-      )}
-
-      {/* ── Status Posting History ── */}
-      {log.length > 0 && (
-        <section style={S.card}>
-          <h3 style={{ margin: "0 0 16px", color: '#0b3a22' }}>Status Posting History ({log.length})</h3>
-          <table style={S.table}>
-            <thead>
-              <tr>
-                <th style={S.th}>Image</th>
-                <th style={S.th}>Product</th>
-                <th style={S.th}>Caption</th>
-                <th style={S.th}>Posted At</th>
-              </tr>
-            </thead>
-            <tbody>
-              {log.map((entry, i) => (
-                <tr key={i}>
-                  <td style={S.td}>
-                    {entry.image_url
-                      ? <img src={entry.image_url} alt={entry.product_name ?? entry.sku} style={{ width: 48, height: 48, objectFit: "cover", borderRadius: 6 }} />
-                      : "—"}
-                  </td>
-                  <td style={S.td}>{entry.product_name ?? entry.sku}</td>
-                  <td style={{ ...S.td, fontSize: 13, color: "#5a6b62", whiteSpace: "pre-line", maxWidth: 300 }}>{entry.caption}</td>
-                  <td style={S.td}>{new Date(entry.posted_at).toLocaleString()}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
+          </select>
+        ) : (
+          <input className="input mono" value={merchantId} onChange={(e) => setMerchantId(e.target.value)} placeholder="Merchant UUID" />
+        )}
+        <select className="input" value={reasonCode} onChange={(e) => setReasonCode(e.target.value)}>
+          <option value="support">Support</option>
+          <option value="abuse">Abuse investigation</option>
+          <option value="quality">Quality review</option>
+          <option value="dispute">Dispute</option>
+          <option value="security">Security</option>
+        </select>
+        <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Access reason note" />
+        <button className="btn btn-primary" onClick={inspect}>Request 30-min Grant & Inspect (Redacted)</button>
+        {err && <div style={{ color: "var(--danger)" }}>{err}</div>}
+      </div>
+      {threads && (
+        <div className="panel">
+          <div className="mono" style={{ color: "var(--warning)", marginBottom: 8 }}>{threads.watermark}</div>
+          <h3>Recent Lead Messages ({threads.leadMessages.length})</h3>
+          {threads.leadMessages.map((m) => (
+            <div key={m.id} style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
+              <strong>{m.channel} · {m.direction}</strong>
+              <div>{m.body_text}</div>
+            </div>
+          ))}
+        </div>
       )}
     </div>
   );
 }
 
-// ─── Merchant Management & Catalog Tab ───────────────────────────────────────
-
-function MerchantManagement() {
-  const [merchants, setMerchants] = useState<Merchant[]>([]);
-  const [selectedId, setSelectedId] = useState(DEMO_ID);
-  const [merchant, setMerchant] = useState<Merchant | null>(null);
-  const [products, setProducts] = useState<Product[]>([]);
-  const [msg, setMsg] = useState<string>("");
-
-  const refreshMerchants = async () => {
-    try {
-      const list = await api.listMerchants();
-      setMerchants(list || []);
-      if (list && list.length > 0) {
-        setSelectedId(list[0].id);
-        load(list[0].id);
-      } else {
-        load(DEMO_ID);
-      }
-    } catch {
-      load(DEMO_ID);
-    }
+function PricingPage() {
+  const [cat, setCat] = useState<any>(null);
+  const [billing, setBilling] = useState<any>(null);
+  const [recon, setRecon] = useState<any>(null);
+  const [dunningNotice, setDunningNotice] = useState<string | null>(null);
+  const load = () => {
+    adminApi.pricingCatalogue().then(setCat).catch(() => {});
+    adminApi.billingInvoices().then(setBilling).catch(() => {});
+    adminApi.reconciliation().then(setRecon).catch(() => {});
   };
+  useEffect(() => { load(); }, []);
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <h1 style={{ marginTop: 0 }}>Pricing, Billing, Invoices & Reconciliation (§6)</h1>
+        <button
+          className="btn btn-primary"
+          onClick={() =>
+            adminApi.runDunning().then((r) => {
+              setDunningNotice(
+                `Checked ${r.result.checked} subs • retried ${r.result.retried} • downgraded ${r.result.downgradedToStarter} • price notices ${r.result.priceChangeNoticesDue}`,
+              );
+              load();
+            })
+          }
+        >
+          Run Dunning Sweep
+        </button>
+      </div>
+      {dunningNotice && <div className="panel" style={{ color: "var(--success)" }}>{dunningNotice}</div>}
+      <div className="panel" style={{ overflowX: "auto" }}>
+        <h3>Price Book Versions (USD $8.99/mo · $100/yr + Local Currencies)</h3>
+        <table className="data-table">
+          <thead><tr><th>Plan</th><th>Currency</th><th>Interval</th><th>Amount (minor units)</th><th>Ver</th></tr></thead>
+          <tbody>
+            {(cat?.priceBook || []).map((row: any) => (
+              <tr key={row.id}>
+                <td>{row.plan_name}</td>
+                <td>{row.currency}</td>
+                <td>{row.billing_interval}</td>
+                <td className="tabular">{row.amount_minor}</td>
+                <td className="tabular">v{row.version}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="panel" style={{ overflowX: "auto" }}>
+        <h3>Plan Allowances & Cap Behaviors</h3>
+        <table className="data-table">
+          <thead><tr><th>Plan</th><th>Meter</th><th>Monthly Allowance</th><th>At Limit</th></tr></thead>
+          <tbody>
+            {(cat?.allowances || []).map((a: any, idx: number) => (
+              <tr key={`${a.plan_id}-${a.meter_code}-${idx}`}>
+                <td>{a.plan_code}</td>
+                <td>{a.meter_name}</td>
+                <td className="tabular">{a.amount}</td>
+                <td>{a.cap_behavior}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="panel" style={{ overflowX: "auto" }}>
+        <h3>Invoices, Credit Notes & Reconciliation ({recon?.mismatches?.length ?? 0} mismatches)</h3>
+        <table className="data-table">
+          <thead><tr><th>Invoice</th><th>Merchant</th><th>Currency</th><th>Total (minor)</th><th>Status</th><th>Document</th></tr></thead>
+          <tbody>
+            {(billing?.invoices || []).map((inv: any) => (
+              <tr key={inv.id}>
+                <td className="mono">{inv.invoice_number}</td>
+                <td>{inv.merchant_name || inv.merchant_id}</td>
+                <td>{inv.currency}</td>
+                <td className="tabular">{inv.total_minor}</td>
+                <td><StatusBadge state={inv.status} /></td>
+                <td>
+                  <a className="btn" href={adminApi.invoiceDocumentUrl(inv.id)} target="_blank" rel="noreferrer">
+                    PNG Invoice
+                  </a>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
-  useEffect(() => {
-    refreshMerchants();
-  }, []);
+function RevenuePage() {
+  const [rev, setRev] = useState<any>(null);
+  useEffect(() => { adminApi.revenueSummary().then(setRev).catch(() => {}); }, []);
+  const m = rev?.metrics;
+  return (
+    <div>
+      <h1 style={{ marginTop: 0 }}>Revenue Analytics & Metric Definitions (§10)</h1>
+      {m && (
+        <div className="kpi-grid">
+          <div className="panel"><div>MRR</div><strong className="tabular" style={{ fontSize: 22 }}>{formatUsdMinor(m.mrrMinor)}</strong></div>
+          <div className="panel"><div>ARR</div><strong className="tabular" style={{ fontSize: 22 }}>{formatUsdMinor(m.arrMinor)}</strong></div>
+          <div className="panel"><div>ARPA</div><strong className="tabular" style={{ fontSize: 22 }}>{formatUsdMinor(m.arpaMinor)}</strong></div>
+          <div className="panel"><div>Paying / Starter</div><strong className="tabular" style={{ fontSize: 22 }}>{m.payingMerchants} / {m.starterMerchants}</strong></div>
+        </div>
+      )}
+      <div className="panel">
+        <h3>Metric Definitions (from Backend Authority)</h3>
+        <table className="data-table">
+          <thead><tr><th>Code</th><th>Formula</th><th>Notes</th></tr></thead>
+          <tbody>
+            {(rev?.definitions || []).map((d: any) => (
+              <tr key={`${d.code}-${d.version}`}>
+                <td className="mono">{d.code} v{d.version}</td>
+                <td>{d.formula}</td>
+                <td style={{ color: "var(--text-muted)" }}>{d.notes}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
-  const load = async (mId = selectedId) => {
-    setSelectedId(mId);
-    setMsg("Loading…");
-    try {
-      const [m, p] = await Promise.all([
-        api.getMerchant(mId).catch(() => null),
-        api.listProducts(mId).catch(() => []),
-      ]);
-      setMerchant(m);
-      setProducts(p || []);
-      setMsg("");
-    } catch (e) {
-      setMsg(String(e));
-    }
+function CostsPage() {
+  const [costs, setCosts] = useState<any>(null);
+  useEffect(() => { adminApi.costsSummary().then(setCosts).catch(() => {}); }, []);
+  return (
+    <div>
+      <h1 style={{ marginTop: 0 }}>AI Costs & Free-Tier Cost Watch (§12)</h1>
+      <div className="panel" style={{ height: 280 }}>
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={costs?.byFeature || []}>
+            <CartesianGrid strokeDasharray="3 3" />
+            <XAxis dataKey="feature" />
+            <YAxis />
+            <ChartTooltip />
+            <Bar dataKey="cost_usd" fill="var(--primary)" />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="panel" style={{ overflowX: "auto" }}>
+        <h3>Spend by Model</h3>
+        <table className="data-table">
+          <thead><tr><th>Model</th><th>Provider</th><th>Calls</th><th>Input</th><th>Output</th><th>Cost USD</th></tr></thead>
+          <tbody>
+            {(costs?.byModel || []).map((r: any) => (
+              <tr key={`${r.model_id}-${r.provider}`}>
+                <td className="mono">{r.model_id}</td>
+                <td>{r.provider}</td>
+                <td className="tabular">{r.calls}</td>
+                <td className="tabular">{r.input_tokens}</td>
+                <td className="tabular">{r.output_tokens}</td>
+                <td className="tabular">${Number(r.cost_usd || 0).toFixed(6)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function CampaignsPage() {
+  const [campaigns, setCampaigns] = useState<any[]>([]);
+  const [announcements, setAnnouncements] = useState<any[]>([]);
+  const [senderHealth, setSenderHealth] = useState<any>(null);
+  const [subject, setSubject] = useState("");
+  const [bodyText, setBodyText] = useState("");
+  const [recipientCount, setRecipientCount] = useState("250");
+  const [annTitle, setAnnTitle] = useState("");
+  const [annBody, setAnnBody] = useState("");
+  const load = () => {
+    adminApi.campaigns().then((r) => setCampaigns(r.campaigns)).catch(() => {});
+    adminApi.senderHealth().then(setSenderHealth).catch(() => {});
+    adminApi.announcements().then((r) => setAnnouncements(r.announcements)).catch(() => {});
   };
-
-  const sync = async () => {
-    setMsg("Syncing catalog with Meta Commerce Manager…");
-    try {
-      const r = await api.syncCatalog(selectedId);
-      setMsg(`✅ Synced: fetched ${r.fetched}, upserted ${r.upserted}.`);
-      const p = await api.listProducts(selectedId);
-      setProducts(p || []);
-    } catch (e) {
-      setMsg("Sync error: " + String(e));
-    }
-  };
+  useEffect(() => { load(); }, []);
 
   return (
     <div>
-      <h1 style={{ color: '#0b3a22', marginBottom: 24, fontSize: 28 }}>Merchants & Catalog Management</h1>
-
-      {msg && <p style={S.msg}>{msg}</p>}
-
-      <section style={S.card}>
-        <label style={S.label}>Select Merchant or Enter ID</label>
-        <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-          {merchants.length > 0 && (
-            <select
-              style={{ ...S.select, flex: 1 }}
-              value={selectedId}
-              onChange={e => load(e.target.value)}
-            >
-              {merchants.map(m => (
-                <option key={m.id} value={m.id}>{m.name} ({m.id.substring(0, 8)}...)</option>
-              ))}
-            </select>
-          )}
-          <input
-            style={{ ...S.input, flex: 1 }}
-            value={selectedId}
-            onChange={(e) => setSelectedId(e.target.value)}
-            placeholder="Merchant UUID"
-          />
-          <button style={S.btn} onClick={() => load(selectedId)}>Load</button>
-          <button style={S.btnGhost} onClick={sync}>↻ Sync Meta Catalog</button>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <h1 style={{ marginTop: 0 }}>Mass Email (Brevo/Mailjet) & Announcements (§13–14)</h1>
+        <a className="btn" href={adminApi.exportCsvUrl("campaigns")} target="_blank" rel="noreferrer">
+          Download Campaigns CSV
+        </a>
+      </div>
+      {senderHealth && (
+        <div className="panel" style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "center" }}>
+          <strong>Sender Health ({senderHealth.domain}):</strong>
+          <StatusBadge state={senderHealth.spfConfigured ? "connected" : "disconnected"} /> <span>SPF</span>
+          <StatusBadge state={senderHealth.dkimConfigured ? "connected" : "disconnected"} /> <span>DKIM</span>
+          <StatusBadge state={senderHealth.dmarcConfigured ? "connected" : "disconnected"} /> <span>DMARC</span>
         </div>
-      </section>
-
-      {merchant && (
-        <section style={S.card}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 }}>
-            <ShoppingBag size={20} color="#0b6b3a" />
-            <h3 style={{ margin: 0, color: '#0b3a22' }}>{merchant.name}</h3>
-          </div>
-          <Row k="Merchant ID" v={merchant.id} />
-          <Row k="Phone number id" v={merchant.phone_number_id} />
-          <Row k="Dialect Voice" v={merchant.dialect} />
-          <Row k="Meta Catalog ID" v={merchant.whatsapp_catalog_id ?? "—"} />
-          <Row k="Tone & Voice Guide" v={merchant.tone_guide ?? "—"} />
-          <Row k="Business Policies" v={merchant.business_policies ?? "—"} />
-          <Row k="Delivery Info" v={merchant.delivery_info ?? "—"} />
-        </section>
       )}
-
-      {products.length > 0 && (
-        <section style={S.card}>
-          <h3 style={{ margin: "0 0 16px", color: '#0b3a22' }}>Active Products Catalog ({products.length})</h3>
-          <table style={S.table}>
-            <thead>
-              <tr>
-                <th style={S.th}>SKU</th>
-                <th style={S.th}>Product Name</th>
-                <th style={S.th}>Price</th>
-                <th style={S.th}>Stock</th>
-                <th style={S.th}>Source</th>
+      <div className="panel" style={{ display: "grid", gap: 10, maxWidth: 560 }}>
+        <h3 style={{ margin: 0 }}>Compose Email Campaign (&gt;200 Requires Approval)</h3>
+        <input className="input" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Subject" />
+        <textarea className="input" rows={4} value={bodyText} onChange={(e) => setBodyText(e.target.value)} placeholder="Campaign body (service or marketing)" />
+        <input className="input tabular" type="number" value={recipientCount} onChange={(e) => setRecipientCount(e.target.value)} />
+        <button
+          className="btn btn-primary"
+          onClick={() =>
+            adminApi.createCampaign({ kind: "marketing", subject, bodyText, recipientCount: Number(recipientCount) || 1 }).then(() => {
+              setSubject("");
+              setBodyText("");
+              load();
+            })
+          }
+        >
+          Queue Campaign
+        </button>
+      </div>
+      <div className="panel">
+        <table className="data-table">
+          <thead><tr><th>Subject</th><th>Kind</th><th>Sent / Target</th><th>Status</th><th>Controls</th></tr></thead>
+          <tbody>
+            {campaigns.map((c) => (
+              <tr key={c.id}>
+                <td>{c.subject}</td>
+                <td>{c.kind}</td>
+                <td className="tabular">{c.sent_count || 0} / {c.recipient_count}</td>
+                <td><StatusBadge state={c.status} /></td>
+                <td style={{ display: "flex", gap: 6 }}>
+                  <button className="btn" onClick={() => adminApi.dispatchCampaign(c.id).then(load)}>Send Batch</button>
+                  <button className="btn" onClick={() => adminApi.controlCampaign(c.id, c.status === "paused" ? "resume" : "pause").then(load)}>
+                    {c.status === "paused" ? "Resume" : "Pause"}
+                  </button>
+                </td>
               </tr>
-            </thead>
-            <tbody>
-              {products.map((p) => (
-                <tr key={p.sku} style={{ opacity: p.active ? 1 : 0.5 }}>
-                  <td style={{ ...S.td, fontFamily: 'monospace' }}>{p.sku}</td>
-                  <td style={{ ...S.td, fontWeight: 600 }}>{p.name}</td>
-                  <td style={{ ...S.td, color: '#0b6b3a', fontWeight: 700 }}>₦{Number(p.price).toLocaleString()}</td>
-                  <td style={S.td}>{p.stock}</td>
-                  <td style={S.td}><span style={{ fontSize: 12, background: '#eef2f0', padding: '2px 8px', borderRadius: 6 }}>{p.source || "local"}</span></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
-      )}
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="panel" style={{ display: "grid", gap: 10, maxWidth: 560 }}>
+        <h3 style={{ margin: 0 }}>In-App Announcements & Changelog (§13.2)</h3>
+        <input className="input" value={annTitle} onChange={(e) => setAnnTitle(e.target.value)} placeholder="Announcement title" />
+        <textarea className="input" rows={2} value={annBody} onChange={(e) => setAnnBody(e.target.value)} placeholder="Announcement message for merchants" />
+        <button
+          className="btn btn-primary"
+          onClick={() =>
+            adminApi.createAnnouncement({ kind: "update", titleEn: annTitle, bodyEn: annBody, dismissible: true }).then(() => {
+              setAnnTitle("");
+              setAnnBody("");
+              load();
+            })
+          }
+        >
+          Publish Live Announcement
+        </button>
+        {announcements.map((a) => (
+          <div key={a.id} style={{ paddingTop: 6, borderTop: "1px solid var(--border)" }}>
+            <strong>{a.title_by_lang?.en}</strong> <StatusBadge state={a.status} />
+            <div style={{ color: "var(--text-muted)", fontSize: 13 }}>{a.body_by_lang?.en}</div>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
 
-function Row({ k, v }: { k: string; v: string }) {
+function TelemetryPage() {
+  const [events, setEvents] = useState<any[]>([]);
+  useEffect(() => { adminApi.telemetrySummary().then((r) => setEvents(r.events)).catch(() => {}); }, []);
   return (
-    <div style={{ display: "flex", gap: 8, padding: "6px 0", borderBottom: "1px solid #f4f7f5" }}>
-      <span style={{ width: 180, color: "#5a6b62", fontWeight: 600, fontSize: 13 }}>{k}</span>
-      <span style={{ flex: 1, color: "#0b3a22", fontSize: 14 }}>{v}</span>
+    <div>
+      <h1 style={{ marginTop: 0 }}>First-Party Telemetry (Zero-PII Allowlisted)</h1>
+      <div className="panel">
+        <table className="data-table">
+          <thead><tr><th>Event</th><th>Count (30d)</th><th>Last Seen</th></tr></thead>
+          <tbody>
+            {events.map((e) => (
+              <tr key={e.event_name}>
+                <td className="mono">{e.event_name}</td>
+                <td className="tabular">{e.count}</td>
+                <td>{new Date(e.last_seen).toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
 
-const S: Record<string, React.CSSProperties> = {
-  page: { fontFamily: "system-ui, -apple-system, sans-serif", color: "#0b3a22", backgroundColor: '#f4f7f5' },
-  card: { background: "#fff", border: "1px solid #e3e8e5", borderRadius: 14, padding: 24, marginBottom: 20, boxShadow: '0 2px 8px rgba(0,0,0,0.02)' },
-  label: { display: "block", fontSize: 12, fontWeight: 700, color: "#5a6b62", marginBottom: 6 },
-  input: { padding: 10, borderRadius: 8, border: "1px solid #cdd6d1", fontSize: 14, outline: 'none', background: '#fff' },
-  select: { padding: 10, borderRadius: 8, border: "1px solid #cdd6d1", fontSize: 14, outline: 'none', background: '#fff' },
-  btn: { background: "#0b6b3a", color: "#fff", border: "none", borderRadius: 8, padding: "10px 16px", cursor: "pointer", fontWeight: 700, fontSize: 14 },
-  btnGhost: { background: "#f4f7f5", color: "#0b6b3a", border: "1px solid #0b6b3a", borderRadius: 8, padding: "10px 16px", cursor: "pointer", fontWeight: 700, fontSize: 14 },
-  msg: { color: "#5a6b62", margin: '0 0 16px' },
-  table: { width: "100%", borderCollapse: "collapse", fontSize: 14 },
-  th: { textAlign: "left", borderBottom: "2px solid #e3e8e5", padding: "10px 12px", color: "#5a6b62", fontWeight: 700, fontSize: 13 },
-  td: { borderBottom: "1px solid #eef2f0", padding: "10px 12px" },
-  navLink: { color: 'white', textDecoration: 'none', display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px', borderRadius: 8, fontWeight: 600, fontSize: 14, transition: 'background 0.2s' }
-};
+function SettingsPage() {
+  const [data, setData] = useState<{ settings: any[]; history: any[] } | null>(null);
+  const load = () => adminApi.settings().then(setData).catch(() => {});
+  useEffect(() => { load(); }, []);
+  return (
+    <div>
+      <h1 style={{ marginTop: 0 }}>Platform Settings (30s Cached + Rollback History)</h1>
+      <div className="panel">
+        <table className="data-table">
+          <thead><tr><th>Key</th><th>Group</th><th>Current Value</th><th>Ver</th></tr></thead>
+          <tbody>
+            {(data?.settings || []).map((s) => (
+              <tr key={s.key}>
+                <td className="mono">{s.key}</td>
+                <td>{s.group_name}</td>
+                <td className="mono">{JSON.stringify(s.value_json)}</td>
+                <td className="tabular">v{s.version}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function AdminsAndApprovalsPage() {
+  const [staff, setStaff] = useState<any[]>([]);
+  const [approvals, setApprovals] = useState<any[]>([]);
+  const [sessions, setSessions] = useState<any[]>([]);
+  const [review, setReview] = useState<any[]>([]);
+  const load = () => {
+    adminApi.staff().then((r) => setStaff(r.staff)).catch(() => {});
+    adminApi.approvals().then((r) => setApprovals(r.requests)).catch(() => {});
+    adminApi.sessions().then((r) => setSessions(r.sessions)).catch(() => {});
+    adminApi.accessReview().then((r) => setReview(r.staff)).catch(() => {});
+  };
+  useEffect(() => { load(); }, []);
+  return (
+    <div>
+      <h1 style={{ marginTop: 0 }}>Admin Staff, Sessions, 2FA Access Review & Approvals</h1>
+      <div className="panel">
+        <h3>Pending & Recent Maker-Checker Requests</h3>
+        <table className="data-table">
+          <thead><tr><th>Type</th><th>Requester</th><th>Reason</th><th>Status</th><th>Decision</th></tr></thead>
+          <tbody>
+            {approvals.map((r) => (
+              <tr key={r.id}>
+                <td className="mono">{r.action_type}</td>
+                <td>{r.requester_email || "service"}</td>
+                <td>{r.reason}</td>
+                <td><StatusBadge state={r.status} /></td>
+                <td>
+                  {r.status === "pending" && (
+                    <button className="btn btn-primary" onClick={() => adminApi.decideApproval(r.id, "approved", "Verified").then(load)}>
+                      Approve
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="panel">
+        <h3>Quarterly Access Review & 2FA Compliance (§16)</h3>
+        <table className="data-table">
+          <thead><tr><th>Email</th><th>Role</th><th>Permissions</th><th>2FA Compliant</th><th>Status</th></tr></thead>
+          <tbody>
+            {(review.length ? review : staff).map((s) => (
+              <tr key={s.id}>
+                <td>{s.email}</td>
+                <td>{s.role}</td>
+                <td className="tabular">{s.permissionCount ?? s.permissions?.length ?? 0}</td>
+                <td><StatusBadge state={s.two_factor_enabled ? "approved" : "pending"} /></td>
+                <td><StatusBadge state={s.status} /></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="panel">
+        <h3>Active Admin Sessions (Remote Revoke)</h3>
+        <table className="data-table">
+          <thead><tr><th>Admin</th><th>IP</th><th>Idle Expires</th><th>Revoke</th></tr></thead>
+          <tbody>
+            {sessions.map((s) => (
+              <tr key={s.session_prefix}>
+                <td>{s.email}</td>
+                <td className="mono">{s.ip_address || "—"}</td>
+                <td>{new Date(s.idle_expires_at).toLocaleString()}</td>
+                <td>
+                  <button className="btn" onClick={() => adminApi.revokeSession(s.session_prefix).then(load)}>
+                    Sign Out Session
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function AuditPage() {
+  const [logs, setLogs] = useState<any[]>([]);
+  useEffect(() => { adminApi.auditLogs().then((r) => setLogs(r.logs)).catch(() => {}); }, []);
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <h1 style={{ marginTop: 0 }}>Append-Only Audit Log (§16)</h1>
+        <a className="btn" href={adminApi.exportCsvUrl("audit")} target="_blank" rel="noreferrer">
+          Export Audit CSV
+        </a>
+      </div>
+      <div className="panel">
+        <table className="data-table">
+          <thead><tr><th>Time</th><th>Admin</th><th>Action</th><th>Target</th><th>Outcome</th></tr></thead>
+          <tbody>
+            {logs.map((l) => (
+              <tr key={l.id}>
+                <td>{new Date(l.created_at).toLocaleString()}</td>
+                <td>{l.admin_email || "system"}</td>
+                <td className="mono">{l.action}</td>
+                <td className="mono">{l.target || "—"}</td>
+                <td><StatusBadge state={l.outcome} /></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

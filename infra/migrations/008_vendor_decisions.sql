@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS vendor_decisions (
 -- Basic row-level security
 ALTER TABLE vendor_decisions ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Merchants can read their own decisions" ON vendor_decisions;
 CREATE POLICY "Merchants can read their own decisions" 
   ON vendor_decisions 
   FOR SELECT 

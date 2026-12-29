@@ -15,6 +15,7 @@ import { useColorScheme } from 'nativewind';
 import { useRouter } from 'expo-router';
 import { useAlert } from '../src/store/alertStore';
 import { useAuthStore } from '../src/store/authStore';
+import { getActiveApiUrl, useSubmitSupportTicket, useSupportTickets } from '../src/api/client';
 import {
   Mail,
   PhoneCall,
@@ -38,7 +39,6 @@ import {
 } from 'lucide-react-native';
 import { colors } from '../theme';
 import { ScreenHeader } from '../src/components/ScreenHeader';
-import { useSubmitSupportTicket } from '../src/api/client';
 import { InlineLoadingDots } from '../src/components/PulsingSkeleton';
 
 type C = typeof colors.light;
@@ -187,6 +187,7 @@ export default function SupportScreen() {
   const isAuthenticated = Boolean(merchantId);
 
   const submitTicket = useSubmitSupportTicket();
+  const { data: recentTickets = [] } = useSupportTickets();
 
   const [query, setQuery] = useState('');
   const [expandedFaq, setExpandedFaq] = useState<string | null>('why-birthday');
@@ -387,27 +388,13 @@ export default function SupportScreen() {
         <SectionHeader label="Direct Channels" c={c} />
         <View style={{ backgroundColor: c.surface, borderColor: c.border }} className="rounded-3xl border mb-6">
           <ContactRow
-            icon={<MessageCircle size={20} color="#22C55E" />}
-            iconBg="#22C55E1A"
-            title="WhatsApp Desk"
-            subtitle="Autonomous copilot & team support"
-            onPress={() => Linking.openURL(SUPPORT_WHATSAPP)}
-            c={c}
-          />
-          <ContactRow
             icon={<Mail size={20} color={c.textPrimary} />}
             iconBg={c.surfaceAlt}
             title="Privacy & Support Email"
             subtitle={SUPPORT_EMAIL}
-            onPress={() => Linking.openURL(`mailto:${SUPPORT_EMAIL}`)}
-            c={c}
-          />
-          <ContactRow
-            icon={<PhoneCall size={20} color={c.accent} />}
-            iconBg={c.accentSoft}
-            title="Telephone"
-            subtitle={`${SUPPORT_PHONE_DISPLAY} · Mon-Fri, 9am - 5pm WAT`}
-            onPress={() => Linking.openURL(SUPPORT_PHONE_TEL)}
+            onPress={() => {
+              Linking.openURL(`mailto:${SUPPORT_EMAIL}`).catch(() => {});
+            }}
             last
             c={c}
           />
@@ -522,6 +509,36 @@ export default function SupportScreen() {
           )}
         </View>
 
+        {/* My Recent Support Tickets (wired to useSupportTickets) */}
+        {isAuthenticated && Array.isArray(recentTickets) && recentTickets.length > 0 && (
+          <>
+            <SectionHeader label={`My Recent Tickets (${recentTickets.length})`} c={c} />
+            <View style={{ backgroundColor: c.surface, borderColor: c.border }} className="rounded-3xl border mb-6 px-4 py-1">
+              {recentTickets.slice(0, 5).map((t: any, idx: number) => (
+                <View
+                  key={t.id || idx}
+                  style={{ borderBottomWidth: idx === Math.min(recentTickets.length, 5) - 1 ? 0 : 1, borderBottomColor: c.border }}
+                  className="py-3 flex-row items-center justify-between"
+                >
+                  <View className="flex-1 pr-3">
+                    <Text style={{ color: c.textPrimary }} className="text-xs font-bold" numberOfLines={1}>
+                      {t.subject || 'Support Inquiry'}
+                    </Text>
+                    <Text style={{ color: c.textTertiary }} className="text-[11px] mt-0.5">
+                      {t.reference || String(t.id || '').slice(0, 8)} · {t.created_at ? new Date(t.created_at).toLocaleDateString() : 'Recent'}
+                    </Text>
+                  </View>
+                  <View style={{ backgroundColor: c.accentSoft }} className="px-2.5 py-1 rounded-full">
+                    <Text style={{ color: c.accent }} className="text-[10px] font-bold uppercase">
+                      {t.status || 'Open'}
+                    </Text>
+                  </View>
+                </View>
+              ))}
+            </View>
+          </>
+        )}
+
         {/* Legal & Regulatory Compliance (NDPA 2023 & App Store 5.1.1(v)) */}
         <SectionHeader label="Legal & Compliance Links" c={c} />
         <View style={{ backgroundColor: c.surface, borderColor: c.border }} className="rounded-3xl border mb-6">
@@ -530,10 +547,7 @@ export default function SupportScreen() {
             iconBg="#10B9811A"
             title="Privacy Policy"
             subtitle="NDPA 2023 & statutory data disclosures"
-            onPress={() => {
-              const base = process.env.EXPO_PUBLIC_API_URL || 'http://192.168.100.75:3004';
-              Linking.openURL(`${base}/legal/privacy`);
-            }}
+            onPress={() => Linking.openURL(`${getActiveApiUrl()}/legal/privacy`)}
             c={c}
           />
           <ContactRow
@@ -541,10 +555,7 @@ export default function SupportScreen() {
             iconBg="#3B82F61A"
             title="Terms of Service"
             subtitle="Commercial AI dataset licensing, 6-Layer Veto & acceptable use"
-            onPress={() => {
-              const base = process.env.EXPO_PUBLIC_API_URL || 'http://192.168.100.75:3004';
-              Linking.openURL(`${base}/legal/terms`);
-            }}
+            onPress={() => Linking.openURL(`${getActiveApiUrl()}/legal/terms`)}
             c={c}
           />
           <ContactRow
@@ -552,10 +563,7 @@ export default function SupportScreen() {
             iconBg="#EF44441A"
             title="Account & Data Deletion"
             subtitle="Public deletion form (App Store 5.1.1(v))"
-            onPress={() => {
-              const base = process.env.EXPO_PUBLIC_API_URL || 'http://192.168.100.75:3004';
-              Linking.openURL(`${base}/legal/deletion`);
-            }}
+            onPress={() => Linking.openURL(`${getActiveApiUrl()}/legal/deletion`)}
             last
             c={c}
           />
@@ -708,7 +716,7 @@ export default function SupportScreen() {
                 Controller & Inquiries
               </Text>
               <Text style={{ color: c.textSecondary }} className="text-xs">
-                Data Controller: <Text className="font-bold text-white">{DATA_CONTROLLER}</Text>
+                Data Controller: <Text style={{ color: c.textPrimary }} className="font-bold">{DATA_CONTROLLER}</Text>
               </Text>
               <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5">
                 Privacy Email:{' '}
@@ -724,7 +732,7 @@ export default function SupportScreen() {
               className="py-3.5 rounded-2xl items-center justify-center active:opacity-80"
             >
               <Text
-                style={{ color: isDark ? '#090A0C' : '#FFFFFF' }}
+                style={{ color: '#FFFFFF' }}
                 className="font-bold text-sm"
               >
                 Close Article

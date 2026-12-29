@@ -1,4 +1,5 @@
-import { sql, redis } from "@ace/shared/clients";
+import { sql, redis, isRedisQuotaExceeded } from "@ace/shared/clients";
+import { shouldBiblioTakeTurn } from "../../../comms-router/src/debounce.js";
 
 export type PresenceState = 'present' | 'delayed' | 'away' | 'off';
 
@@ -42,11 +43,15 @@ export class VendorPresenceService {
         cover_me: false,
         last_active_at: new Date().toISOString()
       };
-      await redis.set(`vendor:presence:${merchantId}`, JSON.stringify(def)).catch(() => {});
+      if (!isRedisQuotaExceeded()) {
+        await redis.set(`vendor:presence:${merchantId}`, JSON.stringify(def)).catch(() => {});
+      }
       return def;
     }
 
-    await redis.set(`vendor:presence:${merchantId}`, JSON.stringify(rows[0])).catch(() => {});
+    if (!isRedisQuotaExceeded()) {
+      await redis.set(`vendor:presence:${merchantId}`, JSON.stringify(rows[0])).catch(() => {});
+    }
     return rows[0];
   }
 
@@ -109,21 +114,23 @@ export class VendorPresenceService {
     const updated = rows[0];
 
     // Synchronize to Redis Single Source of Truth
-    try {
-      if (updated.state === 'off') {
-        await redis.set(`killswitch:global:${merchantId}`, "1");
-      } else {
-        await redis.del(`killswitch:global:${merchantId}`);
-      }
+    if (!isRedisQuotaExceeded()) {
+      try {
+        if (updated.state === 'off') {
+          await redis.set(`killswitch:global:${merchantId}`, "1");
+        } else {
+          await redis.del(`killswitch:global:${merchantId}`);
+        }
 
-      if (updated.cover_me) {
-        await redis.set(`vendor:cover_me:${merchantId}`, "1");
-      } else {
-        await redis.del(`vendor:cover_me:${merchantId}`);
-      }
+        if (updated.cover_me) {
+          await redis.set(`vendor:cover_me:${merchantId}`, "1");
+        } else {
+          await redis.del(`vendor:cover_me:${merchantId}`);
+        }
 
-      await redis.set(`vendor:presence:${merchantId}`, JSON.stringify(updated));
-    } catch (_) {}
+        await redis.set(`vendor:presence:${merchantId}`, JSON.stringify(updated));
+      } catch (_) {}
+    }
 
     return updated;
   }
@@ -150,39 +157,11 @@ export class VendorPresenceService {
       throw new Error(`Invalid merchantId format: "${merchantId}" is not a valid UUID`);
     }
 
-    // 1. Check hands-off override from Redis (killswitch & human_override) and Database
-    const cachedHandsOff = await redis.get(`killswitch:chat:${merchantId}:${chatId}`).catch(() => null);
-    const cachedHumanOverride = await redis.get(`human_override:${chatId}`).catch(() => null);
-    if (cachedHandsOff || cachedHumanOverride) {
-      return { yield: true, reason: 'Chat is marked Hands-Off / Human Override active.' };
-    }
-
-    const override = await sql<{ hands_off: boolean }[]>`
-      SELECT hands_off FROM chat_overrides
-      WHERE merchant_id = ${merchantId}::uuid AND chat_id = ${chatId}
-    `;
-
-    if (override.length > 0 && override[0].hands_off) {
-      await redis.set(`killswitch:chat:${merchantId}:${chatId}`, "1").catch(() => {});
-      return { yield: true, reason: 'Chat is marked Hands-Off by vendor.' };
-    }
-
-    // 2. Check vendor presence
-    const presence = await this.getPresence(merchantId);
-    if (presence.cover_me) {
-      return { yield: false, reason: 'Cover-me active: Biblio replies immediately.' };
-    }
-
-    if (presence.state === 'off') {
-      return { yield: true, reason: 'Biblio is paused globally by vendor.' };
-    }
-
-    if (presence.state === 'away') {
-      return { yield: false, reason: 'Vendor is away: Biblio handles conversation.' };
-    }
-
-    // In 'present' or 'delayed' mode, check SLA vs last customer message
-    return { yield: false, reason: 'SLA elapsed or autonomy conditions met.' };
+    const gate = await shouldBiblioTakeTurn(merchantId, chatId);
+    return {
+      yield: !gate.proceed,
+      reason: gate.reason || (gate.proceed ? 'SLA elapsed or autonomy conditions met.' : 'Biblio yielded to vendor.'),
+    };
   }
 
   /**
@@ -201,15 +180,17 @@ export class VendorPresenceService {
         updated_at = NOW()
     `;
 
-    try {
-      if (handsOff) {
-        await redis.set(`killswitch:chat:${merchantId}:${chatId}`, "1");
-        await redis.set(`human_override:${chatId}`, "1", "EX", 3600);
-      } else {
-        await redis.del(`killswitch:chat:${merchantId}:${chatId}`);
-        await redis.del(`human_override:${chatId}`);
-      }
-    } catch (_) {}
+    if (!isRedisQuotaExceeded()) {
+      try {
+        if (handsOff) {
+          await redis.set(`killswitch:chat:${merchantId}:${chatId}`, "1");
+          await redis.set(`human_override:${merchantId}:${chatId}`, "1", "EX", 3600);
+        } else {
+          await redis.del(`killswitch:chat:${merchantId}:${chatId}`);
+          await redis.del(`human_override:${merchantId}:${chatId}`);
+        }
+      } catch (_) {}
+    }
 
     return handsOff;
   }

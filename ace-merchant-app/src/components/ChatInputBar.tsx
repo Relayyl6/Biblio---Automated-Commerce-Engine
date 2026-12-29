@@ -1,12 +1,18 @@
-import React from 'react';
-import { View, Text, TextInput, Pressable } from 'react-native';
-import { Send, Lock, Hand } from 'lucide-react-native';
+import React, { useState } from 'react';
+import { View, Text, TextInput, Pressable, StyleSheet } from 'react-native';
+import { Send, Hand, Sparkles, X, Bot } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
-import Animated, { FadeInUp } from 'react-native-reanimated';
-import { colors } from '../../theme';
+import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
+import { colors, typography } from '../../theme';
 import { InlineLoadingDots } from './PulsingSkeleton';
 
-type Props = {
+export type QuotedMessagePreview = {
+  id: string;
+  senderLabel: string;
+  text: string;
+};
+
+export type ChatInputBarProps = {
   isHumanOverride: boolean;
   value: string;
   onChangeText: (t: string) => void;
@@ -14,79 +20,266 @@ type Props = {
   isSending: boolean;
   onRequestTakeover: () => void;
   isTakingOver: boolean;
+  aiGhostDraft?: string;
+  onVendorTypingStart?: () => void;
+  remainingTakeoverSec?: number;
+  quotedMessage?: QuotedMessagePreview | null;
+  onClearQuote?: () => void;
+  showTools?: boolean;
+  onToggleTools?: () => void;
+  onReleaseTakeover?: () => void;
+  isReleasingTakeover?: boolean;
+  placeholder?: string;
+  bottomInset?: number;
+  inputRef?: React.RefObject<any>;
 };
 
-export function ChatInputBar({ isHumanOverride, value, onChangeText, onSend, isSending, onRequestTakeover, isTakingOver }: Props) {
+function formatCountdown(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export function ChatInputBar({
+  isHumanOverride,
+  value,
+  onChangeText,
+  onSend,
+  isSending,
+  onRequestTakeover,
+  isTakingOver,
+  aiGhostDraft,
+  onVendorTypingStart,
+  remainingTakeoverSec = 0,
+  quotedMessage,
+  onClearQuote,
+  showTools = false,
+  onToggleTools,
+  onReleaseTakeover,
+  isReleasingTakeover = false,
+  placeholder,
+  bottomInset = 0,
+  inputRef,
+}: ChatInputBarProps) {
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
-
-  if (!isHumanOverride) {
-    return (
-      <Animated.View
-        entering={FadeInUp.springify()}
-        style={{ backgroundColor: c.surface, borderTopColor: c.border }}
-        className="p-4 border-t flex-row items-center"
-      >
-        <View style={{ backgroundColor: c.surfaceAlt }} className="flex-1 flex-row items-center h-12 rounded-full px-4">
-          <Lock size={14} color={c.textTertiary} />
-          <Text style={{ color: c.textTertiary }} className="text-sm ml-2">
-            Biblo AI is handling this chat
-          </Text>
-        </View>
-        <Pressable
-          onPress={onRequestTakeover}
-          disabled={isTakingOver}
-          style={{ backgroundColor: c.dangerSoft }}
-          className="ml-3 px-4 h-12 rounded-full flex-row items-center active:opacity-70"
-        >
-          {isTakingOver ? (
-            <InlineLoadingDots color={c.danger} />
-          ) : (
-            <>
-              <Hand size={14} color={c.danger} />
-              <Text style={{ color: c.danger }} className="font-bold text-xs ml-1.5">
-                Take Over
-              </Text>
-            </>
-          )}
-        </Pressable>
-      </Animated.View>
-    );
-  }
+  const [isFocused, setIsFocused] = useState(false);
 
   const canSend = value.trim().length > 0 && !isSending;
 
+  const handleTextChange = (nextText: string) => {
+    if (nextText.trim().length > 0 && onVendorTypingStart) {
+      onVendorTypingStart();
+    }
+    onChangeText(nextText);
+  };
+
+  const resolvedPlaceholder =
+    placeholder ||
+    (isHumanOverride
+      ? 'Type your reply...'
+      : !aiGhostDraft
+      ? 'Start typing to take over...'
+      : '');
+
   return (
     <Animated.View
-      entering={FadeInUp.springify()}
-      style={{ backgroundColor: c.surface, borderTopColor: c.border }}
-      className="p-4 border-t flex-row items-center"
+      entering={FadeIn.duration(140)}
+      style={{
+        backgroundColor: c.surface,
+        borderTopColor: c.border,
+        borderTopWidth: StyleSheet.hairlineWidth,
+        paddingBottom: Math.max(bottomInset, 10),
+      }}
+      className="px-3 pt-2"
     >
-      <View style={{ backgroundColor: c.bg, borderColor: c.border }} className="flex-1 border rounded-full px-4 h-12 justify-center">
-        <TextInput
-          value={value}
-          onChangeText={onChangeText}
-          placeholder="Type a message..."
-          placeholderTextColor={c.textTertiary}
-          style={{ color: c.textPrimary }}
-          className="text-base"
-          multiline
-          maxLength={1000}
-        />
-      </View>
-      <Pressable
-        onPress={onSend}
-        disabled={!canSend}
-        style={{ backgroundColor: canSend ? c.accent : c.surfaceAlt }}
-        className="ml-3 w-12 h-12 rounded-full items-center justify-center active:opacity-80"
-      >
-        {isSending ? (
-          <InlineLoadingDots color={isDark ? '#090A0C' : '#FFFFFF'} size={5} />
+      {/* Low-opacity Biblo ghost draft OR live vendor takeover countdown */}
+      {!isHumanOverride && aiGhostDraft ? (
+        <Animated.View
+          entering={FadeInDown.duration(160)}
+          className="mb-2 px-3 py-1.5 rounded-xl flex-row items-center justify-between"
+          style={{ backgroundColor: c.accentSoft }}
+        >
+          <View className="flex-row items-center flex-1 mr-2" style={{ gap: 6 }}>
+            <Bot size={12} color={c.accent} />
+            <Text
+              style={{ color: c.textSecondary }}
+              className="text-xs italic flex-1"
+              numberOfLines={1}
+            >
+              Drafting: “{aiGhostDraft}”
+            </Text>
+          </View>
+          <Text style={{ color: c.accent }} className="text-[10px] font-bold">
+            Type to override
+          </Text>
+        </Animated.View>
+      ) : isHumanOverride && remainingTakeoverSec > 0 ? (
+        <View className="mb-1.5 flex-row items-center justify-between px-1">
+          <View className="flex-row items-center" style={{ gap: 6 }}>
+            <View
+              style={{ backgroundColor: c.settled, width: 6, height: 6, borderRadius: 3 }}
+            />
+            <Text style={{ color: c.settled }} className="text-[11px] font-semibold">
+              Manual · Biblo paused
+            </Text>
+            <Text
+              style={[typography.tabularNums, { color: c.textTertiary }]}
+              className="text-[11px]"
+            >
+              {formatCountdown(remainingTakeoverSec)}
+            </Text>
+          </View>
+          {onReleaseTakeover ? (
+            <Pressable
+              onPress={onReleaseTakeover}
+              disabled={isReleasingTakeover}
+              hitSlop={6}
+              className="active:opacity-70"
+            >
+              <Text style={{ color: c.accent }} className="text-[11px] font-bold">
+                {isReleasingTakeover ? 'Resuming...' : 'Hand back'}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Dismissible Quote Preview Bar */}
+      {quotedMessage ? (
+        <Animated.View
+          entering={FadeInDown.duration(160)}
+          style={{
+            backgroundColor: c.surfaceAlt,
+            borderLeftColor: c.accent,
+            borderLeftWidth: 3,
+          }}
+          className="mb-2 pl-3 pr-2 py-2 rounded-xl flex-row items-center justify-between"
+        >
+          <View className="flex-1 mr-2">
+            <Text style={{ color: c.accent }} className="text-[11px] font-bold">
+              Replying to {quotedMessage.senderLabel}
+            </Text>
+            <Text
+              style={{ color: c.textSecondary }}
+              className="text-xs mt-0.5"
+              numberOfLines={1}
+            >
+              {quotedMessage.text}
+            </Text>
+          </View>
+          {onClearQuote ? (
+            <Pressable
+              onPress={onClearQuote}
+              hitSlop={8}
+              style={{ backgroundColor: c.surface }}
+              className="w-6 h-6 rounded-full items-center justify-center active:opacity-70"
+              accessibilityLabel="Clear quote"
+            >
+              <X size={13} color={c.textSecondary} />
+            </Pressable>
+          ) : null}
+        </Animated.View>
+      ) : null}
+
+      {/* Composer Row */}
+      <View className="flex-row items-end" style={{ gap: 8 }}>
+        {onToggleTools ? (
+          <Pressable
+            onPress={onToggleTools}
+            hitSlop={4}
+            style={{
+              backgroundColor: showTools ? c.accent : c.surfaceAlt,
+            }}
+            className="w-10 h-10 rounded-full items-center justify-center active:opacity-80 mb-0.5"
+            accessibilityLabel="Toggle AI copilot and quick replies"
+          >
+            <Sparkles size={17} color={showTools ? '#FFFFFF' : c.accent} />
+          </Pressable>
+        ) : null}
+
+        <View
+          style={{
+            backgroundColor: c.surfaceAlt,
+            borderColor: isFocused ? c.accent : 'transparent',
+            borderWidth: isFocused ? 1 : 0,
+            minHeight: 44,
+            maxHeight: 120,
+          }}
+          className="flex-1 rounded-3xl px-4 justify-center relative"
+        >
+          {!isHumanOverride && !value && aiGhostDraft ? (
+            <Text
+              pointerEvents="none"
+              style={{
+                position: 'absolute',
+                left: 16,
+                right: 16,
+                color: c.textSecondary,
+                opacity: 0.42,
+              }}
+              className="text-sm"
+              numberOfLines={1}
+            >
+              {aiGhostDraft}
+            </Text>
+          ) : null}
+          <TextInput
+            ref={inputRef}
+            value={value}
+            onChangeText={handleTextChange}
+            onFocus={() => setIsFocused(true)}
+            onBlur={() => setIsFocused(false)}
+            placeholder={resolvedPlaceholder}
+            placeholderTextColor={c.textTertiary}
+            style={{ color: c.textPrimary, maxHeight: 104 }}
+            className="text-[15px] leading-5 py-2.5"
+            multiline
+            maxLength={1500}
+            textAlignVertical="center"
+          />
+        </View>
+
+        {!isHumanOverride && !canSend ? (
+          <Pressable
+            onPress={onRequestTakeover}
+            disabled={isTakingOver}
+            style={{
+              backgroundColor: c.accentSoft,
+            }}
+            className="px-3.5 h-10 rounded-full flex-row items-center active:opacity-75 mb-0.5"
+          >
+            {isTakingOver ? (
+              <InlineLoadingDots color={c.accent} />
+            ) : (
+              <>
+                <Hand size={14} color={c.accent} />
+                <Text style={{ color: c.accent }} className="font-semibold text-xs ml-1.5">
+                  Take over
+                </Text>
+              </>
+            )}
+          </Pressable>
         ) : (
-          <Send size={19} color={canSend ? (isDark ? '#090A0C' : '#FFFFFF') : c.textTertiary} />
+          <Pressable
+            onPress={onSend}
+            disabled={!canSend}
+            style={{
+              backgroundColor: canSend ? c.accent : c.surfaceAlt,
+            }}
+            className="w-10 h-10 rounded-full items-center justify-center active:opacity-80 mb-0.5"
+            accessibilityLabel="Send message"
+          >
+            {isSending ? (
+              <InlineLoadingDots color="#FFFFFF" size={5} />
+            ) : (
+              <Send size={17} color={canSend ? '#FFFFFF' : c.textTertiary} />
+            )}
+          </Pressable>
         )}
-      </Pressable>
+      </View>
     </Animated.View>
   );
 }

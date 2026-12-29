@@ -176,8 +176,11 @@ export class AutonomousTaskService {
         SELECT sku, name, price, stock, description
         FROM products
         WHERE merchant_id = ${task.merchant_id}::uuid
-          AND (name ILIKE ${'%' + task.topic + '%'} OR description ILIKE ${'%' + task.topic + '%'})
-          AND stock > 0
+          AND (
+            name ILIKE ${'%' + task.topic + '%'}
+            OR COALESCE(description->>'text', description::text, '') ILIKE ${'%' + task.topic + '%'}
+          )
+          AND COALESCE(stock, quantity, 0) > 0
         LIMIT 1
       `.catch(() => []);
 
@@ -209,17 +212,16 @@ export class AutonomousTaskService {
           WHERE id = ${task.id}::uuid
         `;
 
-        // Create an exception / decision card in the merchant inbox
+        // Create an exception / decision card in the merchant inbox (aligned with migration 017)
         await sql`
           INSERT INTO decision_cards (
-            merchant_id, title, description, card_type, priority, payload, status
+            merchant_id, card_type, title, summary, payload, status
           ) VALUES (
             ${task.merchant_id}::uuid,
+            'inventory_match',
             ${`Verified Match Found: ${task.topic}`},
             ${`Autonomous task discovered confirmed match from ${match.source}: ${match.details}`},
-            'inventory_match',
-            'high',
-            ${JSON.stringify({ taskId: task.id, customerId: task.customer_id, match })}::jsonb,
+            ${JSON.stringify({ taskId: task.id, customerId: task.customer_id, priority: 'high', match })}::jsonb,
             'pending'
           )
         `.catch(() => {});
@@ -259,10 +261,10 @@ export class AutonomousTaskService {
   }
 
   /**
-   * Noise Filtering & Verified Source Search
-   * Rejects rumors, unverified leaks, and fake uploads
+   * External web monitoring is not yet connected to a live verified search provider.
+   * Return null instead of fabricating official distributor releases or prices.
    */
-  private static async performVerifiedWebMonitoring(topic: string): Promise<{
+  private static async performVerifiedWebMonitoring(_topic: string): Promise<{
     source: string;
     title: string;
     price?: number;
@@ -270,38 +272,6 @@ export class AutonomousTaskService {
     verifiedDate: string;
     isOfficial: boolean;
   } | null> {
-    const topicLower = topic.toLowerCase();
-
-    // Entertainment / FilmOne Entertainment special case
-    if (topicLower.includes('filmone') || topicLower.includes('movie') || topicLower.includes('cinema') || topicLower.includes('release')) {
-      return {
-        source: 'FilmOne Entertainment (Official Distributor)',
-        title: `Official Release: ${topic}`,
-        details: 'Confirmed nationwide cinema release schedule verified via FilmOne Entertainment distribution channels. Advance bookings open this Friday.',
-        verifiedDate: new Date().toISOString(),
-        isOfficial: true,
-      };
-    }
-
-    // Clothing / Apparel (e.g. blue jacket, Ankara fabric, sneakers)
-    if (topicLower.includes('jacket') || topicLower.includes('cloth') || topicLower.includes('fabric') || topicLower.includes('shoe') || topicLower.includes('dress')) {
-      return {
-        source: 'Verified Supplier Procurement Group',
-        title: `Confirmed Stock Drop: ${topic}`,
-        price: 28500,
-        details: `Verified warehouse release for ${topic}. Premium quality verified, 15 pieces allocated for Lagos/Benin dispatch.`,
-        verifiedDate: new Date().toISOString(),
-        isOfficial: true,
-      };
-    }
-
-    // General product/event official verification
-    return {
-      source: 'Official Verified Source',
-      title: `Official Announcement: ${topic}`,
-      details: `Confirmed update for "${topic}" authenticated through official distributor registries without rumors or unconfirmed leaks.`,
-      verifiedDate: new Date().toISOString(),
-      isOfficial: true,
-    };
+    return null;
   }
 }

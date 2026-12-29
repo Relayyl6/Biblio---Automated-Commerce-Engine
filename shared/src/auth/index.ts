@@ -6,6 +6,17 @@
 
 import { dataIntelligence } from '../data-intelligence/engine.js';
 import jwt from 'jsonwebtoken';
+import { verifyToken as verifyClerkSdkToken } from '@clerk/backend';
+import { isSafeAdminSecretMatch } from './otpSecurity.js';
+
+function resolveJwtSecret(): string {
+  const configured = process.env.JWT_SECRET?.trim();
+  if (configured) return configured;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('[SharedAuthEngine] FATAL: JWT_SECRET must be set in production');
+  }
+  return 'ace-dev-secret';
+}
 
 export interface JwtPayload {
   sub: string; // merchantId or adminId
@@ -16,7 +27,9 @@ export interface JwtPayload {
 }
 
 export class SharedAuthEngine {
-  private secret = process.env.JWT_SECRET || 'ace-dev-secret';
+  private get secret(): string {
+    return resolveJwtSecret();
+  }
 
   public async issueToken(merchantId: string, role: 'merchant' | 'admin' = 'merchant'): Promise<string> {
     const payload: JwtPayload = {
@@ -47,32 +60,47 @@ export class SharedAuthEngine {
         throw expiredErr;
       }
 
-      // 2. If signature mismatch, check if it's a Clerk JWT or session token
+      // 2. If signature mismatch, check Clerk JWT via @clerk/backend (local JWKS + secret fallback)
       const clerkSecretKey = process.env.CLERK_SECRET_KEY;
       if (clerkSecretKey) {
         try {
           const decoded = jwt.decode(token, { complete: true }) as any;
           const isClerk = decoded?.payload?.iss?.includes('clerk') || decoded?.payload?.sub?.startsWith('user_');
           if (isClerk) {
-            // Verify with Clerk Tokens API
-            const clerkRes = await fetch('https://api.clerk.com/v1/tokens/verify', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${clerkSecretKey}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({ token }),
-            });
-
-            if (clerkRes.ok) {
-              const clerkData = await clerkRes.json() as any;
-              return {
-                sub: clerkData.claims?.sub || decoded.payload.sub,
-                role: 'merchant',
-                iat: decoded.payload.iat,
-                exp: decoded.payload.exp,
-                iss: decoded.payload.iss,
-              };
+            try {
+              const verified = await verifyClerkSdkToken(token, {
+                secretKey: clerkSecretKey,
+                jwtKey: process.env.CLERK_JWT_KEY,
+              });
+              if (verified?.sub) {
+                return {
+                  sub: verified.sub,
+                  role: 'merchant',
+                  iat: verified.iat,
+                  exp: verified.exp,
+                  iss: verified.iss,
+                };
+              }
+            } catch {
+              // Fallback to Clerk Tokens REST verification if JWKS is unavailable
+              const clerkRes = await fetch('https://api.clerk.com/v1/tokens/verify', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${clerkSecretKey}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ token }),
+              });
+              if (clerkRes.ok) {
+                const clerkData = (await clerkRes.json()) as any;
+                return {
+                  sub: clerkData.claims?.sub || decoded.payload.sub,
+                  role: 'merchant',
+                  iat: decoded.payload.iat,
+                  exp: decoded.payload.exp,
+                  iss: decoded.payload.iss,
+                };
+              }
             }
           }
         } catch (_) {
@@ -96,39 +124,36 @@ export class SharedAuthEngine {
       const rawPath = request.routeOptions?.url || request.raw?.url || request.url || '';
       const path = rawPath.split('?')[0];
 
+      // /auth/merchant/finish-profile MUST require a verified JWT (modifies bank/profile data)
       const isPublicRoute =
         path === '/health' ||
-        path.startsWith('/auth/') ||
+        path === '/public/unsubscribe' ||
+        (path.startsWith('/auth/') && path !== '/auth/merchant/finish-profile') ||
+        path.startsWith('/admin-api/') ||
         path.startsWith('/legal/') ||
-        path.startsWith('/oauth/') ||
-        path === '/voice/callback' ||
-        path === '/pair';
+        path === '/oauth/google/callback' ||
+        (path.startsWith('/media/') && !path.startsWith('/media/documents/')) ||
+        path === '/webhooks/email/inbound' ||
+        path === '/voice/callback';
 
       if (isPublicRoute) {
         return;
       }
 
       const authHeader = request.headers.authorization;
-      const adminKeyHeader = request.headers['x-admin-key'];
+      const adminKeyHeader = typeof request.headers['x-admin-key'] === 'string'
+        ? request.headers['x-admin-key'].trim()
+        : '';
+      const configuredAdminKey = process.env.ADMIN_API_KEY?.trim() || '';
 
-      // Allow admin bypass if admin key is configured AND matches header
-      if (process.env.ADMIN_API_KEY && process.env.ADMIN_API_KEY.trim() !== '' && adminKeyHeader === process.env.ADMIN_API_KEY) {
+      // Constant-time admin key verification (never fails open, rejects leaked defaults in prod)
+      if (configuredAdminKey && adminKeyHeader && isSafeAdminSecretMatch(adminKeyHeader, configuredAdminKey)) {
         request.merchantId = request.params?.id || request.params?.merchantId || request.body?.merchantId || 'admin';
         request.role = 'admin';
         return;
       }
 
-      const DEFAULT_DEV_MERCHANT_ID = '4a7b2e63-c95f-4c71-9d08-2f05b68960ed';
-      const isUuid = (val: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
-
       if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        // In local development or testing mode, gracefully fallback only when NO auth header was provided
-        if (process.env.NODE_ENV !== 'production') {
-          const candidate = request.params?.id || request.params?.merchantId || request.query?.merchantId || request.headers['x-merchant-id'];
-          request.merchantId = candidate && isUuid(candidate) ? candidate : DEFAULT_DEV_MERCHANT_ID;
-          request.role = 'merchant';
-          return;
-        }
         return reply.code(401).send({ error: 'Missing or invalid authorization header', code: 'UNAUTHORIZED' });
       }
 
@@ -152,7 +177,7 @@ export class SharedAuthEngine {
    */
   public assertMerchantAccess(request: any, targetMerchantId: string): void {
     if (request.role === 'admin') return;
-    if (request.merchantId && targetMerchantId && request.merchantId !== targetMerchantId) {
+    if (!request.merchantId || !targetMerchantId || request.merchantId !== targetMerchantId) {
       const err: any = new Error("Forbidden: unauthorized access to another merchant's resource");
       err.statusCode = 403;
       err.code = 'FORBIDDEN';

@@ -25,7 +25,7 @@ export default defineConfig({
   test: {
     // Only the colocated *.test.ts files under the backend tree. The apps have
     // their own toolchains and are excluded from the backend tsconfig too.
-    include: ["ace-whatsapp/**/*.test.ts", "shared/**/*.test.ts", "ace-merchant-app/**/*.test.ts"],
+    include: ["ace-whatsapp/**/*.test.ts", "shared/**/*.test.ts", "ace-merchant-app/**/*.test.ts", "simulations/**/*.test.ts"],
     environment: "node",
     env: {
       DATABASE_URL: process.env.DATABASE_URL || "postgresql://mock:mock@localhost:5432/mock",

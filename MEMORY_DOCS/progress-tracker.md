@@ -3,7 +3,37 @@
 > Last updated: 2026-10-05. The living "where are we" log. **Update this file every time
 > work completes** (directive #8). Newest entries at top of the log.
 
-## Current status: Phase 1.5 Complete — Production-Grade Tools, Real Integrations, Google OAuth Alert
+### Phase 6 — Stress Testing, Chaos Resilience, 120 E2E & 1,050 Eval Corpus (Dec 2026)
+- **`simulations/stress_and_chaos_suite.ts`:** 1,000-merchant concurrent state/pricing/MRR benchmark, 450-request 10x spike burst, Quick Connect blast-radius isolation & LLM failure degradation metrics (`p50/p95/p99`).
+- **`shared/src/__tests__/phase6PipelineE2E120.test.ts` & `simulations/eval_corpus_1000.test.ts`:** 120 parameterized pipeline E2E scenarios (`E2E-001`..`E2E-120`) + 1,050-scenario automated safety/pricing/multilingual evaluation corpus.
+
+### Phase 5 — Admin Portal & Multi-Currency Pricing Infrastructure (Dec 2026)
+- **`infra/migrations/015_admin_portal_and_billing_infra.sql`:** Admin RBAC/2FA/maker-checker/audit schema, Plans (`Starter`, `Pro` $8.99/mo & $100/yr, `Business`/`Scale`/`Corporate`), Price Book, Currencies, Meters & Allowances, Credit Ledger, Refunds, Promotions, Platform Settings w/ Rollback, Revenue & Telemetry tables (**143 total public tables** in Neon).
+- **`shared/src/billing/entitlementService.ts` & `shared/src/admin/adminService.ts`:** Integer minor-unit MRR/ARR math, idempotent usage metering with promo-first burn & never-block-shopper degrade chain, 30s cached platform settings, scrypt + TOTP 2FA, maker-checker governance, interaction PII redaction & telemetry allowlist scrubbing.
+- **`ace-whatsapp/core/merchant-api/src/adminRoutes.ts` & `ace-whatsapp/apps/admin-portal/`:** Closed `/admin-api/*` route plane + standalone dark/light Admin Portal covering Operate, Customers, Money, Grow, and Control views.
+
+### Phase 4 — Email Lead Ingestion, Unified Inbox, Floating Assistant & Widgets (Dec 2026)
+- **`infra/migrations/014_email_leads_and_inbox.sql` & `shared/src/channels/emailLeadService.ts`:** Encrypted Email OAuth/Forwarding connections, NDPA consent, automated-mailer pre-filter, prompt-injection isolated classifier (`recordLlmCall()`), cross-channel WhatsApp+Email lead deduplication, tone-safe reply drafting, daily send cap & unsubscribe enforcement.
+- **`ace-merchant-app`:** Single shared `ChannelConnectionsList` Email connect/disconnect flow, Unified Lead Inbox (`app/(tabs)/inbox.tsx`), draggable `FloatingBibloBubble` (`src/components/FloatingBibloBubble.tsx`), Expo config plugin for native overlay & AppWidget/WidgetKit entitlements (`plugins/withBibloNativeCapabilities.js`), removed unused `ClerkProvider` (Option C), metered all remaining Groq/Whisper call sites (`meterGroqChatCompletion`).
+
+### Phase 3 — UI Design Audit, Biblo Glass, Profile Tab, Wired Settings & Per-Screen Skeletons (Dec 2026)
+- **`ace-merchant-app/app/(tabs)/more.tsx` (`/hub`):** Redesigned completely without stacked card borders — typographic hierarchy, hairline dividers, Avatar initials/photo, shared `ChannelConnectionsList`, `HubSkeleton`, offline banner + retry.
+- **`ace-merchant-app/app/(tabs)/profile.tsx` (New Profile Tab):** Replaced `Tokens` tab in Set 2 (`_layout.tsx`) with Profile (`You`, `Your business`, `Your Biblo`), camera/library photo picker (`exif: false` stripping, optimistic preview, retry on error), deterministic brand initials (`Avatar.tsx`), optional AI business details, verified badges.
+- **`ace-merchant-app/app/settings.tsx`:** Reorganized into Semantic Order (Account & Autonomy → Notifications with History inside → Appearance with Reduce Effects → Billing & Plan → Connections → Developer → Support & Legal → Single Sign Out → Danger Zone) and wired every toggle/limit directly to `PATCH /merchants/:id` + `POST /merchants/:id/consent`.
+- **`ace-merchant-app/src/components/BibloGlassSurface.tsx` & `PulsingSkeleton.tsx`:** Added 4-tier Biblo Glass (`full/medium/lite/off`) + single-shared-value screen-specific skeletons (`HubSkeleton`, `HomeSkeleton`, `InboxSkeleton`, `ProfileSkeleton`, `InventorySkeleton`, `FinanceSkeleton`) honoring `>=13px` readable typography and icon+text status labels (`design.md`).
+
+### Phase 2 — WhatsApp Silos, Encrypted Auth State, One-Time Welcome, OTP Router & Full LLM Metering (Dec 2026)
+- **`shared/src/crypto/tenantEncryption.ts` & `infra/migrations/012_whatsapp_sessions_and_consent.sql`:** HKDF-SHA256 per-tenant DEKs + AES-256-GCM encryption for Baileys credentials, durable `whatsapp_sessions` registry, `consent_records`, and `llm_usage_ledger`.
+- **`ace-whatsapp/core/baileys-gateway/src/sessionManager.ts`:** Session leases (`lease:wa_session:*`), worker cap, 20s heartbeats, `markOnlineOnConnect: false`, `syncFullHistory: false`, jittered backoff, durable one-time welcome (`"Welcome to Biblo, on WhatsApp, {name}"`). Pinned `@whiskeysockets/baileys` `6.7.18`.
+- **`shared/src/channels/channelAdapter.ts` & `shared/src/auth/otpRouter.ts`:** Shared `ChannelAdapter` blocking cold outreach on Quick Connect + cost-ordered OTP router (WhatsApp-first → Email → capped SMS → TextBee emergency only; Baileys forbidden).
+- **`shared/ai-sdk/metering.ts` & `shared/ai-sdk/observability/otel.ts`:** `recordLlmCall()` wired into `agentLoop.ts` & `biblioAgentLoop.ts`; prompt-injection & floor-leak fixes; real OTel `BasicTracerProvider` registered.
+
+### Phase 1 — Critical Security, Auth, Tenant Isolation, Money-Flow & Caching Hotfixes (Dec 2026)
+- Stripped leaked credentials in `landing-page/api/waitlist.ts` and `'biblio_owner_2026'` / `'ace-dev-secret'` fallbacks; removed `'123456'` OTP backdoor and passwordless `/auth/login`.
+- Created `shared/src/auth/otpSecurity.ts` (`crypto.randomInt`, HMAC-SHA256 OTP hashes, `timingSafeEqual`, 5-attempt lockout, 30s cooldown).
+- Registered `@fastify/rate-limit`, global `Cache-Control: no-store` & security headers, tenant isolation on `/vendors/:vendorId/*` and `/chats/:chatId/*`, authenticated `baileys-gateway` (`x-internal-secret`) and `/sms/webhook` HMAC, scoped `lock:negotiation:${merchantId}:${customerId}`, fixed `reconciliationCron.ts` column names, migrated mobile JWT to `expo-secure-store`, restricted `PersistQueryClientProvider` to profile/prefs/plan only, and enabled `npm test` in CI.
+
+## Current status: Phases 1–3 Complete & Verified — DB Seeding & Live E2E Active
 
 All fire-and-forget patterns purged. All 109 Biblio agent vendor tools implemented with real business logic. Phase 1.5 tool upgrades complete with real Google Calendar, Paystack, Shopify, Instagram, and WhatsApp integrations. Full 11-scenario simulation suite passes with 0 failures. Google OAuth link proactively pushed to vendor on missing calendar sync. `tsc --noEmit` exits 0. Everything committed and pushed to `dev` branch.
 

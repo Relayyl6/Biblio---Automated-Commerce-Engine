@@ -1,5 +1,6 @@
 import { LogisticsProvider, OrderPayload, DispatchResult, TrackingUpdate } from '../types.js';
 import { getMerchantApiKey } from '@ace/shared/integrations/credentials.js';
+import { verifyHmacSha256Signature } from '../verifyHmacSignature.js';
 
 export class KwikAdapter implements LogisticsProvider {
   private explicitApiKey?: string;
@@ -107,7 +108,8 @@ export class KwikAdapter implements LogisticsProvider {
   }
 
   verifyWebhook(signature: string, payload: any): boolean {
-    return true; 
+    const secret = process.env.KWIK_WEBHOOK_SECRET || process.env.LOGISTICS_WEBHOOK_SECRET;
+    return verifyHmacSha256Signature(secret, signature, payload);
   }
 
   parseWebhook(payload: any): TrackingUpdate | null {

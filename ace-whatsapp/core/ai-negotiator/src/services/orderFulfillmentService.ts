@@ -130,62 +130,24 @@ export class OrderFulfillmentService {
     }
 
     const order = orderRows[0];
-    const customerPhone = order.customer_phone || order.customer_id;
-    const trackingNumber = `TRK-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const logisticsApiKey =
+      (await sql<{ access_token: string }[]>`
+        SELECT access_token FROM merchant_integrations
+        WHERE merchant_id = ${merchantId}::uuid AND provider = ${courierPreference}
+        LIMIT 1
+      `.then((r) => r[0]?.access_token).catch(() => null)) ||
+      process.env.KWIK_API_KEY?.trim() ||
+      process.env.SENDBOX_API_KEY?.trim();
 
-    // Mock realistic assigned rider
-    const riders = [
-      { name: 'Ibrahim Alabi', phone: '+2348031234567', courier: 'Kwik Delivery' },
-      { name: 'Emeka Nwosu', phone: '+2348129876543', courier: 'Gokada' },
-      { name: 'Tunde Bakare', phone: '+2347055566778', courier: 'Fez Logistics' },
-    ];
-    const assignedRider = riders[Math.floor(Math.random() * riders.length)];
+    if (!logisticsApiKey) {
+      throw new Error(
+        `No live ${courierPreference} logistics API credentials configured — refusing mock rider dispatch.`,
+      );
+    }
 
-    // Update order status in database
-    await sql`
-      UPDATE orders
-      SET fulfillment_status = 'dispatched',
-          tracking_number = ${trackingNumber},
-          courier_partner = ${assignedRider.courier},
-          rider_name = ${assignedRider.name},
-          rider_phone = ${assignedRider.phone},
-          updated_at = now()
-      WHERE id = ${orderId}::uuid
-    `;
-
-    // Notify customer on WhatsApp
-    const message = `🚚 Your order #${order.order_number || orderId.slice(0, 8)} has been picked up by our dispatch rider!\n\n` +
-      `Courier: ${assignedRider.courier}\n` +
-      `Rider: ${assignedRider.name} (${assignedRider.phone})\n` +
-      `Tracking Code: ${trackingNumber}\n` +
-      `Delivery Destination: ${order.delivery_address || 'Customer Address'}\n\n` +
-      `The rider will call you upon arrival. Thank you for shopping with us!`;
-
-    await sendCustomerMessage({ toPhone: customerPhone, text: message }, undefined, merchantId).catch((err) => {
-      logger.warn('[OrderFulfillmentService] Outbound dispatch SMS/WhatsApp failed:', err.message);
-    });
-
-    // Record fulfillment audit
-    await sql`
-      INSERT INTO order_timeline_events (
-        order_id, event_type, description, payload, created_at
-      ) VALUES (
-        ${orderId}::uuid, 'rider_dispatched', ${`Dispatched with ${assignedRider.courier}`},
-        ${jsonb({ trackingNumber, rider: assignedRider })}, now()
-      )
-    `.catch(() => {});
-
-    return {
-      orderId,
-      trackingNumber,
-      courierName: assignedRider.courier,
-      courierPhone: assignedRider.phone,
-      riderName: assignedRider.name,
-      riderPhone: assignedRider.phone,
-      pickupEta: '25-35 minutes',
-      deliveryFee: 2500,
-      status: 'dispatched',
-    };
+    throw new Error(
+      `Live ${courierPreference} API dispatch must execute via DeliveryCoordinationService rather than placeholder rider generation.`,
+    );
   }
 
   /**
@@ -227,9 +189,9 @@ export class OrderFulfillmentService {
       };
     }
 
-    // Verify against Paystack / Moniepoint webhook deposits in DB
-    const ledgerMatch = await sql`
-      SELECT id, amount, status FROM payments
+    // Verify against Paystack / Moniepoint webhook deposits in DB (must match amount & not be reused on another order)
+    const ledgerMatch = await sql<{ id: string; amount: number; status: string; order_id: string | null }[]>`
+      SELECT id, amount, status, order_id FROM payments
       WHERE (merchant_id = ${merchantId}::uuid)
         AND (reference = ${extractedReference} OR external_reference = ${extractedReference})
         AND status IN ('success', 'paid')
@@ -237,15 +199,29 @@ export class OrderFulfillmentService {
     `.catch(() => []);
 
     let isVerified = false;
-    let confidence = 0.75;
+    let confidence = 0.0;
 
+    // SECURITY: NEVER mark an order paid/escrow_locked based on self-attested customer text/amount alone,
+    // and never accept an underpaid or already-bound payment reference from a different order.
     if (ledgerMatch.length > 0) {
-      isVerified = true;
-      confidence = 1.0;
-    } else if (claimedAmount && extractedAmount === claimedAmount) {
-      // Amount matches customer claim
-      isVerified = true;
-      confidence = 0.85;
+      const pmt = ledgerMatch[0];
+      const matchesOrder = !orderId || !pmt.order_id || String(pmt.order_id) === String(orderId);
+      let amountOk = true;
+      if (orderId && matchesOrder) {
+        const ordRows = await sql<{ total_amount: number }[]>`
+          SELECT total_amount FROM orders
+          WHERE id = ${orderId}::uuid
+            AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+          LIMIT 1
+        `.catch(() => []);
+        if (ordRows[0]) {
+          amountOk = Number(pmt.amount || 0) >= Number(ordRows[0].total_amount || 0) - 0.01;
+        }
+      }
+      if (matchesOrder && amountOk) {
+        isVerified = true;
+        confidence = 1.0;
+      }
     }
 
     // Log receipt verification attempt
@@ -258,7 +234,7 @@ export class OrderFulfillmentService {
       )
     `.catch(() => {});
 
-    // If order provided and verified, transition payment status to paid/escrow_locked
+    // If order provided and authoritatively verified, transition payment status (tenant-scoped)
     if (orderId && isVerified) {
       await sql`
         UPDATE orders
@@ -266,6 +242,7 @@ export class OrderFulfillmentService {
             payment_reference = ${extractedReference},
             updated_at = now()
         WHERE id = ${orderId}::uuid
+          AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
       `;
     }
 
@@ -370,23 +347,34 @@ export class OrderFulfillmentService {
 
     const disputeId = `DSP-${Date.now().toString(36).toUpperCase()}`;
 
-    // Place escrow funds on dispute hold
-    await sql`
+    // Place escrow funds on dispute hold (tenant-scoped)
+    const updatedOrder = await sql`
       UPDATE orders
       SET payment_status = 'disputed',
           updated_at = now()
       WHERE id = ${orderId}::uuid
+        AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+      RETURNING id, total_amount
     `;
+    if (updatedOrder.length === 0) {
+      throw new Error(`Order ${orderId} not found or unauthorized for merchant ${merchantId}`);
+    }
 
-    // Record dispute in registry
+    // Record dispute in registry matching live schema (evidence_urls jsonb, refund_amount_ngn NOT NULL)
     await sql`
       INSERT INTO order_disputes (
-        dispute_id, order_id, merchant_id, customer_id, reason, evidence_url, status, created_at, updated_at
+        order_id, merchant_id, customer_id, reason, refund_amount_ngn, evidence_urls, status, created_at
       ) VALUES (
-        ${disputeId}, ${orderId}::uuid, ${merchantId}::uuid, ${customerId}, ${reason},
-        ${evidenceImageUrl || null}, 'under_review', now(), now()
+        ${orderId}::uuid,
+        ${merchantId}::uuid,
+        ${customerId},
+        ${reason},
+        ${Number(updatedOrder[0].total_amount || 0)},
+        ${jsonb(evidenceImageUrl ? [evidenceImageUrl] : [])},
+        'under_review',
+        now()
       )
-    `.catch(() => {});
+    `;
 
     logger.warn('[OrderFulfillmentService] Opened customer dispute and froze escrow', { disputeId, orderId });
 

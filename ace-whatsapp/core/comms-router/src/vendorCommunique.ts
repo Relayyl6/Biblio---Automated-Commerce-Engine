@@ -17,21 +17,37 @@
 // the vendor's personal_number matches AND there is an active communiqué session
 // in Redis. The numeric-code session is still stored in Redis regardless of channel.
 
-import { redis, sql } from "@ace/shared/clients";
+import { redis, sql, isRedisQuotaExceeded } from "@ace/shared/clients";
 import { sendWhatsAppMessage } from "./whatsapp.js";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
 import { logger } from "@ace/shared/logger";
 import type { ConversationTurn } from "@ace/shared/types";
 import type { NegotiationArc } from "../../ai-negotiator/src/negotiationArc.js";
 
-// Lazy-import the Baileys adapter so this file doesn't hard-depend on the
-// baileys-gateway package at startup (the gateway is an optional service).
-async function getBaileysAdapter() {
-  if (process.env.USE_BAILEYS !== "true") return null;
+// Route Baileys escalation sends over HTTP to the isolated baileys-gateway service
+// (never import in-memory session Maps across process boundaries).
+async function sendEscalationViaBaileysHttp(merchantId: string, toPhone: string, text: string): Promise<boolean> {
+  if (process.env.USE_BAILEYS !== "true") return false;
+  const gatewayUrl = (process.env.BAILEYS_GATEWAY_URL || "http://127.0.0.1:3005").replace(/\/+$/, "");
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const internalSecret = process.env.INTERNAL_SERVICE_SECRET?.trim();
+  if (internalSecret) headers["x-internal-secret"] = internalSecret;
   try {
-    return await import("../../baileys-gateway/src/outboundAdapter.js");
-  } catch {
-    return null;
+    const res = await fetch(`${gatewayUrl}/send`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ merchantId, toPhone, text }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => "");
+      logger.warn(`[VendorCommunique] Baileys gateway /send returned ${res.status}: ${bodyText.slice(0, 200)}`);
+      return false;
+    }
+    return true;
+  } catch (err: any) {
+    logger.warn(`[VendorCommunique] Baileys gateway /send failed: ${err?.message || String(err)}`);
+    return false;
   }
 }
 
@@ -72,44 +88,16 @@ export class VendorCommuniqueEngine {
       `*2* — Hold firm at your floor\n` +
       `*3* — Offer a bundle pivot`;
 
-    // ── Try Baileys first (Biblio Agent) ───────────────────────────────────────────────────
-    let sentViaBaileys = false;
-    const adapter = await getBaileysAdapter();
-
-    if (adapter) {
-      const vendorRows = await sql<{ id: string }[]>`
-        SELECT id FROM vendors
-        WHERE merchant_id = ${merchantId}
-          AND session_status = 'connected'
-        LIMIT 1
-      `.catch((err) => { console.error('[VendorCommunique] DB error:', err); return []; });
-
-      const vendorId = vendorRows[0]?.id;
-
-      if (vendorId && adapter.canSendViaBaileys(vendorId)) {
-        try {
-          await adapter.sendViaBaileys(
-            { toPhone: merchantPhone, text },
-            vendorId
-          );
-          sentViaBaileys = true;
-        } catch (err) {
-          logger.warn(
-            `[VendorCommunique] Baileys send failed for merchant ${merchantId}, falling back to SMS:`
-          );
-        }
-      }
-    }
+    // ── Try Baileys first via HTTP to baileys-gateway ───────────────────────────────────────
+    const sentViaBaileys = await sendEscalationViaBaileysHttp(merchantId, merchantPhone, text);
 
     if (!sentViaBaileys) {
       // Send SMS immediately if Baileys is offline
       await this.sendSms(merchantId, merchantPhone, text);
     } else {
       // Schedule an SMS fallback job in 5 minutes
-      const { Queue } = await import("bullmq");
-      const smsQueue = new Queue("sms-fallback", {
-        connection: { ...redis.options, maxRetriesPerRequest: null }
-      });
+      const { createQueue } = await import("@ace/shared/pgQueue.js");
+      const smsQueue = createQueue("sms-fallback");
       await smsQueue.add(
         "fallback-sms",
         { merchantId, merchantPhone, text },
@@ -120,12 +108,18 @@ export class VendorCommuniqueEngine {
     // ── Store the active decision session in Redis ───────────────────────────
     // TTL: 4 hours — merchant has 4 hours to reply before the session expires.
     const sessionKey = `communique:${merchantId}:active`;
-    try { await redis.setex(sessionKey, 60 * 60 * 4, JSON.stringify({
-        customerId,
-        arcSessionId: arc.sessionId,
-        pendingReason: reason,
-        channel: sentViaBaileys ? "baileys" : "sms",
-      })); } catch (err) { console.error('[VendorCommunique] Redis setex error:', err); }
+    if (!isRedisQuotaExceeded()) {
+      try {
+        await redis.setex(sessionKey, 60 * 60 * 4, JSON.stringify({
+          customerId,
+          arcSessionId: arc.sessionId,
+          pendingReason: reason,
+          channel: sentViaBaileys ? "baileys" : "sms",
+        }));
+      } catch (err) {
+        console.error('[VendorCommunique] Redis setex error:', err);
+      }
+    }
 
     await dataIntelligence.auditLog({
       service: "vendor-communique",
@@ -140,6 +134,17 @@ export class VendorCommuniqueEngine {
   }
 
   public async sendSms(merchantId: string, merchantPhone: string, text: string) {
+    // 1. Primary (free Android SIM gateway): TextBee if configured
+    const { isTextBeeConfigured, sendViaTextBee } = await import("@ace/shared/smsService.js");
+    if (isTextBeeConfigured()) {
+      const tb = await sendViaTextBee(merchantPhone, text);
+      if (tb.sent) {
+        await logger.log(`[VendorCommunique] SMS sent successfully via TextBee`, { merchantId });
+        return;
+      }
+      await logger.warn(`[VendorCommunique] TextBee failed (${tb.error}), trying Africa's Talking fallback...`, { merchantId });
+    }
+
     if (!process.env.AT_API_KEY) {
       logger.warn("[VendorCommunique] AT_API_KEY missing, skipping real SMS send.");
       return;
@@ -184,6 +189,7 @@ export class VendorCommuniqueEngine {
     replyText: string
   ): Promise<boolean> {
     const sessionKey = `communique:${merchantId}:active`;
+    if (isRedisQuotaExceeded()) return false;
     let sessionRaw: string | null = null;
     try { sessionRaw = await redis.get(sessionKey); } catch (err) { console.error('[VendorCommunique] Redis get error:', err); return false; }
 
@@ -191,7 +197,8 @@ export class VendorCommuniqueEngine {
       return false; // No active communiqué — not a reply we own
     }
 
-    const session = JSON.parse(sessionRaw);
+    let session: any = null;
+    try { session = JSON.parse(sessionRaw); } catch { return false; }
     const trimmed = replyText.trim();
     const digitMatch = trimmed.match(/^[123]/);
     const code = digitMatch ? digitMatch[0] : trimmed;
@@ -220,7 +227,9 @@ export class VendorCommuniqueEngine {
       `.catch((e) => logger.warn('[VendorCommunique] DB insert vendor_decisions error:', e));
     }
 
-    await redis.del(sessionKey);
+    if (!isRedisQuotaExceeded()) {
+      await redis.del(sessionKey).catch(() => {});
+    }
 
     // Resume the AI negotiator loop with new constraints.
     // We inject a SYSTEM message acting as the customer, so the AI sees the decision.
@@ -254,20 +263,39 @@ export class VendorCommuniqueEngine {
 
 export const vendorCommunique = new VendorCommuniqueEngine();
 
-import { Worker, type Job } from "bullmq";
-export const smsFallbackWorker = new Worker<{ merchantId: string, merchantPhone: string, text: string }>(
-  "sms-fallback",
-  async (job: Job<{ merchantId: string, merchantPhone: string, text: string }>) => {
-    const { merchantId, merchantPhone, text } = job.data;
-    const sessionKey = `communique:${merchantId}:active`;
-    const isActive = await redis.exists(sessionKey);
-    
+import { createWorker, type PgJob } from "@ace/shared/pgQueue.js";
+export let smsFallbackWorker: ReturnType<typeof createWorker<{ merchantId: string; merchantPhone: string; text: string }>> | null = null;
+
+/**
+ * Explicitly starts the sms-fallback worker (called once by comms-router/src/debounce.ts)
+ * so importing vendorCommunique from other services does not spawn 4x duplicate workers.
+ */
+export function setupSmsFallbackWorker() {
+  if (smsFallbackWorker) return smsFallbackWorker;
+  smsFallbackWorker = createWorker<{ merchantId: string; merchantPhone: string; text: string }>(
+    "sms-fallback",
+    async (job: PgJob<{ merchantId: string; merchantPhone: string; text: string }>) => {
+      const { merchantId, merchantPhone, text } = job.data;
+      const sessionKey = `communique:${merchantId}:active`;
+      if (isRedisQuotaExceeded()) {
+        logger.warn(`[VendorCommunique] Redis quota exceeded — skipping SMS fallback check for ${merchantId}`);
+        return;
+      }
+      let isActive = 0;
+      try {
+        isActive = await redis.exists(sessionKey);
+      } catch (err: any) {
+        logger.warn(`[VendorCommunique] Redis exists check unavailable (${err?.message}); skipping SMS fallback check`);
+        return;
+      }
+
       if (isActive) {
-      logger.log(`[VendorCommunique] WhatsApp timeout reached for ${merchantId}. Dispatching SMS fallback.`);
-      await vendorCommunique.sendSms(merchantId, merchantPhone, text);
-    } else {
-      logger.log(`[VendorCommunique] Skipping SMS fallback for ${merchantId} — already resolved via WhatsApp.`);
+        logger.log(`[VendorCommunique] WhatsApp timeout reached for ${merchantId}. Dispatching SMS fallback.`);
+        await vendorCommunique.sendSms(merchantId, merchantPhone, text);
+      } else {
+        logger.log(`[VendorCommunique] Skipping SMS fallback for ${merchantId} — already resolved via WhatsApp.`);
+      }
     }
-  },
-  { connection: { ...redis.options, maxRetriesPerRequest: null } }
-);
+  );
+  return smsFallbackWorker;
+}

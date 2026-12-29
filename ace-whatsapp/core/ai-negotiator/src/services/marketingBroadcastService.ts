@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import Groq from 'groq-sdk';
 import { loadNegotiatorEnv } from '@ace/shared/env.js';
 import { sendCustomerMessage } from '../../../comms-router/src/outbound.js';
+import { meterGroqChatCompletion } from '../../../../../shared/ai-sdk/metering.js';
 
 const env = loadNegotiatorEnv();
 const groq = new Groq({ apiKey: env.GROQ_API_KEY || process.env.GROQ_API_KEY || '' });
@@ -48,13 +49,21 @@ Rules:
 - Return structured JSON: {"headline": "...", "body": "...", "callToAction": "...", "fullCaption": "..."}`;
 
     try {
-      const completion = await groq.chat.completions.create({
-        model: GROQ_MODEL,
-        messages: [{ role: 'system', content: systemPrompt }],
-        response_format: { type: 'json_object' },
-        temperature: 0.3,
-      });
-      const parsed = JSON.parse(completion.choices[0]?.message?.content || '{}');
+      const completion = await meterGroqChatCompletion(
+        { merchantId: params.merchantId, feature: 'marketing_broadcast_copy' },
+        () => groq.chat.completions.create({
+          model: GROQ_MODEL,
+          messages: [{ role: 'system', content: systemPrompt }],
+          response_format: { type: 'json_object' },
+          max_tokens: 2048,
+          temperature: 0.3,
+        }),
+      );
+      const rawContent = completion.choices[0]?.message?.content?.trim();
+      if (!rawContent) {
+        throw new Error('Empty JSON completion from Groq in generateMarketingCopy');
+      }
+      const parsed = JSON.parse(rawContent);
       return {
         headline: parsed.headline || `🔥 Hot Arrival: ${productName}!`,
         body: parsed.body || `Grab yours now at ₦${price.toLocaleString()}. Top quality guaranteed!`,
@@ -83,16 +92,17 @@ Rules:
   }): Promise<{ statusId: string; scheduledTime: string; message: string }> {
     const { merchantId, caption, mediaUrl, scheduledTime } = params;
 
-    const statusId = `STS-${Date.now().toString(36).toUpperCase()}`;
     const targetTime = scheduledTime || new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-    await sql`
+    const [inserted] = await sql<{ id: string }[]>`
       INSERT INTO scheduled_status_posts (
-        status_id, merchant_id, caption, media_url, scheduled_at, status, created_at
+        merchant_id, caption, media_url, scheduled_at, status, created_at, updated_at
       ) VALUES (
-        ${statusId}, ${merchantId}::uuid, ${caption}, ${mediaUrl || null}, ${targetTime}, 'scheduled', now()
+        ${merchantId}::uuid, ${caption}, ${mediaUrl || null}, ${targetTime}::timestamptz, 'scheduled', now(), now()
       )
-    `.catch(() => {});
+      RETURNING id
+    `;
+    const statusId = inserted.id;
 
     logger.info('[MarketingBroadcastService] Scheduled WhatsApp status', { statusId, targetTime });
 
@@ -104,7 +114,7 @@ Rules:
   }
 
   /**
-   * Launch a limited-time flash sale campaign with price overrides.
+   * Launch a limited-time flash sale campaign with exact pre-sale price snapshots.
    */
   static async createFlashSale(params: {
     merchantId: string;
@@ -114,37 +124,60 @@ Rules:
     durationHours?: number;
   }): Promise<FlashSaleDetails> {
     const { merchantId, title, discountPercent, productSkus, durationHours = 24 } = params;
+    const pct = Number(discountPercent);
+    if (!Number.isFinite(pct) || pct <= 0 || pct >= 95) {
+      throw new Error('Flash sale discountPercent must be strictly between 1 and 94.');
+    }
+    if (!Array.isArray(productSkus) || productSkus.length === 0) {
+      throw new Error('At least one product SKU is required for a flash sale.');
+    }
 
-    const campaignId = `FLASH-${Date.now().toString(36).toUpperCase()}`;
     const startsAt = new Date().toISOString();
-    const endsAt = new Date(Date.now() + durationHours * 3600 * 1000).toISOString();
+    const endsAt = new Date(Date.now() + Math.max(1, Number(durationHours) || 24) * 3600 * 1000).toISOString();
 
-    // Record flash sale in registry
-    await sql`
-      INSERT INTO flash_sales (
-        campaign_id, merchant_id, title, discount_percent, product_skus, starts_at, ends_at, status, created_at
-      ) VALUES (
-        ${campaignId}, ${merchantId}::uuid, ${title}, ${discountPercent}, ${productSkus}, ${startsAt}, ${endsAt}, 'active', now()
-      )
-    `.catch(() => {});
-
-    // Apply temporary price drops to products
-    const multiplier = 1 - discountPercent / 100;
-    await sql`
-      UPDATE products
-      SET price = ROUND((price * ${multiplier})::numeric, -2),
-          updated_at = now()
+    // Snapshot exact original prices BEFORE discounting (prevents drift & divide-by-zero on restore)
+    const prodRows = await sql<{ sku: string; price: number }[]>`
+      SELECT sku, price FROM products
       WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
         AND sku = ANY(${productSkus})
-    `.catch(() => {});
+        AND deleted_at IS NULL
+    `;
+    if (prodRows.length === 0) {
+      throw new Error('No matching catalog SKUs found for this flash sale.');
+    }
+    const originalPrices: Record<string, number> = {};
+    for (const r of prodRows) {
+      originalPrices[r.sku] = Number(r.price);
+    }
 
-    logger.info('[MarketingBroadcastService] Launched flash sale', { campaignId, discountPercent, productSkus });
+    const [inserted] = await sql<{ id: string }[]>`
+      INSERT INTO flash_sales (
+        merchant_id, name, discount_percent, sku_list, original_prices, starts_at, ends_at, status, created_at, updated_at
+      ) VALUES (
+        ${merchantId}::uuid, ${title}, ${pct}, ${jsonb(Object.keys(originalPrices))}, ${jsonb(originalPrices)},
+        ${startsAt}::timestamptz, ${endsAt}::timestamptz, 'active', now(), now()
+      )
+      RETURNING id
+    `;
+    const campaignId = inserted.id;
+
+    // Apply discounted prices atomically without destructive rounding drift
+    const multiplier = 1 - pct / 100;
+    await sql`
+      UPDATE products
+      SET price = GREATEST(1, ROUND((price * ${multiplier})::numeric, 2)),
+          updated_at = now()
+      WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+        AND sku = ANY(${Object.keys(originalPrices)})
+    `;
+
+    logger.info('[MarketingBroadcastService] Launched flash sale', { campaignId, discountPercent: pct, productSkus: Object.keys(originalPrices) });
 
     return {
       campaignId,
       title,
-      discountPercent,
-      productSkus,
+      discountPercent: pct,
+      productSkus: Object.keys(originalPrices),
       startsAt,
       endsAt,
       status: 'active',
@@ -152,39 +185,37 @@ Rules:
   }
 
   /**
-   * End a flash sale campaign and revert baseline prices.
+   * End a flash sale campaign and restore exact snapshotted baseline prices (atomic & idempotent).
    */
   static async endFlashSale(merchantId: string, campaignId: string): Promise<{ success: boolean; message: string }> {
-    const saleRows = await sql`
-      SELECT * FROM flash_sales WHERE campaign_id = ${campaignId} AND merchant_id = ${merchantId}::uuid
-    `.catch(() => []);
-
-    if (!saleRows[0]) {
-      throw new Error(`Flash sale ${campaignId} not found`);
-    }
-
-    const sale = saleRows[0];
-    const discount = Number(sale.discount_percent);
-    const restoreMultiplier = 1 / (1 - discount / 100);
-
-    // Revert prices
-    await sql`
-      UPDATE products
-      SET price = ROUND((price * ${restoreMultiplier})::numeric, -2),
-          updated_at = now()
-      WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
-        AND sku = ANY(${sale.product_skus})
-    `.catch(() => {});
-
-    await sql`
+    const claimed = await sql<{ id: string; original_prices: Record<string, number> }[]>`
       UPDATE flash_sales
       SET status = 'ended', updated_at = now()
-      WHERE campaign_id = ${campaignId}
+      WHERE id = ${campaignId}::uuid
+        AND merchant_id = ${merchantId}::uuid
+        AND status = 'active'
+      RETURNING id, original_prices
     `;
+    if (!claimed[0]) {
+      throw new Error(`Active flash sale ${campaignId} not found`);
+    }
+
+    const originalPrices = claimed[0].original_prices || {};
+    for (const [sku, origPrice] of Object.entries(originalPrices)) {
+      const priceNum = Number(origPrice);
+      if (Number.isFinite(priceNum) && priceNum > 0) {
+        await sql`
+          UPDATE products
+          SET price = ${priceNum}, updated_at = now()
+          WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+            AND sku = ${sku}
+        `;
+      }
+    }
 
     return {
       success: true,
-      message: `Flash sale ${campaignId} ended. Standard catalog prices have been restored.`,
+      message: `Flash sale ${campaignId} ended. Exact baseline catalog prices have been restored.`,
     };
   }
 

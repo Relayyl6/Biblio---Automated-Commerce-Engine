@@ -11,9 +11,11 @@ export type StatusVariant =
   | 'pending'
   | 'review'
   | 'needs_review'
+  | 'held'
   | 'warning'
   | 'ai_handled'
   | 'signal'
+  | 'paused'
   | 'failed'
   | 'alert'
   | 'danger'
@@ -57,6 +59,7 @@ export function StatusPill({ label, variant, tone = 'neutral', showIcon = true }
 
     case 'review':
     case 'needs_review':
+    case 'held':
     case 'warning':
       bg = c.reviewTint;
       fg = c.review;
@@ -68,6 +71,12 @@ export function StatusPill({ label, variant, tone = 'neutral', showIcon = true }
       bg = c.signalTint;
       fg = c.signal;
       IconComponent = Sparkles;
+      break;
+
+    case 'paused':
+      bg = c.surfaceAlt;
+      fg = c.textSecondary;
+      IconComponent = Clock;
       break;
 
     case 'failed':

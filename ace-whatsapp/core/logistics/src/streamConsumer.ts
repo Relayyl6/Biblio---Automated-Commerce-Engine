@@ -1,4 +1,5 @@
 import { redis, sql, jsonb } from "@ace/shared/clients";
+import { createWorker, isRedisQueueBackend } from "@ace/shared/pgQueue.js";
 import { transition } from "../../state-machine/src/orderStateMachine";
 import { sendCustomerMessage } from "../../comms-router/src/outbound";
 import type { OrderState } from "@ace/shared/types";
@@ -8,10 +9,29 @@ import pino from "pino";
 const logger = pino({ level: process.env.LOG_LEVEL || "info", name: "logistics-stream" });
 
 const STREAM_NAME = "stream:payments.verified";
+const PG_STREAM_QUEUE = "payment-verified-stream";
 const CONSUMER_GROUP = "logistics_dispatch_group";
 const CONSUMER_NAME = `logistics_consumer_${Math.random().toString(36).substr(2, 5)}`;
 
 export async function startLogisticsStreamConsumer() {
+  if (!isRedisQueueBackend()) {
+    logger.info({ queue: PG_STREAM_QUEUE }, "Starting Postgres payment-verified-stream worker...");
+    const worker = createWorker<Record<string, string>>(
+      PG_STREAM_QUEUE,
+      async (job) => {
+        await handlePaymentVerifiedEvent(job.data || {});
+      },
+      { concurrency: 2 },
+    );
+    worker.on("failed", (job, err) =>
+      logger.error({ jobId: job?.id, err }, "Failed processing payment-verified-stream job"),
+    );
+    worker.on("error", (err) =>
+      logger.warn({ err: err.message }, "payment-verified-stream worker notice"),
+    );
+    return worker;
+  }
+
   if (redis.status !== "ready") {
     await new Promise<void>((resolve) => {
       if (redis.status === "ready") return resolve();
@@ -19,18 +39,21 @@ export async function startLogisticsStreamConsumer() {
     });
   }
 
+  const streamRedis = redis.duplicate();
+  streamRedis.on("error", (err) => logger.warn({ err: err.message }, "Stream consumer Redis notice"));
+
   let groupReady = false;
   while (!groupReady) {
     try {
-      await redis.xgroup("CREATE", STREAM_NAME, CONSUMER_GROUP, "$", "MKSTREAM");
+      await streamRedis.xgroup("CREATE", STREAM_NAME, CONSUMER_GROUP, "$", "MKSTREAM");
       logger.info({ group: CONSUMER_GROUP }, "Consumer group created.");
       groupReady = true;
     } catch (err: any) {
       if (err.message && err.message.includes("BUSYGROUP")) {
         groupReady = true;
       } else {
-        logger.error({ err }, "Error creating group, retrying in 2s...");
-        await new Promise((r) => setTimeout(r, 2000));
+        logger.error({ err }, "Error creating group, retrying in 5s...");
+        await new Promise((r) => setTimeout(r, 5000));
       }
     }
   }
@@ -39,9 +62,9 @@ export async function startLogisticsStreamConsumer() {
   
   while (true) {
     try {
-      const results = await redis.xreadgroup(
+      const results = await streamRedis.xreadgroup(
         "GROUP", CONSUMER_GROUP, CONSUMER_NAME,
-        "BLOCK", 5000,
+        "BLOCK", 30000,
         "STREAMS", STREAM_NAME, ">"
       );
 
@@ -53,12 +76,15 @@ export async function startLogisticsStreamConsumer() {
           const payload = parseRedisFields(fields);
           
           await handlePaymentVerifiedEvent(payload);
-          await redis.xack(STREAM_NAME, CONSUMER_GROUP, messageId);
+          await streamRedis.xack(STREAM_NAME, CONSUMER_GROUP, messageId);
         }
+      } else {
+        // Brief pause prevents tight spin if provider returns immediately without blocking
+        await new Promise((r) => setTimeout(r, 5000));
       }
     } catch (err) {
       logger.error({ err }, "Error reading from stream");
-      await new Promise(resolve => setTimeout(resolve, 3000));
+      await new Promise(resolve => setTimeout(resolve, 10000));
     }
   }
 }
@@ -82,8 +108,21 @@ async function handlePaymentVerifiedEvent(payload: Record<string, string>) {
   logger.info({ orderId }, "Received verified payment, processing dispatch");
 
   const lockKey = `lock:logistics_dispatch:${orderId}`;
-  const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
-  if (!lock) return;
+  let acquiredRedisLock = false;
+  if (isRedisQueueBackend()) {
+    const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
+    if (!lock) return;
+    acquiredRedisLock = true;
+  } else {
+    // Best-effort Redis lock when available; Postgres pg_jobs SKIP LOCKED + order status check provide primary dedupe
+    try {
+      const lock = await redis.set(lockKey, "1", "EX", 30, "NX");
+      if (!lock) return;
+      acquiredRedisLock = true;
+    } catch (err: any) {
+      logger.warn({ orderId, err: err?.message }, "Redis dispatch lock unavailable — continuing with Postgres order_status guard");
+    }
+  }
 
   try {
     const rows = await sql<{ state: OrderState }[]>`
@@ -103,39 +142,40 @@ async function handlePaymentVerifiedEvent(payload: Record<string, string>) {
 
     const providerRes = await bookRider(orderId, merchantId, customerId);
 
-    const newState = transition(orderState, { 
-      type: "RIDER_ASSIGNED", 
-      trackingUrl: providerRes.trackingUrl 
-    });
-
-    await sql`
-      UPDATE orders 
-      SET state = ${jsonb(newState)}, status = 'processing'::order_status, updated_at = now() 
-      WHERE id = ${orderId}::uuid
-    `.catch(err => {
-      logger.error({ err, orderId }, "Failed to update order in DB");
-    });
-
     if (providerRes.trackingUrl === "MANUAL_DISPATCH") {
+      // Keep order in payment_verified and emit dispatch.failed for OrderExceptionSupervisor
+      await sql`
+        INSERT INTO outbox_events (event_type, payload)
+        VALUES ('dispatch.failed', ${jsonb({
+          orderId,
+          merchantId,
+          customerId,
+          error: "all_primary_couriers_unavailable_manual_fallback",
+          timestamp: Date.now(),
+        })})
+      `.catch(err => {
+        logger.error({ err, orderId }, "Failed to emit dispatch.failed outbox event");
+      });
+
       await sendCustomerMessage({
         toPhone: customerId,
-        text: `📦 Good news! Your payment is confirmed. The store is packaging your order and arranging direct delivery. You will receive dispatch updates shortly! 🎉`
+        text: `📦 Good news! Your payment is confirmed. We are assigning a courier for your order now and will send tracking details shortly! 🎉`
       }, phoneNumberId, merchantId);
-
-      try {
-        const vendor = await sql<{ contact_phone: string }[]>`
-          SELECT contact_phone FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
-        `.catch(() => []);
-        if (vendor.length && vendor[0].contact_phone) {
-          await sendCustomerMessage({
-            toPhone: vendor[0].contact_phone,
-            text: `⚠️ *Biblio Logistics Alert:* Automated courier dispatch was unavailable for Order #${orderId.slice(0, 8)} (Customer: ${customerId}). Please arrange direct courier dispatch for this package.`
-          }, phoneNumberId, merchantId);
-        }
-      } catch (alertErr) {
-        logger.error({ alertErr, orderId }, "Failed to alert vendor of manual dispatch");
-      }
     } else {
+      const newState = transition(orderState, {
+        type: "RIDER_ASSIGNED",
+        trackingUrl: providerRes.trackingUrl,
+        provider: providerRes.provider,
+      });
+
+      await sql`
+        UPDATE orders
+        SET state = ${jsonb(newState)}, status = 'shipped'::order_status, updated_at = now()
+        WHERE id = ${orderId}::uuid
+      `.catch(err => {
+        logger.error({ err, orderId }, "Failed to update order in DB");
+      });
+
       await sendCustomerMessage({
         toPhone: customerId,
         text: `🏍️ Good news! Your order has been dispatched.\n\nRider: ${providerRes.riderName}\nTracking Link: ${providerRes.trackingUrl}\n\nThank you for shopping with us! 🎉`
@@ -146,6 +186,8 @@ async function handlePaymentVerifiedEvent(payload: Record<string, string>) {
   } catch (err) {
     logger.error({ err, orderId }, "Failed to dispatch order");
   } finally {
-    await redis.del(lockKey);
+    if (acquiredRedisLock) {
+      await redis.del(lockKey).catch(() => {});
+    }
   }
 }

@@ -131,12 +131,24 @@ export const adminHandlers = {
       return ok ? `Win-back draft ${draftId} approved and queued for sending.` : `Failed to approve win-back draft ${draftId}.`;
     } else if (draftId.startsWith('d_')) {
       const cleanId = draftId.slice(2);
-      await sql`UPDATE dispatch_drafts SET status = 'approved' WHERE id = ${cleanId}::uuid AND merchant_id = ${merchantId}::uuid`;
-      const orderRows = await sql`SELECT order_id FROM dispatch_drafts WHERE id = ${cleanId}::uuid`;
-      const orderId = orderRows[0]?.order_id;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId)) {
+        return `Invalid dispatch draft ID: ${draftId}`;
+      }
+      const updated = await sql<{ order_id: string | null }[]>`
+        UPDATE dispatch_drafts
+        SET status = 'approved'
+        WHERE id = ${cleanId}::uuid
+          AND merchant_id = ${merchantId}::uuid
+          AND status IN ('pending', 'pending_approval', 'draft')
+        RETURNING order_id
+      `;
+      if (updated.length === 0) {
+        return `Dispatch draft ${draftId} not found, already processed, or unauthorized.`;
+      }
+      const orderId = updated[0]?.order_id;
       if (orderId) {
-        const { Queue } = await import('bullmq');
-        const queue = new Queue('logistics-dispatch', { connection: { ...redis.options, maxRetriesPerRequest: null } });
+        const { createQueue } = await import('@ace/shared/pgQueue.js');
+        const queue = createQueue('logistics-dispatch');
         await queue.add('dispatch_rider_requested', { orderId, merchantId, action: 'dispatch_rider_requested' });
       }
       return `Dispatch draft ${draftId} approved. Delivery rider request queued.`;

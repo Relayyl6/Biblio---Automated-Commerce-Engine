@@ -6,7 +6,6 @@ import {
   Building,
   Copy,
   Bike,
-  Sparkles,
     Phone,
   Video,
   Check,
@@ -24,6 +23,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { ChatMessage } from '../types';
+import { Reveal } from './Reveal';
 
 export const WhatsAppSimulator: React.FC = () => {
   const [deviceMode, setDeviceMode] = useState<'iphone' | 'foldable'>('iphone');
@@ -40,6 +40,7 @@ export const WhatsAppSimulator: React.FC = () => {
   const [escrowReleased, setEscrowReleased] = useState(false);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [audioElapsed, setAudioElapsed] = useState(0);
+  const [duoTilt, setDuoTilt] = useState({ rx: 7, ry: -5 });
   const audioTimerRef = React.useRef<any>(null);
 
   const togglePlayAudio = (msgId: string, text: string) => {
@@ -169,10 +170,10 @@ export const WhatsAppSimulator: React.FC = () => {
         timestamp: '10:44 AM',
         hasVanCard: true,
         vanDetails: {
-          bank: 'Wema Bank (Paystack Escrow)',
-          accountNo: '9928174520',
+          bank: 'Wema Bank • Escrow',
+          accountNo: '9928 1745 20',
           amount: '₦38,500',
-          expiresIn: '28:45 left',
+          expiresIn: '28:45',
         },
       },
     ],
@@ -210,10 +211,10 @@ export const WhatsAppSimulator: React.FC = () => {
         timestamp: '11:16 AM',
         hasVanCard: true,
         vanDetails: {
-          bank: 'Titan Trust (Paystack Escrow)',
-          accountNo: '7821094311',
+          bank: 'Titan Trust • Escrow',
+          accountNo: '7821 0943 11',
           amount: '₦360,000',
-          expiresIn: '29:10 left',
+          expiresIn: '29:10',
         },
       },
     ],
@@ -243,16 +244,16 @@ export const WhatsAppSimulator: React.FC = () => {
         timestamp: '02:22 PM',
         hasVanCard: true,
         vanDetails: {
-          bank: 'Wema Bank (Corporate Escrow)',
-          accountNo: '8810239401',
+          bank: 'Wema Bank • Escrow',
+          accountNo: '8810 2394 01',
           amount: '₦375,000',
-          expiresIn: '29:55 left',
+          expiresIn: '29:55',
         },
         hasRiderCard: true,
         riderDetails: {
-          courier: 'Kwik Delivery #KW-902',
+          courier: 'Kwik #KW-902',
           trackingId: 'KW-LAG-8829',
-          eta: 'ETA: 18 mins',
+          eta: '18m ETA',
         },
       },
     ],
@@ -281,8 +282,38 @@ export const WhatsAppSimulator: React.FC = () => {
     e.preventDefault();
     if (!inputMsg.trim()) return;
 
-    const userText = inputMsg;
+    const userText = inputMsg.trim();
     setInputMsg('');
+
+    // Live human veto command support
+    if (userText.toLowerCase() === '/pause') {
+      setAiPaused(true);
+      setMessages((prev) => [
+        ...prev,
+        { id: Date.now().toString(), sender: 'customer', text: '/pause', timestamp: 'Now' },
+        {
+          id: (Date.now() + 1).toString(),
+          sender: 'biblio',
+          text: 'Autopilot paused. You now have direct manual control of this chat. Type /resume anytime.',
+          timestamp: 'Now',
+        },
+      ]);
+      return;
+    }
+    if (userText.toLowerCase() === '/resume') {
+      setAiPaused(false);
+      setMessages((prev) => [
+        ...prev,
+        { id: Date.now().toString(), sender: 'customer', text: '/resume', timestamp: 'Now' },
+        {
+          id: (Date.now() + 1).toString(),
+          sender: 'biblio',
+          text: 'Autopilot resumed. Monitoring messages and floor margins live.',
+          timestamp: 'Now',
+        },
+      ]);
+      return;
+    }
 
     const newMsg: ChatMessage = {
       id: Date.now().toString(),
@@ -292,6 +323,7 @@ export const WhatsAppSimulator: React.FC = () => {
     };
 
     setMessages((prev) => [...prev, newMsg]);
+    if (aiPaused) return;
     setIsTyping(true);
 
     setTimeout(() => {
@@ -316,7 +348,7 @@ export const WhatsAppSimulator: React.FC = () => {
           timestamp: 'Now',
           hasRiderCard: userText.toLowerCase().includes('pay'),
           riderDetails: userText.toLowerCase().includes('pay')
-            ? { courier: 'Kwik Express Delivery', trackingId: 'KW-LIVE-2049', eta: 'ETA: 12 mins' }
+            ? { courier: 'Kwik #KW-81', trackingId: 'KW-LIVE-2049', eta: '12m ETA' }
             : undefined,
         },
       ]);
@@ -679,24 +711,21 @@ export const WhatsAppSimulator: React.FC = () => {
   );
 
   return (
-    <section id="simulator" className="py-16 sm:py-28 bg-paper-100/60 text-ink-950 relative overflow-hidden border-b border-ink-950/8 w-full max-w-[100vw]">
+    <section id="simulator" className="scroll-mt-24 py-16 sm:py-28 bg-paper-100/60 text-ink-950 relative overflow-x-clip border-b border-ink-950/8 w-full max-w-[100vw]">
       <div className="max-w-6xl mx-auto px-3.5 sm:px-6 relative z-10">
         
         {/* Section Header */}
-        <div className="text-center max-w-2xl mx-auto mb-6 sm:mb-10">
-          <div className="inline-flex items-center gap-2 px-2.5 py-1 sm:px-3 sm:py-1 rounded-full bg-ember-50 border border-ember-500/20 text-ember-600 text-xs font-mono font-bold mb-3 shadow-sm">
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>Interactive Simulator</span>
-          </div>
+        <Reveal direction="up" distance={34} duration={700} className="text-center max-w-2xl mx-auto mb-6 sm:mb-10">
           <h2 className="text-3xl sm:text-4xl lg:text-5xl font-black tracking-tight text-ink-950 mb-3">
             Experience the Nigerian AI live
           </h2>
           <p className="text-ink-700 text-sm sm:text-base leading-relaxed">
             Haggle in Pidgin, test voice notes, or unfold into native WhatsApp dual-pane view.
           </p>
-        </div>
+        </Reveal>
 
         {/* Compact, Centered Controls Toolbar: Hugs content, hides unconvincing duo on mobile */}
+        <Reveal direction="up" distance={26} delay={100} duration={700}>
         <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2.5 max-w-fit mx-auto mb-6 sm:mb-10 p-1 sm:p-1.5 rounded-2xl bg-zinc-900/90 border border-white/10 shadow-xl backdrop-blur-xl">
           {/* Dialect Switcher */}
           <div className="flex items-center gap-1">
@@ -759,18 +788,22 @@ export const WhatsAppSimulator: React.FC = () => {
             </button>
           </div>
         </div>
+        </Reveal>
 
         {/* Device Stage with Smooth Scripted Transition Animation */}
-        <div className="flex justify-center items-center w-full transition-all duration-700 ease-[cubic-bezier(0.16,1,0.3,1)]">
+        <div className="flex justify-center items-start w-full transition-all duration-700 ease-[cubic-bezier(0.16,1,0.3,1)]">
           
           {deviceMode === 'iphone' ? (
             /* ================= MODE 1: AUTHENTIC UPRIGHT IPHONE 15 PRO (19.5:9 SLENDER ASPECT RATIO) ================= */
-            <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-8 items-center max-w-5xl mx-auto transition-all duration-700">
+            <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-8 items-start max-w-5xl mx-auto transition-all duration-700">
               
-              {/* Upright iPhone 15 Pro Chassis with Real 19.5:9 Proportions */}
+              {/* Upright iPhone 15 Pro Chassis with Real 19.5:9 Proportions (target anchor for ScrollPhoneJourney handoff) */}
               <div className="lg:col-span-7 flex justify-center w-full">
                 {/* Slender Titanium Outer Chassis: Responsive stance that fits comfortably on narrow mobile screens */}
-                <div className="relative w-full max-w-[340px] xs:max-w-[370px] sm:max-w-[420px] h-[670px] xs:h-[720px] sm:h-[785px] p-[3px] sm:p-[3.5px] rounded-[42px] sm:rounded-[52px] bg-gradient-to-b from-[#484a51] via-[#242529] to-[#121316] shadow-[0_30px_90px_-20px_rgba(0,0,0,0.98),0_0_45px_rgba(16,185,129,0.08),inset_0_1px_1px_rgba(255,255,255,0.3)] border border-white/10 flex flex-col mx-auto flex-shrink-0">
+                <div
+                  data-phone-anchor="simulator"
+                  className="relative w-full max-w-[340px] xs:max-w-[370px] sm:max-w-[420px] h-[670px] xs:h-[720px] sm:h-[785px] p-[3px] sm:p-[3.5px] rounded-[42px] sm:rounded-[52px] bg-gradient-to-b from-[#484a51] via-[#242529] to-[#121316] shadow-[0_30px_90px_-20px_rgba(0,0,0,0.98),0_0_45px_rgba(16,185,129,0.08),inset_0_1px_1px_rgba(255,255,255,0.3)] border border-white/10 flex flex-col mx-auto flex-shrink-0 transition-opacity duration-150"
+                >
                   
                   {/* Subtle Earpiece Speaker Slit on Top Titanium Rim */}
                   <div className="absolute top-[8px] left-1/2 -translate-x-1/2 w-14 h-1 bg-zinc-800 rounded-full z-40" />
@@ -1031,47 +1064,49 @@ export const WhatsAppSimulator: React.FC = () => {
 
                               {/* Paystack VAN Card */}
                               {msg.hasVanCard && msg.vanDetails && (
-                                <div className="mt-2 p-2.5 rounded-xl bg-[#182229] border border-emerald-500/25 space-y-1.5 shadow-sm">
-                                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                                    <span className="flex items-center gap-1 font-medium text-white">
-                                      <Building className="w-3 h-3 text-emerald-400" />
-                                      {msg.vanDetails.bank}
+                                <div className="mt-2.5 p-3 rounded-xl bg-[#141E24] border border-white/[0.08] space-y-2">
+                                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="flex items-center gap-1.5 font-semibold text-white truncate min-w-0">
+                                      <Building className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                                      <span className="truncate">{msg.vanDetails.bank}</span>
                                     </span>
-                                    <span className="text-[10px] text-emerald-400 font-mono bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/20">
+                                    <span className="text-[10px] text-emerald-400 font-mono whitespace-nowrap flex-shrink-0">
                                       {msg.vanDetails.expiresIn}
                                     </span>
                                   </div>
 
-                                  <div className="flex items-center justify-between bg-black/50 px-2.5 py-1.5 rounded-lg border border-white/5">
-                                    <span className="font-mono font-bold text-white tracking-wider text-xs">
+                                  <div className="flex items-center justify-between gap-2 bg-black/45 px-3 py-2 rounded-lg border border-white/[0.06]">
+                                    <span className="font-mono font-bold text-white tracking-wider text-xs whitespace-nowrap">
                                       {msg.vanDetails.accountNo}
                                     </span>
                                     <button
-                                      onClick={() => handleCopyAccount(msg.vanDetails!.accountNo)}
-                                      className="text-[10px] text-emerald-400 hover:text-emerald-300 flex items-center gap-1 font-semibold"
+                                      onClick={() => handleCopyAccount(msg.vanDetails!.accountNo.replace(/\s+/g, ''))}
+                                      className="text-[10px] text-emerald-400 hover:text-emerald-300 flex items-center gap-1 font-semibold whitespace-nowrap flex-shrink-0"
                                     >
                                       {copiedAccount ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                                       <span>{copiedAccount ? 'Copied' : 'Copy'}</span>
                                     </button>
                                   </div>
 
-                                  <div className="flex justify-between items-center text-[10px] text-zinc-400">
-                                    <span>Escrow locked amount:</span>
-                                    <span className="font-bold text-emerald-300 text-xs">{msg.vanDetails.amount}</span>
+                                  <div className="flex justify-between items-center gap-2 text-[10px] text-zinc-400">
+                                    <span className="whitespace-nowrap">Locked amount</span>
+                                    <span className="font-bold font-mono text-emerald-300 text-xs whitespace-nowrap">
+                                      {msg.vanDetails.amount}
+                                    </span>
                                   </div>
                                 </div>
                               )}
 
                               {/* Kwik Rider Card */}
                               {msg.hasRiderCard && msg.riderDetails && (
-                                <div className="mt-2 p-2 rounded-xl bg-[#182229] border border-amber-500/30 text-zinc-200">
-                                  <div className="flex items-center justify-between text-[11px] font-bold text-amber-400">
-                                    <span className="flex items-center gap-1">
-                                      <Bike className="w-3.5 h-3.5" />
-                                      {msg.riderDetails.courier}
-                                    </span>
-                                    <span className="text-emerald-400 text-[10px] font-mono">{msg.riderDetails.eta}</span>
-                                  </div>
+                                <div className="mt-2 px-3 py-2 rounded-xl bg-[#141E24] border border-amber-400/25 flex items-center justify-between gap-2">
+                                  <span className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300 whitespace-nowrap">
+                                    <Bike className="w-3.5 h-3.5 flex-shrink-0" />
+                                    <span>{msg.riderDetails.courier}</span>
+                                  </span>
+                                  <span className="text-emerald-400 text-[10px] font-mono font-semibold whitespace-nowrap flex-shrink-0">
+                                    {msg.riderDetails.eta}
+                                  </span>
                                 </div>
                               )}
 
@@ -1137,117 +1172,269 @@ export const WhatsAppSimulator: React.FC = () => {
                 </div>
               </div>
 
-              {/* Exterior Telemetry: Lean & Punchy (5 cols) */}
-              <div className="lg:col-span-5 space-y-4">
-                <div className="rounded-3xl bg-[#0D0F14] border border-white/[0.08] p-6 sm:p-7 space-y-5 shadow-xl">
-                  <div className="flex items-center justify-between pb-3 border-b border-white/[0.06]">
-                    <span className="text-xs font-bold text-white uppercase tracking-wider font-mono">
-                      Telemetry: 1.84s Response
-                    </span>
-                    <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
-                      100% Autopilot
-                    </span>
-                  </div>
+              {/* Exterior Telemetry: Clean Light Theme, Scenario-Reactive & Sticky on Desktop */}
+              {(() => {
+                const telemetryByDialect = {
+                  pidgin: {
+                    latency: '1.84s',
+                    steps: [
+                      {
+                        num: '01',
+                        title: 'Floor Price Enforced',
+                        desc: 'Countered ₦37,000 with ₦38,500 + free brush to protect your margin.',
+                      },
+                      {
+                        num: '02',
+                        title: 'Paystack VAN Escrow',
+                        desc: '30-minute Wema Bank account locked to order. Zero fake alerts.',
+                      },
+                      {
+                        num: '03',
+                        title: 'Automated Kwik Dispatch',
+                        desc: 'Rider summoned automatically on bank webhook with pickup PIN.',
+                      },
+                    ],
+                  },
+                  lagos: {
+                    latency: '1.42s',
+                    steps: [
+                      {
+                        num: '01',
+                        title: 'Voice Note Transcribed',
+                        desc: 'Extracted 2× 30" bone straight bundles & Ikeja GRA address from audio.',
+                      },
+                      {
+                        num: '02',
+                        title: 'Titan Trust VAN Locked',
+                        desc: 'One-time ₦360,000 virtual account generated before dispatch.',
+                      },
+                      {
+                        num: '03',
+                        title: 'Same-Day Ikeja Rider',
+                        desc: 'Kwik bike placed on standby for instant handoff upon NIBSS credit.',
+                      },
+                    ],
+                  },
+                  formal: {
+                    latency: '0.96s',
+                    steps: [
+                      {
+                        num: '01',
+                        title: 'Wholesale Tier Quoted',
+                        desc: 'Applied 50-unit cotton polo rate (₦7,500/unit) instantly.',
+                      },
+                      {
+                        num: '02',
+                        title: 'Corporate Escrow Issued',
+                        desc: 'Generated dedicated ₦375,000 Wema Bank settlement account.',
+                      },
+                      {
+                        num: '03',
+                        title: 'Victoria Island Dispatch',
+                        desc: 'Booked Kwik #KW-902 (18m ETA) with live SMS tracking.',
+                      },
+                    ],
+                  },
+                }[selectedDialect];
 
-                  <div className="space-y-4 text-xs">
-                    {/* Step 1 */}
-                    <div className="flex items-start gap-3">
-                      <div className="w-6 h-6 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0 text-xs">
-                        1
-                      </div>
-                      <div>
-                        <div className="font-bold text-white text-sm">Floor Price Enforced</div>
-                        <div className="text-zinc-400 mt-0.5 leading-relaxed">
-                          Buyer offered ₦37,000. Biblio countered at ₦38,500 with a free shoe brush without losing margin.
+                return (
+                  <div className="lg:col-span-5 lg:sticky lg:top-28 lg:self-start space-y-3.5">
+                    <Reveal direction="right" distance={24} delay={120} duration={560}>
+                      <div className="rounded-3xl bg-white border border-ink-950/10 p-6 sm:p-7 shadow-elev-1">
+                        {/* Header Row */}
+                        <div className="flex items-center justify-between pb-4 mb-5 border-b border-ink-950/8">
+                          <span className="text-xs font-bold text-ink-950 uppercase tracking-[0.12em] font-mono">
+                            Telemetry • {telemetryByDialect.latency}
+                          </span>
+                          <span className="flex items-center gap-1.5 text-[11px] font-mono font-semibold text-settled-600">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                aiPaused ? 'bg-amber-500' : 'bg-settled-600 animate-pulse'
+                              }`}
+                            />
+                            {aiPaused ? 'Paused' : 'Autopilot Live'}
+                          </span>
+                        </div>
+
+                        {/* Clean Hairline-Divided Telemetry Steps */}
+                        <div className="divide-y divide-ink-950/[0.07]">
+                          {telemetryByDialect.steps.map((step) => (
+                            <div key={step.num} className="py-3.5 first:pt-0 last:pb-0 flex items-start gap-3.5">
+                              <span className="font-mono text-xs font-bold text-ember-600 pt-0.5 flex-shrink-0">
+                                {step.num}
+                              </span>
+                              <div>
+                                <div className="font-bold text-ink-950 text-sm leading-snug">
+                                  {step.title}
+                                </div>
+                                <div className="text-xs text-ink-700 mt-0.5 leading-relaxed">
+                                  {step.desc}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Desktop-Only 3D Dual-Screen Switch Button (hidden on mobile where Foldable isn't supported) */}
+                        <div className="hidden md:block pt-5 mt-5 border-t border-ink-950/8">
+                          <button
+                            type="button"
+                            onClick={() => setDeviceMode('foldable')}
+                            className="w-full py-2.5 px-4 rounded-xl bg-ink-950 hover:bg-ember-500 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-all duration-200 group active:scale-[0.98]"
+                          >
+                            <BookOpen className="w-3.5 h-3.5" />
+                            <span>Unfold 3D Dual-Screen</span>
+                            <span className="group-hover:translate-x-0.5 transition-transform">→</span>
+                          </button>
                         </div>
                       </div>
-                    </div>
+                    </Reveal>
 
-                    {/* Step 2 */}
-                    <div className="flex items-start gap-3">
-                      <div className="w-6 h-6 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0 text-xs">
-                        2
-                      </div>
-                      <div>
-                        <div className="font-bold text-white text-sm">Dynamic Paystack VAN Escrow</div>
-                        <div className="text-zinc-400 mt-0.5 leading-relaxed">
-                          Generates unique 30-minute Wema Bank account locked to order. Zero exposure to fake transfer alerts.
+                    {/* Interactive Human Veto Control Bar */}
+                    <Reveal direction="right" distance={20} delay={180} duration={540}>
+                      <div className="rounded-2xl bg-white border border-ink-950/10 px-4 py-3.5 flex items-center justify-between gap-3 text-xs shadow-elev-1">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <ShieldCheck
+                            className={`w-4 h-4 flex-shrink-0 ${
+                              aiPaused ? 'text-amber-600' : 'text-settled-600'
+                            }`}
+                          />
+                          <span className="text-ink-700 truncate">
+                            Human veto:{' '}
+                            <code className="font-mono font-bold text-ink-950">
+                              {aiPaused ? '/resume' : '/pause'}
+                            </code>
+                          </span>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => setAiPaused((prev) => !prev)}
+                          className={`px-3 py-1 rounded-lg font-mono text-[11px] font-bold transition-colors flex-shrink-0 ${
+                            aiPaused
+                              ? 'bg-ember-50 text-ember-600 hover:bg-ember-500 hover:text-white'
+                              : 'bg-paper-100 text-ink-950 hover:bg-ink-950 hover:text-white'
+                          }`}
+                        >
+                          {aiPaused ? 'Resume AI' : 'Pause AI'}
+                        </button>
                       </div>
-                    </div>
-
-                    {/* Step 3 */}
-                    <div className="flex items-start gap-3">
-                      <div className="w-6 h-6 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold flex items-center justify-center flex-shrink-0 text-xs">
-                        3
-                      </div>
-                      <div>
-                        <div className="font-bold text-white text-sm">Automated Courier Dispatch</div>
-                        <div className="text-zinc-400 mt-0.5 leading-relaxed">
-                          On payment webhook, Kwik Bike is summoned automatically. Rider pickup code texted to both parties.
-                        </div>
-                      </div>
-                    </div>
+                    </Reveal>
                   </div>
-
-                  {/* Open Canvas Teaser */}
-                  <div className="pt-2 border-t border-white/[0.06]">
-                    <button
-                      onClick={() => setDeviceMode('foldable')}
-                      className="w-full py-2.5 px-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-emerald-400 text-xs font-semibold flex items-center justify-center gap-2 transition-all group"
-                    >
-                      <BookOpen className="w-3.5 h-3.5" />
-                      <span>Unfold into WhatsApp Dual-Screen</span>
-                      <span className="text-zinc-400 group-hover:translate-x-0.5 transition-transform">→</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Human Veto Guarantee Card */}
-                <div className="rounded-2xl bg-[#0D0F14] border border-white/[0.08] p-4 flex items-center justify-between text-xs shadow-md">
-                  <div className="flex items-center gap-2.5">
-                    <ShieldCheck className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-                    <span className="text-zinc-300">
-                      Human Veto Always Active: type <code className="text-emerald-400 font-mono">/pause</code>
-                    </span>
-                  </div>
-                  <span className="text-[10px] text-zinc-500 font-mono">100% Control</span>
-                </div>
-              </div>
+                );
+              })()}
 
             </div>
           ) : (
-            /* ================= MODE 2: AUTHENTIC NATIVE WHATSAPP ON A FOLDABLE (TWO-COLUMN SPLIT PANE) ================= */
-            <div className="w-full max-w-5xl mx-auto transition-all duration-700 overflow-hidden">
-              
-              {/* Dual-Screen Foldable Hardware Chassis */}
-              <div className="relative rounded-[32px] sm:rounded-[48px] p-2 sm:p-4 bg-gradient-to-b from-[#2E3138] via-[#1B1C20] to-[#0C0D10] border border-white/15 shadow-[0_30px_90px_-20px_rgba(0,0,0,0.98),0_0_60px_rgba(16,185,129,0.12)] overflow-hidden">
-                
-                {/* Foldable Dual Screen Screenport */}
-                <div className="flex flex-col md:flex-row bg-[#0B141A] rounded-[26px] sm:rounded-[34px] overflow-hidden border border-white/10 shadow-inner h-[660px] md:h-[620px]">
-                  
-                  {/* ====== LEFT SCREEN (38% WIDTH): WHATSAPP CHATS LIST OR LINKED DEVICES ====== */}
-                  <div className="w-full md:w-[38%] flex flex-col h-[260px] md:h-full bg-[#111B21] border-b md:border-b-0 md:border-r border-white/10 flex-shrink-0">
-                    {foldableLeftView === 'linked_devices' ? (
-                      renderLinkedDevicesScreen(() => setFoldableLeftView('chats'))
-                    ) : (
-                      renderChatsList((id) => {
-                        if (id === 'pidgin' || id === 'lagos' || id === 'formal') {
-                          handleDialectChange(id);
-                        }
-                      })
-                    )}
-                  </div>
+            /* ================= MODE 2: TRUE 3D BI-FOLD WHATSAPP DUO HARDWARE ================= */
+            <div
+              className="w-full max-w-5xl mx-auto transition-all duration-700 py-4 px-2 sm:px-6 overflow-visible"
+              style={{ perspective: '1900px' }}
+              onMouseMove={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const px = (e.clientX - rect.left) / rect.width - 0.5;
+                const py = (e.clientY - rect.top) / rect.height - 0.5;
+                setDuoTilt({
+                  rx: Math.max(1, Math.min(13, 7 - py * 10)),
+                  ry: Math.max(-13, Math.min(13, -3 + px * 14)),
+                });
+              }}
+              onMouseLeave={() => setDuoTilt({ rx: 7, ry: -5 })}
+            >
+              <div
+                className="relative transition-transform duration-500 ease-[cubic-bezier(0.16,1,0.3,1)]"
+                style={{
+                  transformStyle: 'preserve-3d',
+                  transform: `rotateX(${duoTilt.rx}deg) rotateY(${duoTilt.ry}deg)`,
+                }}
+              >
+                {/* Floating ambient desk shadow beneath the 3D open-book foldable */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -bottom-10 left-[6%] right-[6%] h-14 rounded-full bg-ink-950/35 blur-3xl"
+                  style={{ transform: 'translateZ(-42px)' }}
+                />
 
-                  {/* ====== CENTRAL MECHANICAL HINGE (Hardware Spine) ====== */}
-                  <div className="hidden md:flex flex-col items-center justify-between w-3 bg-gradient-to-r from-black/90 via-zinc-800/80 to-black/90 border-x border-white/[0.08] relative shadow-2xl py-6 select-none flex-shrink-0">
-                    <div className="w-1.5 h-4 bg-zinc-700 rounded-full" />
-                    <div className="w-1 h-24 bg-zinc-600/40 rounded-full" />
-                    <div className="w-1.5 h-4 bg-zinc-700 rounded-full" />
-                  </div>
+                {/* Extruded 3D Metallic Titanium Chassis Thickness */}
+                <div
+                  aria-hidden="true"
+                  className="hidden md:block pointer-events-none absolute inset-0 rounded-[44px]"
+                  style={{
+                    background:
+                      'linear-gradient(135deg, #b8beca 0%, #525866 30%, #1c1e24 65%, #8b92a1 100%)',
+                    transform: 'translate3d(0px, 11px, -14px)',
+                    boxShadow: '0 32px 72px rgba(15, 17, 21, 0.45)',
+                  }}
+                />
+                <div
+                  aria-hidden="true"
+                  className="hidden md:block pointer-events-none absolute inset-0 rounded-[44px]"
+                  style={{
+                    background: 'linear-gradient(180deg, #7f8694 0%, #2a2d36 55%, #111317 100%)',
+                    transform: 'translate3d(0px, 6px, -7px)',
+                  }}
+                />
 
-                  {/* ====== RIGHT SCREEN (62% WIDTH): ACTIVE WHATSAPP CHAT & AGENT ESCROW PANEL ====== */}
-                  <div className="flex-1 flex flex-col h-full bg-[#0B141A] relative">
+                {/* Dual-Screen 3D Foldable Hardware Frame */}
+                <div
+                  className="relative rounded-[32px] sm:rounded-[44px] p-2 sm:p-3.5 bg-gradient-to-b from-[#464a54] via-[#202228] to-[#0D0E12] border border-white/20 shadow-[0_30px_90px_-20px_rgba(0,0,0,0.85),inset_0_1px_1px_rgba(255,255,255,0.4)]"
+                  style={{ transformStyle: 'preserve-3d' }}
+                >
+                  {/* Open-Book Bi-Fold Display Stage */}
+                  <div
+                    className="flex flex-col md:flex-row rounded-[24px] sm:rounded-[30px] h-[660px] md:h-[620px] relative overflow-hidden bg-black"
+                  >
+                    {/* ====== LEFT WING (38% WIDTH): ANGLED SLIGHTLY INWARD LIKE A REAL OPEN BOOK ====== */}
+                    <div
+                      className="w-full md:w-[38%] flex flex-col h-[260px] md:h-full bg-[#111B21] overflow-hidden border-b md:border-b-0 border-white/10 flex-shrink-0 relative shadow-[inset_-14px_0_24px_rgba(0,0,0,0.45)]"
+                    >
+                      {/* Subtle specular glass reflection across left display */}
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 z-30"
+                        style={{
+                          background:
+                            'linear-gradient(115deg, rgba(255,255,255,0.08) 0%, rgba(255,255,255,0.01) 35%, transparent 60%, rgba(0,0,0,0.28) 100%)',
+                        }}
+                      />
+                      {foldableLeftView === 'linked_devices' ? (
+                        renderLinkedDevicesScreen(() => setFoldableLeftView('chats'))
+                      ) : (
+                        renderChatsList((id) => {
+                          if (id === 'pidgin' || id === 'lagos' || id === 'formal') {
+                            handleDialectChange(id);
+                          }
+                        })
+                      )}
+                    </div>
+
+                    {/* ====== SCULPTED 3D ANODIZED TITANIUM MECHANICAL HINGE SPINE ====== */}
+                    <div
+                      className="hidden md:flex flex-col items-center justify-between w-5 relative py-7 select-none flex-shrink-0 z-20"
+                      style={{
+                        background:
+                          'linear-gradient(90deg, #090A0D 0%, #3a3e47 22%, #6c7280 48%, #262930 76%, #090A0D 100%)',
+                        boxShadow:
+                          'inset 0 2px 6px rgba(255,255,255,0.2), 0 0 22px rgba(0,0,0,0.7)',
+                      }}
+                    >
+                      <div className="w-2.5 h-6 rounded-full bg-gradient-to-b from-zinc-400 via-zinc-700 to-zinc-900 border border-white/15 shadow-inner" />
+                      <div className="w-1.5 h-32 rounded-full bg-gradient-to-b from-zinc-500/40 via-white/25 to-zinc-700/40" />
+                      <div className="w-2.5 h-6 rounded-full bg-gradient-to-b from-zinc-400 via-zinc-700 to-zinc-900 border border-white/15 shadow-inner" />
+                    </div>
+
+                    {/* ====== RIGHT WING (62% WIDTH): ANGLED GENTLY INWARD WITH REALISTIC FOLD CREASE ====== */}
+                    <div
+                      className="flex-1 flex flex-col h-full bg-[#0B141A] overflow-hidden relative shadow-[inset_16px_0_28px_rgba(0,0,0,0.52)]"
+                    >
+                      {/* Subtle fold shadow & ambient glass sheen on right display */}
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 z-30"
+                        style={{
+                          background:
+                            'linear-gradient(90deg, rgba(0,0,0,0.32) 0%, transparent 10%, rgba(255,255,255,0.04) 48%, rgba(255,255,255,0.09) 100%)',
+                        }}
+                      />
                     
                     {/* Right Screen Chat Top Bar */}
                     <div className="bg-[#202C33] px-4 py-2.5 flex items-center justify-between border-b border-white/[0.06] flex-shrink-0">
@@ -1398,43 +1585,47 @@ export const WhatsAppSimulator: React.FC = () => {
 
                             {/* Paystack VAN Escrow Card */}
                             {msg.hasVanCard && msg.vanDetails && (
-                              <div className="mt-2 p-2.5 rounded-xl bg-[#182229] border border-emerald-500/25 space-y-1.5 shadow-sm">
-                                <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                                  <span className="flex items-center gap-1 font-medium text-white">
-                                    <Building className="w-3 h-3 text-emerald-400" />
-                                    {msg.vanDetails.bank}
+                              <div className="mt-2.5 p-3 rounded-xl bg-[#141E24] border border-white/[0.08] space-y-2">
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="flex items-center gap-1.5 font-semibold text-white truncate min-w-0">
+                                    <Building className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                                    <span className="truncate">{msg.vanDetails.bank}</span>
                                   </span>
-                                  <span className="text-[10px] text-emerald-400 font-mono bg-emerald-500/10 px-1.5 py-0.2 rounded border border-emerald-500/20">
+                                  <span className="text-[10px] text-emerald-400 font-mono whitespace-nowrap flex-shrink-0">
                                     {msg.vanDetails.expiresIn}
                                   </span>
                                 </div>
-                                <div className="flex items-center justify-between bg-black/50 px-2.5 py-1.5 rounded-lg border border-white/5 font-mono text-xs">
-                                  <span className="text-white font-bold tracking-wider">{msg.vanDetails.accountNo}</span>
+                                <div className="flex items-center justify-between gap-2 bg-black/45 px-3 py-2 rounded-lg border border-white/[0.06] font-mono text-xs">
+                                  <span className="text-white font-bold tracking-wider whitespace-nowrap">
+                                    {msg.vanDetails.accountNo}
+                                  </span>
                                   <button
-                                    onClick={() => handleCopyAccount(msg.vanDetails!.accountNo)}
-                                    className="text-emerald-400 hover:text-emerald-300 text-[10px] font-semibold flex items-center gap-1"
+                                    onClick={() => handleCopyAccount(msg.vanDetails!.accountNo.replace(/\s+/g, ''))}
+                                    className="text-emerald-400 hover:text-emerald-300 text-[10px] font-semibold flex items-center gap-1 whitespace-nowrap flex-shrink-0"
                                   >
                                     {copiedAccount ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                                     <span>{copiedAccount ? 'Copied' : 'Copy'}</span>
                                   </button>
                                 </div>
-                                <div className="flex justify-between items-center text-[10px] text-zinc-400">
-                                  <span>Escrow locked amount:</span>
-                                  <span className="font-bold text-emerald-300 text-xs">{msg.vanDetails.amount}</span>
+                                <div className="flex justify-between items-center gap-2 text-[10px] text-zinc-400">
+                                  <span className="whitespace-nowrap">Locked amount</span>
+                                  <span className="font-bold font-mono text-emerald-300 text-xs whitespace-nowrap">
+                                    {msg.vanDetails.amount}
+                                  </span>
                                 </div>
                               </div>
                             )}
 
                             {/* Kwik Rider Card */}
                             {msg.hasRiderCard && msg.riderDetails && (
-                              <div className="mt-2 p-2 rounded-xl bg-[#182229] border border-amber-500/30 text-zinc-200">
-                                <div className="flex items-center justify-between text-[11px] font-bold text-amber-400">
-                                  <span className="flex items-center gap-1">
-                                    <Bike className="w-3.5 h-3.5" />
-                                    {msg.riderDetails.courier}
-                                  </span>
-                                  <span className="text-emerald-400 text-[10px] font-mono">{msg.riderDetails.eta}</span>
-                                </div>
+                              <div className="mt-2 px-3 py-2 rounded-xl bg-[#141E24] border border-amber-400/25 flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300 whitespace-nowrap">
+                                  <Bike className="w-3.5 h-3.5 flex-shrink-0" />
+                                  <span>{msg.riderDetails.courier}</span>
+                                </span>
+                                <span className="text-emerald-400 text-[10px] font-mono font-semibold whitespace-nowrap flex-shrink-0">
+                                  {msg.riderDetails.eta}
+                                </span>
                               </div>
                             )}
 
@@ -1525,6 +1716,7 @@ export const WhatsAppSimulator: React.FC = () => {
                   </div>
 
                 </div>
+              </div>
               </div>
 
             </div>

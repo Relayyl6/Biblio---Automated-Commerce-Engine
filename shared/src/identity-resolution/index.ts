@@ -22,16 +22,16 @@ export interface CustomerProfile {
 }
 
 export class IdentityResolutionEngine {
-  
-  private twilioClient: twilio.Twilio;
-  private verifyServiceSid = process.env.TWILIO_VERIFY_SERVICE_SID || 'VA_DUMMY_SID';
-  private pepper = process.env.IDENTITY_PEPPER || process.env.JWT_SECRET || 'biblio-identity-pepper-secret-v7';
+  private twilioClient: twilio.Twilio | null = null;
+  private verifyServiceSid = process.env.TWILIO_VERIFY_SERVICE_SID?.trim() || "";
+  private pepper = process.env.IDENTITY_PEPPER || process.env.JWT_SECRET || "";
 
   constructor() {
-    this.twilioClient = twilio(
-      process.env.TWILIO_ACCOUNT_SID || 'AC_DUMMY',
-      process.env.TWILIO_AUTH_TOKEN || 'DUMMY_TOKEN'
-    );
+    const sid = process.env.TWILIO_ACCOUNT_SID?.trim();
+    const token = process.env.TWILIO_AUTH_TOKEN?.trim();
+    if (sid && token) {
+      this.twilioClient = twilio(sid, token);
+    }
   }
 
   /**
@@ -69,9 +69,9 @@ export class IdentityResolutionEngine {
   public async sendOTP(phoneNumber: string): Promise<boolean> {
     try {
       const normalized = this.normalizePhoneNumber(phoneNumber);
-      if (this.verifyServiceSid === 'VA_DUMMY_SID') {
-        logger.log(`[TwilioStub] Sending mock OTP to ${normalized}`);
-        return true;
+      if (!this.twilioClient || !this.verifyServiceSid) {
+        logger.error("[IdentityEngine] Twilio Verify not configured — refusing mock OTP send", { normalized });
+        return false;
       }
 
       await this.twilioClient.verify.v2.services(this.verifyServiceSid)
@@ -89,15 +89,15 @@ export class IdentityResolutionEngine {
   public async verifyOTP(phoneNumber: string, code: string, merchantId: string, knownName?: string): Promise<string | null> {
     try {
       const normalized = this.normalizePhoneNumber(phoneNumber);
-      if (this.verifyServiceSid === 'VA_DUMMY_SID' && code !== '123456') {
+      if (!this.twilioClient || !this.verifyServiceSid) {
+        logger.error('[IdentityEngine] Twilio Verify not configured — refusing unverified OTP');
         return null;
-      } else if (this.verifyServiceSid !== 'VA_DUMMY_SID') {
-        const verification = await this.twilioClient.verify.v2.services(this.verifyServiceSid)
-          .verificationChecks.create({ to: normalized, code });
-        
-        if (verification.status !== 'approved') {
-          return null;
-        }
+      }
+      const verification = await this.twilioClient.verify.v2.services(this.verifyServiceSid)
+        .verificationChecks.create({ to: normalized, code });
+
+      if (verification.status !== 'approved') {
+        return null;
       }
 
       return this.resolveBuyerIdentity(normalized, merchantId, knownName);

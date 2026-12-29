@@ -1,10 +1,13 @@
 import React, { useMemo, useState, useEffect } from 'react';
-import * as Notifications from 'expo-notifications';
+import { getSafeNotifications } from '../src/utils/safeNotifications';
+import { useQueryClient } from '@tanstack/react-query';
 import { useMerchantConfig, useUpdateMerchantConfig } from '../src/api/client';
+import { useAuthStore } from '../src/store/authStore';
+import { logPushNotificationToHistory } from '../src/utils/notificationLogger';
 
-// Configure foreground notification behavior
+// Configure foreground notification behavior safely
 try {
-  Notifications.setNotificationHandler({
+  getSafeNotifications().setNotificationHandler?.({
     handleNotification: async () => ({
       shouldShowAlert: true,
       shouldPlaySound: true,
@@ -14,9 +17,9 @@ try {
     }),
   });
 } catch (e) {
-  // Graceful fallback for non-native web previews
+  // Graceful fallback for non-native web or Expo Go previews
 }
-import { View, Text, ScrollView, Switch, Pressable, Modal } from 'react-native';
+import { View, Text, ScrollView, Switch, Pressable, Modal, Linking } from 'react-native';
 import { useColorScheme } from 'nativewind';
 import { useRouter } from 'expo-router';
 import { useAlert } from '../src/store/alertStore';
@@ -51,9 +54,10 @@ function useNotificationPermission(): 'granted' | 'denied' | 'undetermined' {
     let isMounted = true;
     (async () => {
       try {
-        const { status } = await Notifications.getPermissionsAsync();
+        const res = await getSafeNotifications().getPermissionsAsync?.();
+        const status = res?.status;
         if (isMounted) {
-          setPermission(status === 'granted' ? 'granted' : status === 'denied' ? 'denied' : 'undetermined');
+          setPermission(!status || status === 'granted' ? 'granted' : status === 'denied' ? 'denied' : 'undetermined');
         }
       } catch (e) {
         if (isMounted) setPermission('granted');
@@ -282,6 +286,8 @@ export default function NotificationsScreen() {
   const permission = useNotificationPermission();
   const alert = useAlert();
   const router = useRouter();
+  const queryClient = useQueryClient();
+  const merchantId = useAuthStore((state) => state.merchantId);
 
   const [allEnabled, setAllEnabled] = useState(true);
   const [pushEnabled, setPushEnabled] = useState(true);
@@ -356,15 +362,26 @@ export default function NotificationsScreen() {
   const { data: merchantData } = useMerchantConfig();
   const updateConfigMutation = useUpdateMerchantConfig();
 
-  // Load existing notification preferences from merchant settings if present
+  // Load ALL persisted notification preferences from merchant settings
   useEffect(() => {
     if (merchantData?.notification_preferences) {
       const p = merchantData.notification_preferences;
+      if (typeof p.allEnabled === 'boolean') setAllEnabled(p.allEnabled);
       if (typeof p.pushEnabled === 'boolean') setPushEnabled(p.pushEnabled);
       if (typeof p.whatsappEnabled === 'boolean') setWhatsappEnabled(p.whatsappEnabled);
       if (p.emailFrequency) setEmailFrequency(p.emailFrequency);
+      if (typeof p.quietHoursEnabled === 'boolean') setQuietHoursEnabled(p.quietHoursEnabled);
+      if (typeof p.quietStart === 'string') setQuietStart(p.quietStart);
+      if (typeof p.quietEnd === 'string') setQuietEnd(p.quietEnd);
       if (typeof p.notifyOrders === 'boolean') setNotifyOrders(p.notifyOrders);
       if (typeof p.notifyPaymentFailures === 'boolean') setNotifyPaymentFailures(p.notifyPaymentFailures);
+      if (typeof p.notifyApprovals === 'boolean') setNotifyApprovals(p.notifyApprovals);
+      if (typeof p.notifyLowConfidence === 'boolean') setNotifyLowConfidence(p.notifyLowConfidence);
+      if (typeof p.notifyRestocks === 'boolean') setNotifyRestocks(p.notifyRestocks);
+      if (typeof p.notifyRestockConfirmed === 'boolean') setNotifyRestockConfirmed(p.notifyRestockConfirmed);
+      if (typeof p.notifyNewDevice === 'boolean') setNotifyNewDevice(p.notifyNewDevice);
+      if (typeof p.notifyPasswordChange === 'boolean') setNotifyPasswordChange(p.notifyPasswordChange);
+      if (typeof p.notifyMarketing === 'boolean') setNotifyMarketing(p.notifyMarketing);
     }
   }, [merchantData]);
 
@@ -372,48 +389,90 @@ export default function NotificationsScreen() {
   const syncSettings = (updatedPrefs: Record<string, any>) => {
     updateConfigMutation.mutate({
       notification_preferences: {
+        allEnabled,
         pushEnabled,
         whatsappEnabled,
         emailFrequency,
+        quietHoursEnabled,
+        quietStart,
+        quietEnd,
         notifyOrders,
         notifyPaymentFailures,
         notifyApprovals,
         notifyLowConfidence,
+        notifyRestocks,
+        notifyRestockConfirmed,
+        notifyNewDevice,
+        notifyPasswordChange,
+        notifyMarketing,
         ...updatedPrefs,
       },
     });
   };
 
   async function handleTestNotification() {
+    const title = 'Biblio • Payment Confirmed ₦45,000';
+    const body = '2x Ankara Wisa Fabric ordered via WhatsApp. Escrow alert recorded.';
+    const orderIdRef = 'ord_' + Date.now();
     try {
-      const { status } = await Notifications.requestPermissionsAsync();
-      if (status !== 'granted') {
-        alert.info('Notification Access', 'Please allow notifications in your device settings to receive real-time alerts.');
-        return;
+      const Notifications = getSafeNotifications();
+      if (Notifications.requestPermissionsAsync) {
+        const { status } = await Notifications.requestPermissionsAsync();
+        if (status !== 'granted') {
+          alert.info('Notification Access', 'Please allow notifications in your device settings to receive real-time alerts.');
+          return;
+        }
       }
 
-      await Notifications.scheduleNotificationAsync({
+      const identifier = await Notifications.scheduleNotificationAsync?.({
         content: {
-          title: 'Biblio ACE • Payment Verified! ₦45,000',
-          body: '2x Ankara Wisa Fabric ordered via WhatsApp. Funds locked in Providus VAN escrow.',
-          data: { type: 'order_verified', orderId: 'ord_' + Date.now() },
+          title,
+          body,
+          data: { type: 'order_verified', orderId: orderIdRef },
           sound: true,
         },
         trigger: null, // deliver immediately
       });
 
-      alert.success('Push Notification Dispatched', 'Check your device notification tray to inspect the live Biblio autonomous notification.');
+      const saved = await logPushNotificationToHistory(merchantId, {
+        requestId: identifier || orderIdRef,
+        title,
+        body,
+        channel: 'push',
+        eventType: 'order_verified',
+        data: { type: 'order_verified', orderId: orderIdRef },
+        queryClient,
+      });
+
+      if (saved) {
+        alert.success('Push Notification Dispatched', 'Check your notification tray — this alert is now saved in your Alert History.');
+      } else {
+        alert.warning('Sent on Device Only', 'Push appeared on your phone, but we could not save it to Alert History right now. Check your connection and try again.');
+      }
     } catch (err: any) {
-      alert.info('Test Push Notification', '₦45,000 payment verified for 2x Ankara Wisa Fabric via Providus VAN.');
+      const saved = await logPushNotificationToHistory(merchantId, {
+        requestId: orderIdRef,
+        title,
+        body,
+        channel: 'push',
+        eventType: 'order_verified',
+        data: { type: 'order_verified', orderId: orderIdRef },
+        queryClient,
+      });
+      if (saved) {
+        alert.info('Saved to Alert History', 'Local push preview was unavailable, so the test alert was recorded in your Alert History.');
+      } else {
+        alert.error('Test Notification Failed', err?.message || 'Could not deliver or log the test alert right now.');
+      }
     }
   }
 
   async function handleClearBadge() {
     try {
-      await Notifications.setBadgeCountAsync(0);
+      await getSafeNotifications().setBadgeCountAsync?.(0);
       alert.success('Badge Cleared', 'Your app icon unread badge count has been reset to zero.');
-    } catch (e) {
-      alert.success('Badge Cleared', 'Your app icon unread badge count has been reset.');
+    } catch (e: any) {
+      alert.error('Could Not Clear Badge', e?.message || 'Badge count reset is not supported on this device.');
     }
   }
 
@@ -435,7 +494,7 @@ export default function NotificationsScreen() {
               <Text style={{ color: c.textSecondary }} className="text-xs leading-relaxed mb-2">
                 Turn them on in your device settings to receive alerts from Biblo.
               </Text>
-              <Pressable onPress={() => alert.info('Device Settings', 'Open your phone Settings > Biblo to enable push notification permissions.')}>
+              <Pressable onPress={() => Linking.openSettings().catch(() => alert.info('Device Settings', 'Open your phone Settings > Biblo to enable push notification permissions.'))}>
                 <Text style={{ color: '#F59E0B' }} className="text-xs font-bold">
                   Open Settings
                 </Text>
@@ -464,7 +523,7 @@ export default function NotificationsScreen() {
           </View>
           <Switch
             value={allEnabled}
-            onValueChange={setAllEnabled}
+            onValueChange={(v) => { setAllEnabled(v); syncSettings({ allEnabled: v }); }}
             trackColor={{ false: c.surfaceAlt, true: c.accentSoft }}
             thumbColor={allEnabled ? c.accent : c.textTertiary}
           />
@@ -477,7 +536,7 @@ export default function NotificationsScreen() {
             title="Push Notifications"
             subtitle="Receive alerts directly on your device."
             value={pushEnabled}
-            onValueChange={setPushEnabled}
+            onValueChange={(v) => { setPushEnabled(v); syncSettings({ pushEnabled: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -487,7 +546,7 @@ export default function NotificationsScreen() {
             title="WhatsApp Alerts"
             subtitle="Get urgent alerts on WhatsApp, same place your customers message you."
             value={whatsappEnabled}
-            onValueChange={setWhatsappEnabled}
+            onValueChange={(v) => { setWhatsappEnabled(v); syncSettings({ whatsappEnabled: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -504,7 +563,7 @@ export default function NotificationsScreen() {
                 </Text>
               </View>
             </View>
-            <SegmentedControl value={emailFrequency} onChange={setEmailFrequency} disabled={disabled} c={c} />
+            <SegmentedControl value={emailFrequency} onChange={(v) => { setEmailFrequency(v); syncSettings({ emailFrequency: v }); }} disabled={disabled} c={c} />
           </View>
 
           <Pressable
@@ -525,7 +584,7 @@ export default function NotificationsScreen() {
             title="Do Not Disturb"
             subtitle="Pause non-urgent alerts during these hours. Order and security alerts still come through."
             value={quietHoursEnabled}
-            onValueChange={setQuietHoursEnabled}
+            onValueChange={(v) => { setQuietHoursEnabled(v); syncSettings({ quietHoursEnabled: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -553,7 +612,7 @@ export default function NotificationsScreen() {
             title="New Orders"
             subtitle="Alert when a customer successfully pays."
             value={notifyOrders}
-            onValueChange={setNotifyOrders}
+            onValueChange={(v) => { setNotifyOrders(v); syncSettings({ notifyOrders: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -563,7 +622,7 @@ export default function NotificationsScreen() {
             title="Payment Failures"
             subtitle="Alert when a customer's payment doesn't go through."
             value={notifyPaymentFailures}
-            onValueChange={setNotifyPaymentFailures}
+            onValueChange={(v) => { setNotifyPaymentFailures(v); syncSettings({ notifyPaymentFailures: v }); }}
             disabled={disabled}
             last
             c={c}
@@ -578,7 +637,7 @@ export default function NotificationsScreen() {
             title="Inbox Approvals"
             subtitle="Alert when the AI drafts a response needing your review."
             value={notifyApprovals}
-            onValueChange={setNotifyApprovals}
+            onValueChange={(v) => { setNotifyApprovals(v); syncSettings({ notifyApprovals: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -587,7 +646,7 @@ export default function NotificationsScreen() {
             title="Low-Confidence Flags"
             subtitle="Alert when the AI isn't sure how to respond and needs you."
             value={notifyLowConfidence}
-            onValueChange={setNotifyLowConfidence}
+            onValueChange={(v) => { setNotifyLowConfidence(v); syncSettings({ notifyLowConfidence: v }); }}
             disabled={disabled}
             last
             c={c}
@@ -601,7 +660,7 @@ export default function NotificationsScreen() {
             title="Low Stock Warnings"
             subtitle="Alert when an item is nearing depletion."
             value={notifyRestocks}
-            onValueChange={setNotifyRestocks}
+            onValueChange={(v) => { setNotifyRestocks(v); syncSettings({ notifyRestocks: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -610,7 +669,7 @@ export default function NotificationsScreen() {
             title="Restock Confirmations"
             subtitle="Alert once a supplier restock has been logged."
             value={notifyRestockConfirmed}
-            onValueChange={setNotifyRestockConfirmed}
+            onValueChange={(v) => { setNotifyRestockConfirmed(v); syncSettings({ notifyRestockConfirmed: v }); }}
             disabled={disabled}
             last
             c={c}
@@ -624,7 +683,7 @@ export default function NotificationsScreen() {
             title="New Device Login"
             subtitle="Alert when your account is signed in from a new device."
             value={notifyNewDevice}
-            onValueChange={setNotifyNewDevice}
+            onValueChange={(v) => { setNotifyNewDevice(v); syncSettings({ notifyNewDevice: v }); }}
             disabled={disabled}
             c={c}
           />
@@ -633,7 +692,7 @@ export default function NotificationsScreen() {
             title="Password Changes"
             subtitle="Alert whenever your password is changed."
             value={notifyPasswordChange}
-            onValueChange={setNotifyPasswordChange}
+            onValueChange={(v) => { setNotifyPasswordChange(v); syncSettings({ notifyPasswordChange: v }); }}
             disabled={disabled}
             last
             c={c}
@@ -647,7 +706,7 @@ export default function NotificationsScreen() {
             title="Marketing & Updates"
             subtitle="News about Biblo updates."
             value={notifyMarketing}
-            onValueChange={setNotifyMarketing}
+            onValueChange={(v) => { setNotifyMarketing(v); syncSettings({ notifyMarketing: v }); }}
             disabled={disabled}
             last
             c={c}

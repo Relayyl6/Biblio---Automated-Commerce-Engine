@@ -19,7 +19,7 @@
 import Fastify from "fastify";
 import rawBody from "fastify-raw-body";
 import crypto from "node:crypto";
-import { Queue, Worker } from "bullmq";
+import { createQueue, createWorker } from "@ace/shared/pgQueue.js";
 import { redis, sql } from "@ace/shared/clients";
 import { loadIngestionEnv } from "@ace/shared/env";
 import type { InboundMessage } from "@ace/shared/types";
@@ -39,23 +39,20 @@ await app.register(rawBody, { global: false, runFirst: true });
 
 // ── Inbound Webhook Durable Queue ─────────────────────────────────────
 // Instead of processing in-memory (which risks data loss if the DB is
-// cold/sleeping or the pod crashes), we push raw webhooks into BullMQ.
-const webhookQueue = new Queue("inbound-webhooks", {
-  connection: { ...redis.options, maxRetriesPerRequest: null },
-});
+// cold/sleeping or the pod crashes), we push raw webhooks into the durable queue.
+const webhookQueue = createQueue("inbound-webhooks");
 
-const webhookWorker = new Worker(
+const webhookWorker = createWorker(
   "inbound-webhooks",
   async (job) => {
     await processMessage(job.data as InboundMessage);
   },
   {
-    connection: { ...redis.options, maxRetriesPerRequest: null },
     concurrency: 5,
   }
 );
 
-webhookWorker.on("error", (err) => app.log.error(err, "Webhook worker Redis error"));
+webhookWorker.on("error", (err) => app.log.error(err, "Webhook worker error"));
 webhookWorker.on("failed", (job, err) =>
   app.log.error({ jobId: job?.id, err }, "Webhook processing failed, will retry")
 );
@@ -94,13 +91,13 @@ async function resolveMerchantId(phoneNumberId: string): Promise<string | null> 
   return merchantId;
 }
 
-// ─── Health check ───────────────────────────────────────────────────────────
+// ─── Health check (checks Postgres so Upstash 500k quota never triggers 503 restart loops) ───
 app.get("/health", async (_req, reply) => {
   try {
-    await redis.ping();
+    await sql`SELECT 1`;
     return reply.code(200).send({ status: "ok" });
   } catch (err) {
-    app.log.error(err, "health check failed: redis unreachable");
+    app.log.error(err, "health check failed: postgres unreachable");
     return reply.code(503).send({ status: "degraded" });
   }
 });
@@ -163,7 +160,14 @@ app.post(
 
 async function processMessage(msg: InboundMessage): Promise<void> {
   const dedupeKey = `idempotency:wa_msg:${msg.waMessageId}`;
-  const isNew = await redis.set(dedupeKey, "1", "EX", 60 * 60 * 24, "NX");
+  let isNew = true;
+  try {
+    const res = await redis.set(dedupeKey, "1", "EX", 60 * 60 * 24, "NX");
+    isNew = Boolean(res);
+  } catch (err: any) {
+    // PG queue jobId (`wa_inbound_${waMessageId}`) already deduplicates webhooks
+    app.log.warn({ waMessageId: msg.waMessageId, err: err?.message }, "Redis dedupe unavailable — relying on PG jobId dedupe");
+  }
   if (!isNew) {
     app.log.info({ waMessageId: msg.waMessageId }, "duplicate message, skipping");
     return;
@@ -176,14 +180,14 @@ async function processMessage(msg: InboundMessage): Promise<void> {
       return;
     }
 
-    // Refresh the 24h WhatsApp free-reply service window for this customer.
+    // Refresh the 24h WhatsApp free-reply service window for this customer (best-effort Redis cache).
     const windowKey = `conv:${merchantId}:${msg.fromPhone}:window`;
     const windowExpiresAt = msg.timestamp + 24 * 60 * 60 * 1000;
-    await redis.set(windowKey, String(windowExpiresAt), "EX", 60 * 60 * 25);
+    await redis.set(windowKey, String(windowExpiresAt), "EX", 60 * 60 * 25).catch(() => {});
 
     await enqueueInboundMessage({ ...msg, merchantId });
   } catch (err) {
-    // If downstream enqueuing fails, delete the idempotency key so BullMQ retry attempts can succeed!
+    // If downstream enqueuing fails, delete the idempotency key so retries can succeed!
     await redis.del(dedupeKey).catch(() => {});
     throw err;
   }
@@ -306,8 +310,31 @@ function extractMessages(body: unknown): InboundMessage[] {
 // ─── Vendor SMS Webhook (Communiqué Engine) ──────────────────────────────────
 import { vendorCommunique } from "../../comms-router/src/vendorCommunique.js";
 
-app.post("/sms/webhook", async (req, reply) => {
-  const b = req.body as { from: string; text: string };
+app.post("/sms/webhook", { config: { rawBody: true } }, async (req, reply) => {
+  const signature = req.headers["africastalking-signature"] as string | undefined;
+  const apiKey = process.env.AT_API_KEY?.trim();
+  const rawStr = typeof req.rawBody === "string"
+    ? req.rawBody
+    : Buffer.isBuffer(req.rawBody)
+    ? req.rawBody.toString("utf8")
+    : JSON.stringify(req.body || {});
+
+  let signatureValid = false;
+  if (apiKey && signature) {
+    const expected = crypto.createHmac("sha256", apiKey).update(rawStr).digest("hex");
+    const a = Buffer.from(signature.trim(), "utf8");
+    const b = Buffer.from(expected, "utf8");
+    signatureValid = a.length === b.length && crypto.timingSafeEqual(a, b);
+  } else if (!apiKey && process.env.NODE_ENV !== "production" && process.env.ALLOW_UNSIGNED_DEV_WEBHOOKS === "true") {
+    signatureValid = true;
+  }
+
+  if (!signatureValid) {
+    app.log.warn("Rejected unsigned or invalid /sms/webhook request");
+    return reply.code(401).send({ error: "Unauthorized: invalid signature" });
+  }
+
+  const b = (req.body || {}) as { from?: string; text?: string };
   if (!b.from || !b.text) return reply.send({ ok: false });
 
   const rows = await sql<{ id: string }[]>`

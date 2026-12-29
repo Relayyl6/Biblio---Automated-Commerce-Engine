@@ -1,14 +1,9 @@
 import { logger } from "@ace/shared/logger.js";
-import { redis } from "@ace/shared/clients.js";
-import { Queue } from "bullmq";
+import { createQueue, createWorker } from "@ace/shared/pgQueue.js";
 import { ChurnAnalyzer, DiscountGenerator } from "../../../retention-engine/src/index.js";
 
 export async function setupNightlyRetentionFlow() {
-  const { Worker, Queue } = await import("bullmq");
-
-  const retentionQueue = new Queue("cron-jobs", {
-    connection: { ...redis.options, maxRetriesPerRequest: null }
-  });
+  const retentionQueue = createQueue("cron-jobs");
 
   await retentionQueue.add("nightly_retention", {}, {
     repeat: { pattern: "0 0 * * *" }
@@ -17,7 +12,7 @@ export async function setupNightlyRetentionFlow() {
   const analyzer = new ChurnAnalyzer();
   const generator = new DiscountGenerator();
 
-  const worker = new Worker("cron-jobs", async (job: any) => {
+  const worker = createWorker("cron-jobs", async (job: any) => {
     if (job.name === "nightly_retention") {
       logger.log("Running nightly retention analyzer...");
       
@@ -31,10 +26,10 @@ export async function setupNightlyRetentionFlow() {
         }
       }
     }
-  }, { connection: { ...redis.options, maxRetriesPerRequest: null } });
+  });
 
   worker.on("failed", (job: any, err: any) => logger.error("[NightlyRetentionFlow] Job failed", { jobId: job?.id, err }));
-  worker.on("error", (err: any) => logger.error("[NightlyRetentionFlow] Redis error", { err }));
+  worker.on("error", (err: any) => logger.error("[NightlyRetentionFlow] Queue error", { err }));
 
   logger.log("[NightlyRetentionFlow] Listening for cron-jobs (nightly_retention)...");
   return worker;

@@ -3,6 +3,7 @@ import Fastify from "fastify";
 import fastifyRawBody from "fastify-raw-body";
 import { vendorCommunique } from "./vendorCommunique.js";
 import { sql } from "@ace/shared/clients.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import crypto from "crypto";
 
 const app = Fastify({ logger: true });
@@ -18,35 +19,42 @@ app.get("/health", async () => ({ ok: true, service: "sms-webhook" }));
 
 app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) => {
   try {
-    const signature = request.headers["africastalking-signature"] as string;
+    const signature = request.headers["africastalking-signature"] as string | undefined;
     const apiKey = process.env.AT_API_KEY;
+    const rawStr = (request.rawBody as string) || "";
 
-    if (process.env.NODE_ENV === "production") {
-      if (!signature) {
-        request.log.warn("[SMS Webhook] Missing africastalking-signature header");
-        return reply.code(401).send({ error: "Unauthorized" });
-      }
-
-      if (!apiKey) {
-        request.log.error("[SMS Webhook] CRITICAL: AT_API_KEY is not set in production");
-        return reply.code(500).send({ error: "Server Configuration Error" });
-      }
-
+    let signatureValid = false;
+    if (apiKey && signature) {
       const generatedSignature = crypto
         .createHmac("sha256", apiKey)
-        .update(request.rawBody || "")
+        .update(rawStr)
         .digest("hex");
-
-      const isSignatureValid = crypto.timingSafeEqual(
-        Buffer.from(signature),
-        Buffer.from(generatedSignature)
-      );
-
-      if (!isSignatureValid) {
-        request.log.warn("[SMS Webhook] Invalid signature detected");
-        return reply.code(403).send({ error: "Forbidden: Invalid Signature" });
-      }
+      const a = Buffer.from(signature.trim(), "utf8");
+      const b = Buffer.from(generatedSignature, "utf8");
+      signatureValid = a.length === b.length && crypto.timingSafeEqual(a, b);
+    } else if (!apiKey && process.env.NODE_ENV !== "production" && process.env.ALLOW_UNSIGNED_DEV_WEBHOOKS === "true") {
+      signatureValid = true;
     }
+
+    const { storeRawWebhookInbox, markWebhookInboxStatus } = await import("../../payment-verification/src/webhookInbox.js");
+    const eventHash = crypto.createHash("sha256").update(rawStr || JSON.stringify(request.body || {})).digest("hex");
+    const inbox = await storeRawWebhookInbox({
+      provider: "africastalking_sms",
+      providerEventId: eventHash,
+      signatureValid,
+      rawBody: rawStr,
+      headers: { "africastalking-signature": signature ? "[present]" : "[missing]" },
+    }).catch(() => ({ inserted: true, duplicate: false, inboxId: null }));
+
+    if (!signatureValid) {
+      request.log.warn("[SMS Webhook] Unauthorized or invalid signature");
+      return reply.code(401).send({ error: "Unauthorized: Invalid or missing signature" });
+    }
+    if (inbox.duplicate) {
+      return reply.code(200).send("OK");
+    }
+
+    await markWebhookInboxStatus(inbox.inboxId, "processed");
 
     const params = new URLSearchParams(request.rawBody as string);
     const rawFrom = params.get("from")?.trim() || "";
@@ -58,7 +66,11 @@ app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) =
     }
 
     const digitsOnly = fromPhone.replace(/\D/g, "");
-    const variants = new Set([rawFrom, fromPhone, digitsOnly, `+${digitsOnly}`]);
+    const normalizedFromPhone =
+      digitsOnly.startsWith("0") && digitsOnly.length === 11
+        ? `234${digitsOnly.slice(1)}`
+        : digitsOnly || fromPhone;
+    const variants = new Set([rawFrom, fromPhone, digitsOnly, `+${digitsOnly}`, normalizedFromPhone, `+${normalizedFromPhone}`]);
     if (digitsOnly.startsWith("234") && digitsOnly.length === 13) {
       variants.add(`0${digitsOnly.slice(3)}`);
       variants.add(digitsOnly.slice(3));
@@ -82,6 +94,12 @@ app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) =
       if (handled) {
         await vendorCommunique.sendSms(merchantId, fromPhone, "Decision recorded. Continuing negotiation.");
       }
+      void dataIntelligence.logAgentTrainingSignal({
+        service: "sms-webhook",
+        merchantId,
+        signalType: "sms_decision",
+        metadata: { actor: "vendor", handled, replyCode: text.trim().slice(0, 12) },
+      });
       return reply.send({ success: true, handled });
     }
 
@@ -101,7 +119,7 @@ app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) =
       const { enqueueInboundMessage } = await import("./debounce.js");
       await enqueueInboundMessage({
         waMessageId: crypto.randomUUID(),
-        fromPhone: fromPhone,
+        fromPhone: normalizedFromPhone,
         toPhoneNumberId: customerMatch.merchant_id,
         merchantId: customerMatch.merchant_id,
         timestamp: Date.now(),
@@ -111,6 +129,12 @@ app.post("/sms/webhook", { config: { rawBody: true } }, async (request, reply) =
         },
       });
 
+      void dataIntelligence.logAgentTrainingSignal({
+        service: "sms-webhook",
+        merchantId: customerMatch.merchant_id,
+        signalType: "sms_decision",
+        metadata: { actor: "customer", routedToCustomerInbox: true, textLength: text.length },
+      });
       return reply.send({ success: true, routedToCustomerInbox: true });
     }
 

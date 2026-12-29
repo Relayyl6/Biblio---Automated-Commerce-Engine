@@ -10,7 +10,7 @@ import {
   HelpCircle,
   X,
 } from 'lucide-react-native';
-import Animated, { FadeIn, FadeOut, ZoomIn, ZoomOut } from 'react-native-reanimated';
+import Animated, { FadeIn, FadeOut, Easing } from 'react-native-reanimated';
 import { safeHaptics } from '../utils/sanitizers';
 import { colors, shadows } from '../../theme';
 
@@ -145,11 +145,29 @@ export function CustomAlertModal({
 
   const handleActionPress = async (action: AlertAction) => {
     safeHaptics.impact();
-    if (action.autoClose !== false) {
+    const shouldClose = action.autoClose !== false;
+    // Clear modal state via onClose only for cancel actions; for non-cancel actions
+    // clear modal without double-firing cancel callback when the store already wraps it.
+    if (shouldClose && action.variant === 'cancel') {
+      onClose();
+      if (action.onPress) {
+        try {
+          await action.onPress();
+        } catch (err) {
+          console.warn('[CustomAlertModal] action error:', err);
+        }
+      }
+      return;
+    }
+    if (shouldClose) {
       onClose();
     }
     if (action.onPress) {
-      await action.onPress();
+      try {
+        await action.onPress();
+      } catch (err) {
+        console.warn('[CustomAlertModal] action error:', err);
+      }
     }
   };
 
@@ -189,7 +207,7 @@ export function CustomAlertModal({
       default:
         return {
           bg: c.accent,
-          text: isDark ? '#090A0C' : '#FFFFFF',
+          text: '#FFFFFF',
           border: 'transparent',
         };
     }
@@ -211,8 +229,8 @@ export function CustomAlertModal({
         )}
 
         <Animated.View
-          entering={ZoomIn.duration(3).springify().damping(100)}
-          exiting={ZoomOut.duration(2).springify().damping(100)}
+          entering={FadeIn.duration(140).easing(Easing.out(Easing.cubic))}
+          exiting={FadeOut.duration(100)}
           style={{
             backgroundColor: c.surface,
             borderColor: c.border,

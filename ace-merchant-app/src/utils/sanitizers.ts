@@ -45,8 +45,23 @@ export function normalizePhoneNumber(raw: string | undefined | null, defaultCoun
  * Validates whether a phone number has a realistic length (10 to 15 digits)
  */
 export function isValidPhoneNumber(raw: string | undefined | null): boolean {
+  if (!raw || String(raw).includes('@')) return false;
   const normalized = normalizePhoneNumber(raw);
   return normalized.length >= 10 && normalized.length <= 15;
+}
+
+/**
+ * Returns a real phone number string only if the value is NOT an email address
+ * and contains a valid phone number; otherwise returns null so UI never renders
+ * an email address in a Phone field.
+ */
+export function sanitizeDisplayPhone(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed || trimmed.includes('@')) return null;
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return null;
+  return trimmed;
 }
 
 /**

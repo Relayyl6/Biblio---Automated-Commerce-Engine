@@ -15,6 +15,8 @@ import {
   usePostStatusNow,
   useMerchantConfig,
   useUpdateMerchantConfig,
+  useRequestEmailChangeOtp,
+  useVerifyEmailChangeOtp,
   useMerchantIntegrations,
   useUpdateMerchantIntegrations,
   useUpdateSubscriptionTier,
@@ -32,6 +34,7 @@ import {
   type MerchantTier,
 } from '../api/client';
 import { useAlert } from '../store/alertStore';
+import { sanitizeDisplayPhone } from '../utils/sanitizers';
 
 function useThemeColors() {
   const { colorScheme } = useColorScheme();
@@ -44,9 +47,9 @@ function PanelSaveButton({ onPress, label = 'Save changes', isLoading }: { onPre
   return (
     <Pressable onPress={onPress} disabled={isLoading} style={{ backgroundColor: c.accent }} className="py-3.5 rounded-xl items-center active:opacity-80 mt-2">
       {isLoading ? (
-        <InlineLoadingDots color={colorScheme === 'dark' ? '#090A0C' : '#FFFFFF'} />
+        <InlineLoadingDots color="#FFFFFF" />
       ) : (
-        <Text style={{ color: colorScheme === 'dark' ? '#090A0C' : '#FFFFFF' }} className="font-bold text-sm">
+        <Text style={{ color: '#FFFFFF' }} className="font-bold text-sm">
           {label}
         </Text>
       )}
@@ -219,9 +222,8 @@ export function DispatchApiKeysPanel({ onSave }: { onSave: () => void }) {
           max,
         },
       });
-      await AsyncStorage.setItem('dispatch_key_gokada', gokada);
-      await AsyncStorage.setItem('dispatch_key_kwik', kwik);
-      await AsyncStorage.setItem('dispatch_key_max', max);
+      // Do not persist plaintext third-party API secrets in unencrypted AsyncStorage
+      await AsyncStorage.multiRemove(['dispatch_key_gokada', 'dispatch_key_kwik', 'dispatch_key_max']).catch(() => {});
       alert.success('Keys Saved', 'Logistics rider dispatch credentials stored securely and synced with Biblio backend.');
       onSave();
     } catch (err: any) {
@@ -382,40 +384,83 @@ export function ToneCalibrationPanel({ onSave }: { onSave: () => void }) {
 export function LedgerWebhooksPanel({ onSave }: { onSave: () => void }) {
   const c = useThemeColors();
   const alert = useAlert();
+  const { data: merchantConfig } = useMerchantConfig();
+  const updateConfig = useUpdateMerchantConfig();
   const [connected, setConnected] = useState<'paystack' | 'providus'>('paystack');
   const [accountNumber, setAccountNumber] = useState('');
   const [bankCode, setBankCode] = useState('058'); // 058 GTBank default
   const [accountName, setAccountName] = useState('');
+  const [hydratedFromServer, setHydratedFromServer] = useState(false);
   const updateBankAccount = useUpdateBankAccount();
 
+  // Hydrate from server source-of-truth first (persists across reinstalls & devices), then AsyncStorage fallback
   useEffect(() => {
+    const bd = merchantConfig?.bank_details;
+    if (bd && typeof bd === 'object') {
+      if (bd.provider === 'providus' || bd.provider === 'paystack') setConnected(bd.provider);
+      if (bd.accountNumber || merchantConfig?.bank_account_number) {
+        setAccountNumber(String(bd.accountNumber || merchantConfig?.bank_account_number));
+      }
+      if (bd.bankCode || merchantConfig?.bank_code) {
+        setBankCode(String(bd.bankCode || merchantConfig?.bank_code));
+      }
+      if (bd.accountName) setAccountName(String(bd.accountName));
+      setHydratedFromServer(true);
+    }
+  }, [merchantConfig?.bank_details, merchantConfig?.bank_account_number, merchantConfig?.bank_code]);
+
+  useEffect(() => {
+    if (hydratedFromServer) return;
     (async () => {
       const saved = await AsyncStorage.getItem('ledger_provider');
       if (saved === 'providus' || saved === 'paystack') setConnected(saved);
       const savedAcc = await AsyncStorage.getItem('ledger_acc_num');
       const savedBank = await AsyncStorage.getItem('ledger_bank_code');
       const savedName = await AsyncStorage.getItem('ledger_acc_name');
-      if (savedAcc) setAccountNumber(savedAcc);
-      if (savedBank) setBankCode(savedBank);
-      if (savedName) setAccountName(savedName);
+      if (savedAcc && !accountNumber) setAccountNumber(savedAcc);
+      if (savedBank && (!bankCode || bankCode === '058')) setBankCode(savedBank);
+      if (savedName && !accountName) setAccountName(savedName);
     })();
-  }, []);
+  }, [hydratedFromServer]);
 
   const handleSave = async () => {
+    const cleanAcc = accountNumber.trim();
+    const cleanBank = bankCode.trim() || '058';
+    const cleanName = accountName.trim();
     try {
       await AsyncStorage.setItem('ledger_provider', connected);
-      if (accountNumber.trim() && accountName.trim()) {
+      if (cleanAcc && cleanName) {
         await updateBankAccount.mutateAsync({
-          accountNumber: accountNumber.trim(),
-          bankCode: bankCode.trim() || '058',
-          accountName: accountName.trim(),
+          accountNumber: cleanAcc,
+          bankCode: cleanBank,
+          accountName: cleanName,
+          provider: connected,
         });
-        await AsyncStorage.setItem('ledger_acc_num', accountNumber.trim());
-        await AsyncStorage.setItem('ledger_bank_code', bankCode.trim() || '058');
-        await AsyncStorage.setItem('ledger_acc_name', accountName.trim());
-        alert.success('Bank & Provider Saved', `Real-time virtual accounts activated via ${connected === 'providus' ? 'Providus Bank' : 'Paystack'} and Paystack settlement recipient verified.`);
+        await AsyncStorage.setItem('ledger_acc_num', cleanAcc);
+        await AsyncStorage.setItem('ledger_bank_code', cleanBank);
+        await AsyncStorage.setItem('ledger_acc_name', cleanName);
+        alert.success(
+          'Bank & Provider Saved',
+          `Settlement account saved for ${cleanName} (${cleanAcc}) via ${connected === 'providus' ? 'Providus Bank' : 'Paystack'}.`,
+        );
       } else {
-        alert.success('Provider Connected', `Real-time payment virtual accounts activated via ${connected === 'providus' ? 'Providus Bank' : 'Paystack'}.`);
+        await updateConfig.mutateAsync({
+          bankDetails: {
+            provider: connected,
+            ...(cleanAcc ? { accountNumber: cleanAcc } : {}),
+            ...(cleanBank ? { bankCode: cleanBank } : {}),
+            ...(cleanName ? { accountName: cleanName } : {}),
+          },
+          ...(cleanAcc ? { bankAccountNumber: cleanAcc } : {}),
+          ...(cleanBank ? { bankCode: cleanBank } : {}),
+        });
+        if (cleanAcc) await AsyncStorage.setItem('ledger_acc_num', cleanAcc);
+        if (cleanBank) await AsyncStorage.setItem('ledger_bank_code', cleanBank);
+        if (cleanName) await AsyncStorage.setItem('ledger_acc_name', cleanName);
+        alert.success(
+          'Provider Saved',
+          `Real-time payment virtual accounts updated to ${connected === 'providus' ? 'Providus Bank' : 'Paystack'}.`,
+        );
       }
       onSave();
     } catch (err: any) {
@@ -492,7 +537,7 @@ export function LedgerWebhooksPanel({ onSave }: { onSave: () => void }) {
         helper="Exact name registered with your bank."
       />
 
-      <PanelSaveButton onPress={handleSave} isLoading={updateBankAccount.isPending} label="Save Provider & Bank Account" />
+      <PanelSaveButton onPress={handleSave} isLoading={updateBankAccount.isPending || updateConfig.isPending} label="Save Provider & Bank Account" />
     </ScrollView>
   );
 }
@@ -503,6 +548,8 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
   const alert = useAlert();
   const { data: config } = useMerchantConfig();
   const updateConfig = useUpdateMerchantConfig();
+  const requestEmailOtp = useRequestEmailChangeOtp();
+  const verifyEmailOtp = useVerifyEmailChangeOtp();
   const { data: integrations } = useMerchantIntegrations();
   const updateIntegrations = useUpdateMerchantIntegrations();
   const { data: statusSettings } = useStatusSettings();
@@ -511,11 +558,28 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
   const [storeName, setStoreName] = useState('');
   const [ownerFirstName, setOwnerFirstName] = useState('');
   const [ownerLastName, setOwnerLastName] = useState('');
+  const [linkedEmail, setLinkedEmail] = useState('');
+  const [emailOtpTarget, setEmailOtpTarget] = useState<string | null>(null);
+  const [emailOtpCode, setEmailOtpCode] = useState('');
+  const [emailOtpCooldown, setEmailOtpCooldown] = useState(0);
+  const [primaryPhone, setPrimaryPhone] = useState('');
+  const [supportPhone, setSupportPhone] = useState('');
   const [businessPolicies, setBusinessPolicies] = useState('');
   const [address, setAddress] = useState('');
   const [supportsPickup, setSupportsPickup] = useState(true);
   const companionConnected = statusSettings?.settings?.session_status === 'connected' || vendorStatus?.dbStatus === 'connected';
   const metaConnected = Boolean(config?.whatsapp_catalog_id || companionConnected);
+  const isCurrentEmailVerified = Boolean(
+    config?.email_verified &&
+      linkedEmail.trim().toLowerCase() &&
+      linkedEmail.trim().toLowerCase() === String(config?.support_email || '').trim().toLowerCase(),
+  );
+
+  useEffect(() => {
+    if (emailOtpCooldown <= 0) return;
+    const t = setTimeout(() => setEmailOtpCooldown((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [emailOtpCooldown]);
 
   useEffect(() => {
     if (config) {
@@ -526,6 +590,18 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
       if (config.owner_last_name || config.ownerLastName) {
         setOwnerLastName(config.owner_last_name || config.ownerLastName);
       }
+      setLinkedEmail(config.support_email || config.supportEmail || '');
+      const cleanPrimaryPhone =
+        sanitizeDisplayPhone(config.contact_phone) ||
+        sanitizeDisplayPhone(config.phone_number_id) ||
+        '';
+      setPrimaryPhone(cleanPrimaryPhone);
+      setSupportPhone(
+        sanitizeDisplayPhone(config.support_phone) ||
+          sanitizeDisplayPhone(config.contact_phone) ||
+          sanitizeDisplayPhone(config.phone_number_id) ||
+          '',
+      );
       if (config.business_policies || config.businessPolicies) {
         setBusinessPolicies(config.business_policies || config.businessPolicies);
       }
@@ -559,6 +635,12 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
       alert.warning('Last Name Required', "Please enter the store owner's last name.");
       return;
     }
+    const cleanEmail = linkedEmail.trim().toLowerCase();
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      alert.warning('Invalid Email', 'Enter a valid email address (e.g. name@domain.com) to link it for sign-in.');
+      return;
+    }
+
     if (supportsPickup && !address.trim()) {
       alert.warning('Pickup Address Required', 'Please provide a warehouse or store pickup address when store pickup is enabled.');
       return;
@@ -570,6 +652,10 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
           name: storeName.trim(),
           ownerFirstName: ownerFirstName.trim(),
           ownerLastName: ownerLastName.trim(),
+          supportEmail: cleanEmail,
+          phoneNumberId: primaryPhone.trim() || undefined,
+          contactPhone: supportPhone.trim() || primaryPhone.trim() || undefined,
+          supportPhone: supportPhone.trim() || primaryPhone.trim() || undefined,
           deliveryInfo: address.trim() || undefined,
           businessPolicies: businessPolicies.trim() || undefined,
         }),
@@ -580,10 +666,10 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
           },
         }),
       ]);
-      alert.success('Profile Saved', 'Store details, owner profile, and fulfillment policies updated successfully.');
+      alert.success('Profile Saved', 'Store profile, linked login email & phone, and warehouse settings updated.');
       onSave();
     } catch (e: any) {
-      alert.error('Update Failed', e?.message || 'Could not save store profile.');
+      alert.error('Update Failed', e?.response?.data?.error || e?.message || 'Could not save store profile.');
     }
   };
 
@@ -632,6 +718,148 @@ export function StoreProfilePanel({ onSave }: { onSave: () => void }) {
             value={ownerLastName}
             onChangeText={setOwnerLastName}
             placeholder="e.g. Oseghale"
+          />
+        </View>
+      </View>
+
+      <PanelField
+        label="Linked Login & Support Email"
+        value={linkedEmail}
+        onChangeText={setLinkedEmail}
+        placeholder="e.g. owner@yourbusiness.ng"
+        keyboardType="email-address"
+        helper="Sign in using Email OTP with this address and receive account alerts."
+      />
+
+      {linkedEmail.trim().length > 0 && (
+        <View
+          style={{
+            backgroundColor: isCurrentEmailVerified ? c.settledTint : c.reviewTint,
+            borderColor: isCurrentEmailVerified ? `${c.settled}40` : `${c.review}45`,
+          }}
+          className="rounded-2xl border p-3.5 -mt-1 mb-2 gap-2.5"
+        >
+          <View className="flex-row items-center justify-between gap-2">
+            <View className="flex-row items-center gap-2 flex-1">
+              {isCurrentEmailVerified ? (
+                <CheckCircle2 size={16} color={c.settled} />
+              ) : (
+                <AlertTriangle size={16} color={c.review} />
+              )}
+              <Text
+                style={{ color: isCurrentEmailVerified ? c.settled : c.review }}
+                className="text-xs font-bold flex-1"
+              >
+                {isCurrentEmailVerified ? 'Email verified' : 'Email not verified yet'}
+              </Text>
+            </View>
+            {!isCurrentEmailVerified && (
+              <Pressable
+                onPress={async () => {
+                  const target = linkedEmail.trim().toLowerCase();
+                  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target)) {
+                    alert.warning('Invalid Email', 'Enter a valid email address first.');
+                    return;
+                  }
+                  try {
+                    await requestEmailOtp.mutateAsync(target);
+                    setEmailOtpTarget(target);
+                    setEmailOtpCode('');
+                    setEmailOtpCooldown(45);
+                    alert.success('Code Sent', `We sent a 6-digit code to ${target}.`);
+                  } catch (e: any) {
+                    alert.error('Could Not Send Code', e?.response?.data?.error || e?.message || 'Try again in a moment.');
+                  }
+                }}
+                disabled={requestEmailOtp.isPending || emailOtpCooldown > 0}
+                style={{ backgroundColor: emailOtpCooldown > 0 ? c.surfaceAlt : c.accent }}
+                className="px-3 py-1.5 rounded-full active:opacity-80"
+              >
+                <Text
+                  style={{ color: emailOtpCooldown > 0 ? c.textSecondary : '#FFFFFF' }}
+                  className="text-[11px] font-bold"
+                >
+                  {requestEmailOtp.isPending
+                    ? 'Sending...'
+                    : emailOtpCooldown > 0
+                    ? `Resend (${emailOtpCooldown}s)`
+                    : emailOtpTarget
+                    ? 'Resend Code'
+                    : 'Verify Email'}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+
+          {!isCurrentEmailVerified && emailOtpTarget && (
+            <View className="flex-row items-center gap-2">
+              <TextInput
+                value={emailOtpCode}
+                onChangeText={(v) => setEmailOtpCode(v.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6-digit code"
+                placeholderTextColor={c.textTertiary}
+                keyboardType="number-pad"
+                maxLength={6}
+                style={{
+                  backgroundColor: c.surface,
+                  borderColor: c.border,
+                  color: c.textPrimary,
+                  letterSpacing: 4,
+                  textAlign: 'center',
+                }}
+                className="flex-1 h-10 rounded-xl border text-sm font-bold px-3"
+              />
+              <Pressable
+                onPress={async () => {
+                  const code = emailOtpCode.replace(/\D/g, '').trim();
+                  if (code.length !== 6) {
+                    alert.warning('6 Digits Required', 'Enter the 6-digit code from your email.');
+                    return;
+                  }
+                  try {
+                    await verifyEmailOtp.mutateAsync({ newEmail: emailOtpTarget, code });
+                    setEmailOtpTarget(null);
+                    setEmailOtpCode('');
+                    alert.success('Email Verified', `${emailOtpTarget} is now verified on your account.`);
+                  } catch (e: any) {
+                    alert.error('Verification Failed', e?.response?.data?.error || e?.message || 'Invalid or expired code.');
+                  }
+                }}
+                disabled={verifyEmailOtp.isPending || emailOtpCode.length !== 6}
+                style={{
+                  backgroundColor: c.settled,
+                  opacity: emailOtpCode.length !== 6 ? 0.55 : 1,
+                }}
+                className="h-10 px-4 rounded-xl items-center justify-center active:opacity-85"
+              >
+                <Text className="text-white text-xs font-bold">
+                  {verifyEmailOtp.isPending ? '...' : 'Confirm'}
+                </Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+      )}
+
+      <View className="flex-row gap-2.5">
+        <View className="flex-1">
+          <PanelField
+            label="Primary Account Phone"
+            value={primaryPhone}
+            onChangeText={setPrimaryPhone}
+            placeholder="+2349064982841"
+            keyboardType="phone-pad"
+            helper="Used for phone OTP sign-in."
+          />
+        </View>
+        <View className="flex-1">
+          <PanelField
+            label="Customer Support Phone"
+            value={supportPhone}
+            onChangeText={setSupportPhone}
+            placeholder="+2349064982841"
+            keyboardType="phone-pad"
+            helper="Shown on receipts & orders."
           />
         </View>
       </View>
@@ -725,11 +953,14 @@ export function DeveloperApiKeysPanel({ onSave }: { onSave: () => void }) {
           africasTalking,
         },
       });
-      await AsyncStorage.setItem('dev_key_groq', groq);
-      await AsyncStorage.setItem('dev_key_twilio_sid', twilioSid);
-      await AsyncStorage.setItem('dev_key_twilio_auth', twilioAuth);
-      await AsyncStorage.setItem('dev_key_paystack', paystack);
-      await AsyncStorage.setItem('dev_key_africas_talking', africasTalking);
+      // Do not persist plaintext API secrets in unencrypted AsyncStorage
+      await AsyncStorage.multiRemove([
+        'dev_key_groq',
+        'dev_key_twilio_sid',
+        'dev_key_twilio_auth',
+        'dev_key_paystack',
+        'dev_key_africas_talking',
+      ]).catch(() => {});
       alert.success('Developer Keys Saved', 'Custom API provider overrides successfully synced to Biblio backend.');
       onSave();
     } catch (e: any) {
@@ -1096,6 +1327,8 @@ const UPGRADE_TARGETS: Record<MerchantTier, MerchantTier | null> = {
 /** Panel content for "Subscription & Features" — full entitlement matrix + passive upgrade CTA. */
 export function PlanPanel({ onSave }: { onSave: () => void }) {
   const c = useThemeColors();
+  const { colorScheme } = useColorScheme();
+  const isDark = colorScheme === 'dark';
   const alert = useAlert();
   const { data: featuresData, isLoading } = useMerchantFeatures();
   const updateTier = useUpdateSubscriptionTier();
@@ -1136,7 +1369,7 @@ export function PlanPanel({ onSave }: { onSave: () => void }) {
     <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
       {/* ── Current plan badge ── */}
       <View
-        style={{ backgroundColor: meta.softColor, borderColor: meta.color + '40' }}
+        style={{ backgroundColor: isDark ? `${meta.color}22` : meta.softColor, borderColor: meta.color + '45' }}
         className="flex-row items-center justify-between p-4 rounded-2xl border mb-5"
       >
         <View className="flex-row items-center">
@@ -1254,7 +1487,7 @@ export function VoiceCallSettingsPanel({ onSave }: { onSave: () => void }) {
 
   const [previewPurpose, setPreviewPurpose] = useState<'order_confirmation' | 'payment_reminder' | 'delivery_coordination'>('order_confirmation');
   const [previewScript, setPreviewScript] = useState<string>('');
-  const [testPhone, setTestPhone] = useState('09064982841');
+  const [testPhone, setTestPhone] = useState('');
   const [simulating, setSimulating] = useState(false);
 
   useEffect(() => {

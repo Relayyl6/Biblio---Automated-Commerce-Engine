@@ -1,18 +1,29 @@
 import { logger } from "@ace/shared/logger.js";
-import { redis, sql } from "@ace/shared/clients.js";
-import { Queue } from "bullmq";
+import { redis, sql, isRedisQuotaExceeded } from "@ace/shared/clients.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
+import { createQueue } from "@ace/shared/pgQueue.js";
 
-const defaultConnection = {
-  connection: { host: redis.options.host || "127.0.0.1", port: redis.options.port || 6381, maxRetriesPerRequest: null }
-};
-const outboundQueue = new Queue("outbound-messages", defaultConnection);
+const outboundQueue = createQueue("outbound_messages");
 
 export async function handleCartRecovery(orderId: string, merchantId: string, customerId: string) {
 
-  // #5 Idempotency: never fire twice for the same order
+  // #5 Idempotency: never fire twice for the same order (do not silently skip on Redis quota error)
   const dedupe = `idempotency:cart:${orderId}`;
-  const isNew = await redis.set(dedupe, "1", "EX", 86400, "NX");
-  if (!isNew) return;
+  if (!isRedisQuotaExceeded()) {
+    try {
+      const isNew = await redis.set(dedupe, "1", "EX", 86400, "NX");
+      if (!isNew) return;
+    } catch (err: any) {
+      if (isRedisQuotaExceeded()) {
+        logger.warn(`[AbandonedCartFlow] Redis quota exceeded (${err?.message}); proceeding without Redis dedupe`);
+      } else {
+        logger.warn(`[AbandonedCartFlow] Redis dedupe unavailable (${err?.message}); skipping recovery to avoid duplicate reminders`);
+        return;
+      }
+    }
+  } else {
+    logger.warn(`[AbandonedCartFlow] Redis quota exceeded; proceeding without Redis dedupe for order ${orderId}`);
+  }
 
   const orderRows = await sql<any[]>`SELECT * FROM orders WHERE id = ${orderId}::uuid`.catch(() => []);
   const order = orderRows[0];
@@ -24,11 +35,14 @@ export async function handleCartRecovery(orderId: string, merchantId: string, cu
     return;
   }
 
-  // 1. Resolve customer name and phone
+  // 1. Resolve customer name using hashed phone (prevents cross-customer PII leakage)
+  const { identityEngine } = await import("@ace/shared/identity-resolution/index.js");
+  const phoneHash = identityEngine.hashPhone(customerId);
   const linkRows = await sql`
-    SELECT verified_profile FROM customers c 
-    JOIN customer_merchant_links l ON l.customer_id = ${customerId} 
-    WHERE c.global_buyer_id = l.merchant_id OR c.phone_hash IS NOT NULL 
+    SELECT c.verified_profile FROM customers c
+    JOIN customer_merchant_links l
+      ON l.merchant_id = ${merchantId}::uuid AND l.customer_id = ${customerId}
+    WHERE c.phone_hash = ${phoneHash}
     LIMIT 1
   `.catch(() => []);
   const customerName = linkRows[0]?.verified_profile?.name?.split(" ")[0] || "there";
@@ -52,8 +66,14 @@ export async function handleCartRecovery(orderId: string, merchantId: string, cu
     
     await sql`
       INSERT INTO outbox_events (id, event_type, payload) 
-      VALUES (gen_random_uuid(), 'escalation_sms', ${sql.json({ toPhone: customerPhone, message: smsMessage })})
+      VALUES (gen_random_uuid(), 'escalation_sms', ${sql.json({ toPhone: customerPhone, message: smsMessage, merchantId })})
     `;
+    void dataIntelligence.logAgentTrainingSignal({
+      service: "event-orchestrator",
+      merchantId,
+      signalType: "orchestrator_flow",
+      metadata: { flow: "abandoned_cart", orderId, totalAmount, action: "sms_escalation" },
+    });
     return;
   }
 

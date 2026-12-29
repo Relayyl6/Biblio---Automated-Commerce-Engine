@@ -10,6 +10,7 @@ import { useAuthStore } from '../store/authStore';
  */
 export function useAuthGate() {
   const merchantId = useAuthStore(state => state.merchantId);
+  const token = useAuthStore(state => state.token);
   const hasHydrated = useAuthStore(state => state._hasHydrated);
   const segments = useSegments();
   const router = useRouter();
@@ -21,16 +22,17 @@ export function useAuthGate() {
 
     // Both login/signup and help/support are available unauthenticated
     const isPublicRoute = segments[0] === 'login' || segments[0] === 'support';
-    if (!merchantId && !isPublicRoute) {
+    const isAuthed = Boolean(merchantId && token);
+    if (!isAuthed && !isPublicRoute) {
       router.replace('/login');
       return;
     }
-    if (merchantId && segments[0] === 'login') {
+    if (isAuthed && segments[0] === 'login') {
       router.replace('/');
       return;
     }
     setIsReady(true);
-  }, [hasHydrated, merchantId, segments]);
+  }, [hasHydrated, merchantId, token, segments]);
 
   return { isReady };
 }

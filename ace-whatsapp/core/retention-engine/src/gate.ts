@@ -1,11 +1,9 @@
 import { sql } from '@ace/shared/clients.js';
-import { Queue } from 'bullmq';
-import { redis } from '@ace/shared/clients.js';
+import { createQueue } from '@ace/shared/pgQueue.js';
 import { logger } from '@ace/shared/logger.js';
+import { dataIntelligence } from '@ace/shared/data-intelligence/engine.js';
 
-export const outboundQueue = new Queue('outbound_messages', {
-  connection: { host: redis.options.host || "127.0.0.1", port: redis.options.port || 6381, maxRetriesPerRequest: null }
-});
+export const outboundQueue = createQueue('outbound_messages');
 
 export class RetentionApprovalGate {
   async approveAndSend(draftId: string, merchantId: string): Promise<boolean> {
@@ -31,11 +29,19 @@ export class RetentionApprovalGate {
         return false;
       }
 
-      await sql`
-        UPDATE winback_drafts 
-        SET status = 'sent', updated_at = NOW() 
-        WHERE id = ${draftId} AND merchant_id = ${merchantId}::uuid
+      // Atomic claim prevents concurrent double-send of winback messages
+      const claimed = await sql`
+        UPDATE winback_drafts
+        SET status = 'sent', updated_at = NOW()
+        WHERE id = ${draftId}
+          AND merchant_id = ${merchantId}::uuid
+          AND status IN ('pending_approval', 'pending', 'draft', 'snoozed')
+        RETURNING id
       `;
+      if (claimed.length === 0) {
+        logger.warn('Winback draft already claimed or status changed', { draftId });
+        return false;
+      }
 
       const targetPhone = draft.customer_id;
       if (targetPhone) {
@@ -47,6 +53,13 @@ export class RetentionApprovalGate {
         });
         logger.log('Winback message dispatched to outbound queue', { draftId, targetPhone });
       }
+
+      void dataIntelligence.logAgentTrainingSignal({
+        service: 'retention-engine',
+        merchantId,
+        signalType: 'retention_event',
+        metadata: { draftId, action: 'approved_and_sent', hasTargetPhone: Boolean(targetPhone) },
+      });
 
       return true;
     } catch (err) {
@@ -66,6 +79,14 @@ export class RetentionApprovalGate {
         WHERE id = ${draftId} AND merchant_id = ${merchantId}::uuid
         RETURNING id
       `;
+      if (result.length > 0) {
+        void dataIntelligence.logAgentTrainingSignal({
+          service: 'retention-engine',
+          merchantId,
+          signalType: 'retention_event',
+          metadata: { draftId, action: 'rejected' },
+        });
+      }
       return result.length > 0;
     } catch (err) {
       logger.error('Failed to reject draft', { err, draftId });

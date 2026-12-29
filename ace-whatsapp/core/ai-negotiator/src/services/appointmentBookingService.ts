@@ -2,6 +2,7 @@ import { sql, redis, jsonb } from '@ace/shared/clients';
 import { logger } from '@ace/shared/logger.js';
 import crypto from 'crypto';
 import { sendCustomerMessage } from '../../../comms-router/src/outbound.js';
+import { renderServiceRequestImage } from '@ace/shared/media/documentImageRenderer.js';
 
 export interface ServiceItem {
   id: string;
@@ -52,12 +53,12 @@ export class AppointmentBookingService {
     const { merchantId, name, durationMinutes, price, depositRequired = 0, description = '', category = 'Services' } = params;
 
     const rows = await sql<ServiceItem[]>`
-      INSERT INTO merchant_services (
-        id, merchant_id, name, duration_minutes, price, deposit_required, description, category, active, created_at, updated_at
+      INSERT INTO services (
+        id, merchant_id, name, duration_minutes, price, description, active
       ) VALUES (
         gen_random_uuid(), ${merchantId}::uuid, ${name.trim()}, ${durationMinutes}, ${price},
-        ${depositRequired}, ${description.trim()}, ${category}, true, now(), now()
-      ) RETURNING id, name, duration_minutes as "durationMinutes", price, deposit_required as "depositRequired", description, category
+        ${description.trim()}, true
+      ) RETURNING id, name, duration_minutes as "durationMinutes", price, description
     `;
 
     logger.info('[AppointmentBookingService] Added service', { merchantId, name, price });
@@ -80,16 +81,18 @@ export class AppointmentBookingService {
 
     // Fetch existing bookings for this merchant on this date
     const existingBookings = await sql<{
-      start_time: string;
-      end_time: string;
+      start_time: Date;
+      end_time: Date;
     }[]>`
       SELECT start_time, end_time FROM appointments
       WHERE merchant_id = ${merchantId}::uuid
-        AND appointment_date = ${date}
-        AND status IN ('confirmed', 'pending_deposit')
+        AND start_time::date = ${date}::date
+        AND status IN ('confirmed', 'pending_deposit', 'booked')
     `.catch(() => []);
 
-    const bookedTimes = new Set(existingBookings.map((b) => b.start_time.slice(0, 5)));
+    const bookedTimes = new Set(
+      existingBookings.map((b) => new Date(b.start_time).toISOString().slice(11, 16)),
+    );
 
     const slots: AvailableTimeSlot[] = [];
     for (let h = startHour; h < endHour; h++) {
@@ -125,19 +128,36 @@ export class AppointmentBookingService {
   }): Promise<{ appointment: AppointmentRecord; depositRequired: number; paymentLink?: string; message: string }> {
     const { merchantId, customerId, customerName, customerPhone, serviceId, date, startTime, notes } = params;
 
-    // Distributed lock to prevent slot double booking
+    // Distributed lock to prevent slot double booking (best-effort when Redis quota is exhausted)
     const slotLock = `slot_lock:${merchantId}:${date}:${startTime}`;
-    const acquired = await redis.set(slotLock, '1', 'EX', 15, 'NX');
-    if (!acquired) {
-      throw new Error(`That time slot (${date} at ${startTime}) was just selected by someone else. Please choose another slot.`);
+    let acquiredRedisLock = false;
+    try {
+      const acquired = await redis.set(slotLock, '1', 'EX', 15, 'NX');
+      if (!acquired) {
+        throw new Error(`That time slot (${date} at ${startTime}) was just selected by someone else. Please choose another slot.`);
+      }
+      acquiredRedisLock = true;
+    } catch (lockErr: any) {
+      if (String(lockErr?.message || '').includes('just selected by someone else')) throw lockErr;
+      logger.warn(`[AppointmentBooking] Redis slot lock unavailable (${lockErr?.message}); continuing with DB insert`);
     }
 
     try {
-      // Fetch service info
-      const sRows = await sql`
-        SELECT * FROM merchant_services WHERE id = ${serviceId}::uuid AND merchant_id = ${merchantId}::uuid LIMIT 1
-      `.catch(() => []);
-      const service = sRows[0] || { name: 'Service Booking', price: 10000, duration_minutes: 60, deposit_required: 2000 };
+      // Fetch service info from real `services` table & merchant profile
+      const [sRows, mRows] = await Promise.all([
+        sql<{ id: string; name: string; price: number; duration_minutes: number; description: string | null }[]>`
+          SELECT id, name, price, duration_minutes, description
+          FROM services
+          WHERE (id::text = ${serviceId} OR name ILIKE ${serviceId}) AND merchant_id = ${merchantId}::uuid
+          LIMIT 1
+        `.catch(() => []),
+        sql<{ name: string; bank_details: any }[]>`
+          SELECT name, bank_details FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
+        `.catch(() => []),
+      ]);
+      const service = sRows[0] || { id: serviceId, name: 'Service Booking', price: 10000, duration_minutes: 60, description: null };
+      const merchantName = mRows[0]?.name || 'Biblio Store';
+      const bankDetails = mRows[0]?.bank_details || {};
 
       const durationMinutes = Number(service.duration_minutes || 60);
       const [sh, sm] = startTime.split(':').map(Number);
@@ -146,13 +166,15 @@ export class AppointmentBookingService {
       const em = totalMinutes % 60;
       const endTime = `${eh < 10 ? '0' : ''}${eh}:${em < 10 ? '0' : ''}${em}`;
 
+      const startIso = new Date(`${date}T${startTime}:00Z`).toISOString();
+      const endIso = new Date(`${date}T${endTime}:00Z`).toISOString();
+
       // Check slot conflict in DB
       const conflict = await sql`
         SELECT id FROM appointments
         WHERE merchant_id = ${merchantId}::uuid
-          AND appointment_date = ${date}
-          AND start_time = ${startTime}
-          AND status IN ('confirmed', 'pending_deposit')
+          AND start_time = ${startIso}::timestamptz
+          AND status IN ('confirmed', 'pending_deposit', 'booked')
         LIMIT 1
       `.catch(() => []);
 
@@ -160,34 +182,65 @@ export class AppointmentBookingService {
         throw new Error(`Time slot ${date} at ${startTime} is already booked.`);
       }
 
-      const depositRequired = Number(service.deposit_required || 0);
-      const initialStatus = depositRequired > 0 ? 'pending_deposit' : 'confirmed';
+      const depositRequired = 0;
+      const initialStatus = 'confirmed';
       const appointmentId = `APT-${Date.now().toString(36).toUpperCase()}`;
 
+      const renderedCard = await renderServiceRequestImage({
+        merchantName,
+        referenceId: appointmentId,
+        serviceTitle: service.name,
+        serviceCategory: service.description || undefined,
+        customerName,
+        customerPhone,
+        items: [{ name: `${service.name} (${durationMinutes} mins)`, quantity: 1, unitPriceNgn: Number(service.price) }],
+        scheduledFor: `${date} at ${startTime}`,
+        fulfillmentType: 'service_booking',
+        totalNgn: Number(service.price),
+        depositRequiredNgn: depositRequired,
+        paymentAccount: bankDetails?.accountNumber
+          ? {
+              bankName: bankDetails.bankName || 'Providus Bank',
+              accountNumber: bankDetails.accountNumber,
+              accountName: bankDetails.accountName || merchantName,
+            }
+          : undefined,
+        statusLabel: 'BOOKING CONFIRMED',
+        notes,
+      });
+
+      const resolvedServiceUuid = /^[0-9a-f-]{36}$/i.test(String(service.id)) ? String(service.id) : null;
       await sql`
         INSERT INTO appointments (
-          id, appointment_number, merchant_id, customer_id, customer_name, customer_phone,
-          service_id, service_name, appointment_date, start_time, end_time, total_price,
-          deposit_paid, status, notes, created_at, updated_at
+          id, appointment_number, merchant_id, customer_id,
+          service_id, title, start_time, end_time, status, notes, image_url, created_at
         ) VALUES (
-          gen_random_uuid(), ${appointmentId}, ${merchantId}::uuid, ${customerId}, ${customerName}, ${customerPhone},
-          ${serviceId}::uuid, ${service.name}, ${date}, ${startTime}, ${endTime}, ${service.price},
-          0, ${initialStatus}, ${notes || null}, now(), now()
+          gen_random_uuid(), ${appointmentId}, ${merchantId}::uuid, ${customerId},
+          ${resolvedServiceUuid}::uuid, ${service.name}, ${startIso}::timestamptz, ${endIso}::timestamptz,
+          ${initialStatus}, ${notes || null}, ${renderedCard.imageUrl}, now()
         )
       `;
 
-      let paymentLink: string | undefined;
-      let message = `✅ Appointment booked for ${service.name} on ${date} at ${startTime}!`;
+      await sql`
+        INSERT INTO document_renders (
+          merchant_id, customer_id, doc_type, reference_id, image_url, local_path, sha256, metadata
+        ) VALUES (
+          ${merchantId}::uuid, ${customerPhone}, 'service_request', ${appointmentId},
+          ${renderedCard.imageUrl}, ${renderedCard.localPath}, ${renderedCard.sha256},
+          ${jsonb({ serviceName: service.name, date, startTime, totalPrice: Number(service.price) })}
+        )
+      `.catch(() => {});
 
-      if (depositRequired > 0) {
-        paymentLink = `https://checkout.biblio.africa/deposit/${appointmentId.toLowerCase()}`;
-        message = `📅 Appointment reserved for ${service.name} on ${date} at ${startTime}.\n` +
-          `A booking deposit of ₦${depositRequired.toLocaleString()} is required to confirm your slot.\n` +
-          `Pay here: ${paymentLink}`;
+      const paymentLink = `https://checkout.biblio.africa/booking/${appointmentId.toLowerCase()}`;
+      const message = `${service.name} confirmed for ${date} at ${startTime}. Booking ref: ${appointmentId}`;
+
+      if (/\d{7,}/.test(customerPhone) && process.env.NODE_ENV !== 'test') {
+        await sendCustomerMessage(
+          { toPhone: customerPhone, mediaUrl: renderedCard.imageUrl, text: message },
+          undefined,
+          merchantId,
+        ).catch(() => {});
       }
-
-      // Notify customer
-      await sendCustomerMessage({ toPhone: customerPhone, text: message }, undefined, merchantId).catch(() => {});
 
       const record: AppointmentRecord = {
         id: appointmentId,
@@ -212,7 +265,9 @@ export class AppointmentBookingService {
         message,
       };
     } finally {
-      await redis.del(slotLock);
+      if (acquiredRedisLock) {
+        await redis.del(slotLock).catch(() => {});
+      }
     }
   }
 
@@ -220,12 +275,12 @@ export class AppointmentBookingService {
    * Cancel an appointment and notify both customer and merchant.
    */
   static async cancelAppointment(merchantId: string, appointmentId: string, reason?: string): Promise<{ success: boolean; message: string }> {
-    const rows = await sql<{ customer_phone: string; service_name: string; appointment_date: string; start_time: string }[]>`
+    const rows = await sql<{ customer_id: string; title: string | null; start_time: Date }[]>`
       UPDATE appointments
-      SET status = 'cancelled', updated_at = now()
+      SET status = 'cancelled'
       WHERE (appointment_number = ${appointmentId} OR id::text = ${appointmentId})
         AND merchant_id = ${merchantId}::uuid
-      RETURNING customer_phone, service_name, appointment_date, start_time
+      RETURNING customer_id, title, start_time
     `;
 
     if (!rows[0]) {
@@ -233,8 +288,10 @@ export class AppointmentBookingService {
     }
 
     const apt = rows[0];
-    const message = `Your appointment for ${apt.service_name} on ${apt.appointment_date} at ${apt.start_time} has been cancelled.${reason ? ` Reason: ${reason}` : ''}`;
-    await sendCustomerMessage({ toPhone: apt.customer_phone, text: message }, undefined, merchantId).catch(() => {});
+    const message = `Your appointment for ${apt.title || 'your booking'} on ${new Date(apt.start_time).toISOString().slice(0, 16).replace('T', ' ')} has been cancelled.${reason ? ` Reason: ${reason}` : ''}`;
+    if (apt.customer_id && process.env.NODE_ENV !== 'test') {
+      await sendCustomerMessage({ toPhone: apt.customer_id, text: message }, undefined, merchantId).catch(() => {});
+    }
 
     return { success: true, message: `Appointment ${appointmentId} cancelled successfully.` };
   }

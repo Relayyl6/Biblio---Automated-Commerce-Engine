@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import Groq from 'groq-sdk';
 import { loadNegotiatorEnv } from '@ace/shared/env.js';
 import { WatchTaskService } from './watchTaskService.js';
+import { meterGroqChatCompletion } from '../../../../../shared/ai-sdk/metering.js';
 
 const env = loadNegotiatorEnv();
 const groq = new Groq({ apiKey: env.GROQ_API_KEY || process.env.GROQ_API_KEY || '' });
@@ -154,22 +155,35 @@ export class InventoryManagementService {
     const p = product[0];
     const poNumber = `PO-${Date.now().toString(36).toUpperCase()}-${sku.slice(0, 4).toUpperCase()}`;
 
-    // Find supplier
+    // Find supplier (schema uses tenant_id + deleted_at + display_name/legal_name)
     let supplier: any = null;
     if (supplierId) {
       const supRows = await sql`
-        SELECT * FROM suppliers WHERE id = ${supplierId}::uuid AND merchant_id = ${merchantId}::uuid LIMIT 1
+        SELECT * FROM suppliers
+        WHERE id = ${supplierId}::uuid AND tenant_id = ${merchantId}::uuid AND deleted_at IS NULL
+        LIMIT 1
       `.catch(() => []);
       supplier = supRows[0];
     } else {
       const supRows = await sql`
-        SELECT * FROM suppliers WHERE merchant_id = ${merchantId}::uuid ORDER BY created_at ASC LIMIT 1
+        SELECT * FROM suppliers
+        WHERE tenant_id = ${merchantId}::uuid AND deleted_at IS NULL
+        ORDER BY created_at ASC
+        LIMIT 1
       `.catch(() => []);
       supplier = supRows[0];
     }
 
-    const supplierPhone = supplier?.phone || supplier?.whatsapp_phone || '+2348000000000';
-    const supplierName = supplier?.name || 'Authorized Supplier';
+    const supplierPhone =
+      supplier?.phone ||
+      supplier?.metadata?.contact_phone ||
+      supplier?.metadata?.channelId ||
+      "";
+    const supplierName =
+      supplier?.display_name ||
+      supplier?.legal_name ||
+      supplier?.metadata?.name ||
+      "Authorized Supplier";
 
     const poMessage = `Hello ${supplierName},\n\nOfficial Purchase Order from ${merchantId}:\n` +
       `PO Ref: ${poNumber}\n` +
@@ -220,15 +234,25 @@ export class InventoryManagementService {
     }
 
     const p = product[0];
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      throw new Error('Quantity must be a positive number.');
+    }
+    if (!Number.isFinite(supplierQuoteTotal) || supplierQuoteTotal < 0) {
+      throw new Error('Supplier quote total must be a valid non-negative number.');
+    }
+    const clampedTargetMargin = Math.min(99, Math.max(0, Number(targetMarginPercent) || 0));
     const unitCost = supplierQuoteTotal / quantity;
     const currentRetail = Number(p.price);
     const totalRevenue = currentRetail * quantity;
+    if (totalRevenue <= 0) {
+      throw new Error('Product retail price must be greater than zero to calculate margin.');
+    }
     const projectedProfit = totalRevenue - supplierQuoteTotal;
     const grossMargin = (projectedProfit / totalRevenue) * 100;
-    const meetsRule = grossMargin >= targetMarginPercent;
+    const meetsRule = grossMargin >= clampedTargetMargin;
 
     // Minimum retail price required to achieve target margin
-    const minRequiredRetail = unitCost / (1 - targetMarginPercent / 100);
+    const minRequiredRetail = unitCost / (1 - clampedTargetMargin / 100);
 
     return {
       sku: p.sku,
@@ -251,6 +275,7 @@ export class InventoryManagementService {
     merchantId: string;
     name: string;
     price: number;
+    floor?: number;
     stock?: number;
     category?: string;
     description?: string;
@@ -263,6 +288,7 @@ export class InventoryManagementService {
       merchantId,
       name,
       price,
+      floor,
       stock = 0,
       category = 'General',
       description = '',
@@ -276,10 +302,13 @@ export class InventoryManagementService {
     }
 
     const sku = params.sku || `SKU-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const floorVal = floor !== undefined && Number.isFinite(floor) && floor >= 0 ? Math.min(floor, price) : Math.round(price * 0.85);
+    const metaJson = jsonb({ floor: floorVal, floor_price: floorVal });
 
     const rows = await sql<ProductRecord[]>`
       INSERT INTO products (
         merchant_id,
+        tenant_id,
         sku,
         name,
         price,
@@ -289,12 +318,14 @@ export class InventoryManagementService {
         description,
         colors,
         sizes,
+        metadata,
         image_url,
         active,
         available,
         created_at,
         updated_at
       ) VALUES (
+        ${merchantId}::uuid,
         ${merchantId}::uuid,
         ${sku},
         ${name.trim()},
@@ -305,6 +336,7 @@ export class InventoryManagementService {
         ${jsonb({ text: description.trim() })},
         ${jsonb(colors)},
         ${sizes},
+        ${metaJson},
         ${imageUrl},
         true,
         true,
@@ -341,12 +373,13 @@ export class InventoryManagementService {
     sku: string;
     name?: string;
     price?: number;
+    floor?: number;
     stock?: number;
     stockDelta?: number;
     category?: string;
     description?: string;
   }): Promise<ProductRecord> {
-    const { merchantId, sku, name, price, stock, stockDelta, category, description } = params;
+    const { merchantId, sku, name, price, floor, stock, stockDelta, category, description } = params;
 
     const existing = await sql<ProductRecord[]>`
       SELECT * FROM products 
@@ -358,12 +391,16 @@ export class InventoryManagementService {
       throw new Error(`Product with SKU ${sku} does not exist`);
     }
 
-    const current = existing[0];
-    const newStock = stock !== undefined ? stock : stockDelta !== undefined ? Number(current.stock || 0) + stockDelta : current.stock;
+    const current = existing[0] as any;
+    const baseStock = Number(current.stock ?? current.quantity ?? 0);
+    const newStock = stock !== undefined ? stock : stockDelta !== undefined ? Math.max(0, baseStock + stockDelta) : baseStock;
     const newPrice = price !== undefined ? price : current.price;
     const newName = name !== undefined ? name.trim() : current.name;
     const newCategory = category !== undefined ? category.trim() : current.category;
     const newDesc = description !== undefined ? jsonb({ text: description }) : current.description;
+    const nextFloorPatch = floor !== undefined && Number.isFinite(floor) && floor >= 0
+      ? jsonb({ floor, floor_price: floor })
+      : null;
 
     const updated = await sql<ProductRecord[]>`
       UPDATE products
@@ -373,6 +410,7 @@ export class InventoryManagementService {
           quantity = ${newStock},
           category = ${newCategory},
           description = ${newDesc},
+          metadata = ${nextFloorPatch !== null ? sql`COALESCE(metadata, '{}'::jsonb) || ${nextFloorPatch}::jsonb` : sql`metadata`},
           available = ${newStock > 0},
           updated_at = now()
       WHERE id = ${current.id}::uuid
@@ -477,11 +515,21 @@ export class InventoryManagementService {
     ttlMinutes?: number;
   }): Promise<{ success: boolean; reservationId: string; expiresAt: string }> {
     const { merchantId, sku, quantity, customerId, ttlMinutes = 15 } = params;
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      throw new Error('Reservation quantity must be a positive integer.');
+    }
 
     const lockKey = `inv_lock:${merchantId}:${sku}`;
-    const acquired = await redis.set(lockKey, 'locked', 'EX', 10, 'NX');
-    if (!acquired) {
-      throw new Error('Stock is currently being updated by another customer. Please retry in a moment.');
+    let acquiredRedisLock = false;
+    try {
+      const acquired = await redis.set(lockKey, 'locked', 'EX', 10, 'NX');
+      if (!acquired) {
+        throw new Error('Stock is currently being updated by another customer. Please retry in a moment.');
+      }
+      acquiredRedisLock = true;
+    } catch (lockErr: any) {
+      if (String(lockErr?.message || '').includes('currently being updated')) throw lockErr;
+      logger.warn(`[InventoryManagementService] Redis lock unavailable (${lockErr?.message}); continuing with atomic SQL check`);
     }
 
     try {
@@ -495,52 +543,116 @@ export class InventoryManagementService {
         throw new Error(`Insufficient stock. Only ${p[0]?.stock || 0} units available.`);
       }
 
-      // Deduct available stock
-      await sql`
-        UPDATE products
-        SET stock = stock - ${quantity},
-            quantity = quantity - ${quantity},
+      // Deduct available stock atomically (prevents overselling even without Redis lock)
+      const deducted = await sql<{ id: string; prev_stock: number | null; prev_quantity: number | null }[]>`
+        WITH target AS (
+          SELECT id, stock, quantity
+          FROM products
+          WHERE id = ${p[0].id}::uuid
+            AND COALESCE(stock, quantity, 0) >= ${quantity}
+          FOR UPDATE
+        )
+        UPDATE products pr
+        SET stock = COALESCE(pr.stock, pr.quantity, 0) - ${quantity},
+            quantity = COALESCE(pr.quantity, pr.stock, 0) - ${quantity},
             updated_at = now()
-        WHERE id = ${p[0].id}::uuid
+        FROM target t
+        WHERE pr.id = t.id
+        RETURNING pr.id, t.stock AS prev_stock, t.quantity AS prev_quantity
       `;
+      if (deducted.length === 0) {
+        throw new Error('Insufficient stock after concurrent update. Please retry.');
+      }
 
       const reservationId = `RES-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
 
-      await redis.set(
-        `inv_reservation:${reservationId}`,
-        JSON.stringify({ merchantId, sku, quantity, customerId, expiresAt }),
-        'EX',
-        ttlMinutes * 60
-      );
+      try {
+        await redis.set(
+          `inv_reservation:${reservationId}`,
+          JSON.stringify({ merchantId, sku, quantity, customerId, expiresAt }),
+          'EX',
+          ttlMinutes * 60
+        );
+      } catch (err: any) {
+        logger.error('[InventoryManagementService] Could not persist reservation in Redis; rolling back stock decrement', {
+          reservationId,
+          merchantId,
+          sku,
+          quantity,
+          err: err?.message,
+        });
+        await sql`
+          UPDATE products
+          SET stock = ${deducted[0].prev_stock},
+              quantity = ${deducted[0].prev_quantity},
+              updated_at = now()
+          WHERE id = ${p[0].id}::uuid
+            AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+        `.catch((rollbackErr: any) => {
+          logger.error('[InventoryManagementService] Failed to roll back stock decrement after Redis failure', {
+            reservationId,
+            merchantId,
+            sku,
+            err: rollbackErr?.message,
+          });
+        });
+        throw new Error(`Failed to persist inventory reservation in Redis: ${err?.message || 'Redis unavailable'}`);
+      }
 
       logger.info('[InventoryManagementService] Reserved inventory', { reservationId, sku, quantity });
       return { success: true, reservationId, expiresAt };
     } finally {
-      await redis.del(lockKey);
+      if (acquiredRedisLock) {
+        await redis.del(lockKey).catch(() => {});
+      }
     }
   }
 
   /**
-   * Release reserved inventory back to available stock.
+   * Release reserved inventory back to available stock (atomic GETDEL + safe parse + optional merchantId check).
    */
-  static async releaseInventoryReservation(reservationId: string): Promise<boolean> {
-    const raw = await redis.get(`inv_reservation:${reservationId}`);
+  static async releaseInventoryReservation(reservationId: string, callerMerchantId?: string): Promise<boolean> {
+    const key = `inv_reservation:${reservationId}`;
+    let raw: string | null = null;
+    try {
+      raw = await (typeof (redis as any).getdel === 'function'
+        ? (redis as any).getdel(key)
+        : redis.get(key));
+      if (raw && typeof (redis as any).getdel !== 'function') {
+        await redis.del(key).catch(() => {});
+      }
+    } catch (err: any) {
+      logger.warn('[InventoryManagementService] Redis unavailable releasing reservation', { reservationId, err: err?.message });
+      return false;
+    }
     if (!raw) return false;
 
-    const data = JSON.parse(raw);
-    const { merchantId, sku, quantity } = data;
+    let data: any = null;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      logger.warn('[InventoryManagementService] Corrupt reservation payload', { reservationId });
+      return false;
+    }
+    const { merchantId, sku, quantity } = data || {};
+    if (!merchantId || !sku || !Number.isFinite(Number(quantity)) || Number(quantity) <= 0) {
+      return false;
+    }
+    if (callerMerchantId && merchantId !== callerMerchantId) {
+      logger.warn('[InventoryManagementService] Cross-tenant releaseInventoryReservation blocked', { reservationId, callerMerchantId, merchantId });
+      return false;
+    }
 
     await sql`
       UPDATE products
-      SET stock = stock + ${quantity},
-          quantity = quantity + ${quantity},
+      SET stock = COALESCE(stock, 0) + ${Number(quantity)},
+          quantity = COALESCE(quantity, 0) + ${Number(quantity)},
           updated_at = now()
       WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
         AND sku = ${sku}
     `;
 
-    await redis.del(`inv_reservation:${reservationId}`);
     logger.info('[InventoryManagementService] Released inventory reservation', { reservationId, sku, quantity });
     return true;
   }
@@ -558,23 +670,31 @@ export class InventoryManagementService {
 
     let updatedRows: any[] = [];
     if (percentageDelta !== undefined) {
+      if (!Number.isFinite(percentageDelta) || percentageDelta <= -95 || percentageDelta > 500) {
+        throw new Error('Percentage delta must be between -95% and +500%.');
+      }
       const multiplier = 1 + percentageDelta / 100;
       updatedRows = await sql`
         UPDATE products
-        SET price = ROUND((price * ${multiplier})::numeric, -2),
+        SET price = GREATEST(100, ROUND((price * ${multiplier})::numeric, -2)),
             updated_at = now()
         WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
-          AND active = true
+          AND deleted_at IS NULL
+          AND COALESCE(available, active, true) = true
           ${category ? sql`AND category ILIKE ${category}` : sql``}
         RETURNING id
       `;
     } else if (fixedDelta !== undefined) {
+      if (!Number.isFinite(fixedDelta)) {
+        throw new Error('Fixed delta must be a finite number.');
+      }
       updatedRows = await sql`
         UPDATE products
         SET price = GREATEST(100, price + ${fixedDelta}),
             updated_at = now()
         WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
-          AND active = true
+          AND deleted_at IS NULL
+          AND COALESCE(available, active, true) = true
           ${category ? sql`AND category ILIKE ${category}` : sql``}
         RETURNING id
       `;
@@ -614,13 +734,21 @@ Extract structured JSON strictly with:
 
     let extracted: any = {};
     try {
-      const completion = await groq.chat.completions.create({
-        model: GROQ_MODEL,
-        messages: [{ role: 'system', content: systemPrompt }],
-        response_format: { type: 'json_object' },
-        temperature: 0.1,
-      });
-      extracted = JSON.parse(completion.choices[0]?.message?.content || '{}');
+      const completion = await meterGroqChatCompletion(
+        { merchantId, feature: 'inventory_extract' },
+        () => groq.chat.completions.create({
+          model: GROQ_MODEL,
+          messages: [{ role: 'system', content: systemPrompt }],
+          response_format: { type: 'json_object' },
+          max_tokens: 2048,
+          temperature: 0.1,
+        }),
+      );
+      const rawContent = completion.choices[0]?.message?.content?.trim();
+      if (!rawContent) {
+        throw new Error('Empty JSON completion from Groq in extractAndEnrichProduct');
+      }
+      extracted = JSON.parse(rawContent);
     } catch {
       extracted = {
         title: rawText.slice(0, 50),
@@ -700,14 +828,22 @@ Extract structured JSON strictly with:
       const prodCat = category || pRows[0]?.category || 'General';
 
       const prompt = `Write a compelling 2-sentence Nigerian social commerce description and 4 tags for product: ${prodName} (Category: ${prodCat}). Return JSON: {"description": "...", "tags": ["tag1", "tag2"]}`;
-      const completion = await groq.chat.completions.create({
-        model: GROQ_MODEL,
-        messages: [{ role: 'system', content: prompt }],
-        response_format: { type: 'json_object' },
-        temperature: 0.3,
-      });
+      const completion = await meterGroqChatCompletion(
+        { merchantId, feature: 'inventory_description_enrichment' },
+        () => groq.chat.completions.create({
+          model: GROQ_MODEL,
+          messages: [{ role: 'system', content: prompt }],
+          response_format: { type: 'json_object' },
+          max_tokens: 2048,
+          temperature: 0.3,
+        }),
+      );
 
-      const parsed = JSON.parse(completion.choices[0]?.message?.content || '{}');
+      const rawContent = completion.choices[0]?.message?.content?.trim();
+      if (!rawContent) {
+        throw new Error('Empty JSON completion from Groq in enrichCatalogWithAI');
+      }
+      const parsed = JSON.parse(rawContent);
       return {
         description: parsed.description || defaultDesc,
         tags: Array.isArray(parsed.tags) ? parsed.tags : defaultTags,

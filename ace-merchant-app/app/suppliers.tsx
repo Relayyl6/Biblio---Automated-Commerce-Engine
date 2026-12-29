@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Pressable, Switch } from 'react-native';
+import { View, Text, ScrollView, Pressable, Switch, RefreshControl } from 'react-native';
 import { useColorScheme } from 'nativewind';
 import { Users, Plus, Link2, MessageCircle, Camera, Send, Edit2, Trash2 } from 'lucide-react-native';
 import Animated, { FadeInDown } from 'react-native-reanimated';
@@ -14,6 +14,8 @@ import { PanelField } from '../src/components/PanelField';
 import { ConfirmDialog } from '../src/components/ConfirmDialog';
 import { useSuppliers, useAddSupplier, useUpdateSupplier, useDeleteSupplier } from '../src/api/client';
 import { LoadingScreen } from '../src/components/LoadingScreen';
+import { useAlert } from '../src/store/alertStore';
+import { safeHaptics } from '../src/utils/sanitizers';
 
 type ChannelType = 'whatsapp_group' | 'whatsapp_direct' | 'telegram_channel' | 'ig_dm';
 
@@ -45,8 +47,9 @@ export default function SuppliersScreen() {
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
+  const alert = useAlert();
 
-  const { data: nodes, isLoading } = useSuppliers();
+  const { data: nodes, isLoading, refetch, isRefetching } = useSuppliers();
   const addMutation = useAddSupplier();
   const updateMutation = useUpdateSupplier();
   const deleteMutation = useDeleteSupplier();
@@ -105,36 +108,49 @@ export default function SuppliersScreen() {
     const channelType = LABEL_TO_TYPE[form.type] ?? 'whatsapp_group';
 
     const payload = {
-      name: form.name,
+      name: form.name.trim(),
       channelType,
-      channelId: form.link,
+      channelId: form.link.trim(),
       categories,
       autoRestockEnabled: form.autoRestockEnabled,
     };
 
-    if (editingId) {
-      await updateMutation.mutateAsync({ id: editingId, ...payload });
-    } else {
-      await addMutation.mutateAsync(payload);
+    try {
+      if (editingId) {
+        await updateMutation.mutateAsync({ id: editingId, ...payload });
+      } else {
+        await addMutation.mutateAsync(payload);
+      }
+      closePanel();
+      alert.success('Supplier Saved', `"${payload.name}" updated.`);
+    } catch (err: any) {
+      alert.error('Save Failed', err?.response?.data?.error || err?.message || 'Could not save supplier.');
     }
-    closePanel();
   };
 
   const confirmDelete = async () => {
-    if (pendingDeleteId) {
+    if (!pendingDeleteId) return;
+    try {
       await deleteMutation.mutateAsync(pendingDeleteId);
+      setPendingDeleteId(null);
+      alert.success('Supplier Removed', 'Supplier node deleted.');
+    } catch (err: any) {
+      alert.error('Delete Failed', err?.response?.data?.error || err?.message || 'Could not delete supplier.');
     }
-    setPendingDeleteId(null);
   };
 
   const handleSoftDelete = async () => {
-    if (pendingDeleteId) {
+    if (!pendingDeleteId) return;
+    try {
       await updateMutation.mutateAsync({
         id: pendingDeleteId,
         autoRestockEnabled: false,
       });
+      setPendingDeleteId(null);
+      alert.success('Auto-Restock Paused', 'Supplier stays saved with auto-restock paused.');
+    } catch (err: any) {
+      alert.error('Update Failed', err?.response?.data?.error || err?.message || 'Could not pause supplier.');
     }
-    setPendingDeleteId(null);
   };
 
   const canSubmit = form.name.trim().length > 0 && !addMutation.isPending && !updateMutation.isPending;
@@ -144,8 +160,8 @@ export default function SuppliersScreen() {
       <ScreenHeader
         title="Procurement Nodes"
         rightAction={
-          <Pressable onPress={openAddPanel} style={{ backgroundColor: c.accent, ...shadows.sm }} className="w-10 h-10 rounded-full items-center justify-center active:opacity-80">
-            <Plus size={20} color={isDark ? '#090A0C' : '#FFFFFF'} />
+          <Pressable onPress={() => { safeHaptics.impact(); openAddPanel(); }} style={{ backgroundColor: c.accent, ...shadows.sm }} className="w-10 h-10 rounded-full items-center justify-center active:opacity-80">
+            <Plus size={20} color="#FFFFFF" />
           </Pressable>
         }
       />
@@ -153,7 +169,19 @@ export default function SuppliersScreen() {
         <SearchBar value={searchQuery} onChangeText={setSearchQuery} placeholder="Search suppliers, groups, categories..." variant="pill" />
       </View>
 
-      <ScrollView className="flex-1 pt-2" contentContainerStyle={{ paddingBottom: 100 }}>
+      <ScrollView
+        className="flex-1 pt-2"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: 110 }}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefetching}
+            onRefresh={() => { void refetch(); }}
+            tintColor={c.accent}
+            colors={[c.accent]}
+          />
+        }
+      >
         <View className="px-4 mb-4 flex-row justify-between items-center">
           <Text style={{ color: c.textSecondary }} className="text-sm font-bold uppercase tracking-wider">
             Connected Sourcing Channels
@@ -164,7 +192,7 @@ export default function SuppliersScreen() {
         </View>
 
         {filteredNodes.length === 0 ? (
-          <EmptyState icon={Users} title="No procurement nodes" subtitle="Add a WhatsApp group link or supplier contact to enable auto-restock." actionLabel="Add a node" onAction={openAddPanel} />
+          <EmptyState beanState="waiting" title="No supplier contacts yet" subtitle="Add a supplier WhatsApp group or phone number so I can ask for restock quotes." actionLabel="Add supplier" onAction={openAddPanel} />
         ) : (
           filteredNodes.map((node, index) => {
             const Icon = getIconForType(node.channelType);
@@ -182,6 +210,11 @@ export default function SuppliersScreen() {
                           {TYPE_LABELS[node.channelType] || 'Unknown'}
                         </Text>
                       </View>
+                      {node.channelId ? (
+                        <Text style={{ color: c.textTertiary }} className="text-xs mt-1" numberOfLines={1}>
+                          {node.channelId}
+                        </Text>
+                      ) : null}
                     </View>
                     <View className="flex-row">
                       <Pressable
@@ -212,10 +245,27 @@ export default function SuppliersScreen() {
                   </View>
 
                   <View style={{ borderTopWidth: 1, borderTopColor: c.border }} className="pt-4 flex-row justify-between items-center">
-                    <Text style={{ color: c.textPrimary }} className="text-sm font-medium">
-                      Auto-Restock Authority
-                    </Text>
-                    <StatusPill label={node.autoRestockEnabled ? 'ACTIVE' : 'PAUSED'} tone={node.autoRestockEnabled ? 'success' : 'neutral'} />
+                    <View className="flex-1 pr-3">
+                      <Text style={{ color: c.textPrimary }} className="text-sm font-medium">
+                        Auto-Restock Authority
+                      </Text>
+                      <Text style={{ color: c.textTertiary }} className="text-[11px] mt-0.5">
+                        {node.autoRestockEnabled ? 'Active — can request quotes when low' : 'Paused — standby only'}
+                      </Text>
+                    </View>
+                    <Switch
+                      value={Boolean(node.autoRestockEnabled)}
+                      onValueChange={async (next) => {
+                        safeHaptics.impact();
+                        try {
+                          await updateMutation.mutateAsync({ id: node.id, autoRestockEnabled: next });
+                        } catch (err: any) {
+                          alert.error('Update Failed', err?.response?.data?.error || err?.message || 'Could not update supplier.');
+                        }
+                      }}
+                      trackColor={{ false: c.border, true: c.accent }}
+                      thumbColor={c.surface}
+                    />
                   </View>
                 </View>
               </Animated.View>
@@ -273,7 +323,7 @@ export default function SuppliersScreen() {
             style={{ backgroundColor: canSubmit ? c.accent : c.surfaceAlt }}
             className="py-3.5 rounded-xl items-center active:opacity-80 mt-2"
           >
-            <Text style={{ color: canSubmit ? (isDark ? '#090A0C' : '#FFFFFF') : c.textTertiary }} className="font-bold text-sm">
+            <Text style={{ color: canSubmit ? '#FFFFFF' : c.textTertiary }} className="font-bold text-sm">
               {editingId ? 'Save Changes' : 'Register Node'}
             </Text>
           </Pressable>
@@ -285,8 +335,8 @@ export default function SuppliersScreen() {
         title="Remove Procurement Node"
         message="Choose whether to pause auto-restocking (soft-delete / keep channel on standby) or permanently remove this supplier node."
         itemName={safeNodes.find((s) => s.id === pendingDeleteId)?.name}
-        confirmLabel="🗑️ Permanently Delete"
-        softDeleteLabel="⏸️ Pause Channel (Soft Delete)"
+        confirmLabel="Permanently Delete"
+        softDeleteLabel="Pause Channel (Standby)"
         onSoftDelete={handleSoftDelete}
         onConfirm={confirmDelete}
         onCancel={() => setPendingDeleteId(null)}

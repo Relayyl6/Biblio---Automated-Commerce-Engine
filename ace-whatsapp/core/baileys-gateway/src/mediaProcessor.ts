@@ -24,6 +24,7 @@ import Groq from "groq-sdk";
 import { toFile } from "groq-sdk";
 import P from "pino";
 import type { MessageContent } from "@ace/shared/types";
+import { recordLlmCall } from "../../../../shared/ai-sdk/metering.js";
 
 const logger = P({ level: "info" });
 
@@ -321,7 +322,7 @@ export async function downloadAndTranscribe(
  * Handles diverse MIME types (OGG/Opus, M4A, AAC, MP3, AMR, WAV, WebM).
  * Enforces a 25MB ceiling and a 20s transcription timeout.
  */
-export async function transcribeBuffer(buffer: Buffer, mimetype?: string): Promise<string | null> {
+export async function transcribeBuffer(buffer: Buffer, mimetype?: string, merchantId?: string): Promise<string | null> {
   const client = getGroq();
   if (!client) {
     logger.warn("GROQ_API_KEY not set — skipping transcription");
@@ -371,6 +372,7 @@ export async function transcribeBuffer(buffer: Buffer, mimetype?: string): Promi
 
     const file = await toFile(buffer, filename, { type: contentType });
 
+    const whisperStart = Date.now();
     // Protect transcription with a 20-second timeout to avoid pipeline starvation
     const transcriptionPromise = client.audio.transcriptions.create({
       file,
@@ -382,6 +384,17 @@ export async function transcribeBuffer(buffer: Buffer, mimetype?: string): Promi
     const result = await withTimeout(transcriptionPromise, 20_000, "Groq Whisper transcription");
 
     const text = typeof result === "string" ? result : (result as any).text ?? "";
+    if (merchantId && text.trim()) {
+      await recordLlmCall({
+        merchantId,
+        feature: "whatsapp_whisper_audio",
+        provider: "groq",
+        modelId: "whisper-large-v3-turbo",
+        inputTokens: Math.max(20, Math.ceil(buffer.length / 4096)),
+        outputTokens: Math.max(8, Math.ceil(text.length / 4)),
+        latencyMs: Date.now() - whisperStart,
+      }).catch(() => {});
+    }
     logger.info({ chars: text.length, filename }, "Audio transcribed via Groq Whisper");
     return text.trim() || null;
   } catch (err: any) {

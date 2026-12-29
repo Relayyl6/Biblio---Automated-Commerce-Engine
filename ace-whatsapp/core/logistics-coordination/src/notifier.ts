@@ -1,13 +1,10 @@
-import { Queue } from 'bullmq';
-import { redis } from '@ace/shared/clients.js';
+import { createQueue } from '@ace/shared/pgQueue.js';
 import P from 'pino';
 
 const logger = P({ level: process.env.LOG_LEVEL || 'info' });
 
 // We publish to the comms-router outbound queue to securely send WhatsApp messages
-export const outboundQueue = new Queue('outbound_messages', {
-  connection: { ...redis.options, maxRetriesPerRequest: null }
-});
+export const outboundQueue = createQueue('outbound_messages');
 
 export async function notifyCustomerOfDispatch(
   merchantId: string, 

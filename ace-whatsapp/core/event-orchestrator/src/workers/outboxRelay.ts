@@ -1,15 +1,18 @@
 import { logger } from "@ace/shared/logger.js";
-import { sql, redis } from "@ace/shared/clients.js";
-import { Queue } from "bullmq";
+import { sql } from "@ace/shared/clients.js";
+import { createQueue } from "@ace/shared/pgQueue.js";
+
+let outboxLockedAtEnsured = false;
+async function ensureOutboxLockedAtColumn() {
+  if (outboxLockedAtEnsured) return;
+  await sql`ALTER TABLE IF EXISTS outbox_events ADD COLUMN IF NOT EXISTS locked_at TIMESTAMPTZ`;
+  outboxLockedAtEnsured = true;
+}
 
 export async function setupOutboxRelay() {
-  const domainQueue = new Queue("domain-events", {
-    connection: { ...redis.options, maxRetriesPerRequest: null },
-  });
+  const domainQueue = createQueue("domain-events");
 
-  const dlqQueue = new Queue("domain-events-dlq", {
-    connection: { ...redis.options, maxRetriesPerRequest: null },
-  });
+  const dlqQueue = createQueue("domain-events-dlq");
 
   logger.log("[OutboxRelay] Initializing Outbox polling mechanism with backpressure, DLQ & exponential backoff retry...");
 
@@ -22,15 +25,21 @@ export async function setupOutboxRelay() {
     isPolling = true;
 
     try {
-      // 0. Recover stalled events stuck in 'processing' for > 2 minutes (e.g. from a crashed pod)
+      await ensureOutboxLockedAtColumn().catch((e: any) =>
+        logger.warn(`[OutboxRelay] Notice ensuring outbox_events.locked_at: ${e.message}`)
+      );
+
+      // 0. Recover stalled events stuck in 'processing' for > 2 minutes (using locked_at, never created_at alone)
       // Retryable events are restored to pending with a short backoff; exhausted events go to dead_letter
       await sql`
         UPDATE outbox_events
         SET status = 'pending',
+            locked_at = NULL,
             retry_count = COALESCE(retry_count, 0) + 1,
             next_retry_at = NOW() + INTERVAL '10 seconds'
         WHERE status = 'processing'
-          AND created_at < NOW() - INTERVAL '2 minutes'
+          AND locked_at IS NOT NULL
+          AND locked_at < NOW() - INTERVAL '2 minutes'
           AND COALESCE(retry_count, 0) < COALESCE(max_retries, 3);
       `.catch((e: any) =>
         logger.warn(`[OutboxRelay] Notice recovering stale processing events: ${e.message}`)
@@ -39,9 +48,11 @@ export async function setupOutboxRelay() {
       await sql`
         UPDATE outbox_events
         SET status = 'dead_letter',
+            locked_at = NULL,
             last_error = 'Stalled in processing state > 2 minutes and exceeded maximum retries'
         WHERE status = 'processing'
-          AND created_at < NOW() - INTERVAL '2 minutes'
+          AND locked_at IS NOT NULL
+          AND locked_at < NOW() - INTERVAL '2 minutes'
           AND COALESCE(retry_count, 0) >= COALESCE(max_retries, 3);
       `.catch(() => {});
 
@@ -68,7 +79,7 @@ export async function setupOutboxRelay() {
         max_retries: number | null;
       }[]>`
         UPDATE outbox_events 
-        SET status = 'processing' 
+        SET status = 'processing', locked_at = NOW() 
         WHERE id IN (
           SELECT id FROM outbox_events 
           WHERE status = 'pending'
@@ -81,7 +92,7 @@ export async function setupOutboxRelay() {
       `;
 
       if (events.length > 0) {
-        logger.log(`[OutboxRelay] Found ${events.length} pending outbox events. Relaying to BullMQ...`);
+        logger.log(`[OutboxRelay] Found ${events.length} pending outbox events. Relaying to queue...`);
 
         const processedIds: string[] = [];
 
@@ -110,6 +121,7 @@ export async function setupOutboxRelay() {
               await sql`
                 UPDATE outbox_events
                 SET status = 'dead_letter',
+                    locked_at = NULL,
                     retry_count = ${newRetryCount},
                     last_error = ${errorMsg}
                 WHERE id = ${evt.id}::uuid
@@ -135,6 +147,7 @@ export async function setupOutboxRelay() {
               await sql`
                 UPDATE outbox_events
                 SET status = 'pending',
+                    locked_at = NULL,
                     retry_count = ${newRetryCount},
                     next_retry_at = NOW() + (${backoffSec} * INTERVAL '1 second'),
                     last_error = ${errorMsg}
@@ -153,8 +166,8 @@ export async function setupOutboxRelay() {
         if (processedIds.length > 0) {
           await sql`
             UPDATE outbox_events 
-            SET status = 'processed', published_at = NOW(), last_error = NULL 
-            WHERE id = ANY(${processedIds})
+            SET status = 'processed', locked_at = NULL, published_at = NOW(), last_error = NULL 
+            WHERE id = ANY(${processedIds}::uuid[])
           `;
         }
 

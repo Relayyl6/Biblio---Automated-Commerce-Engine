@@ -306,10 +306,8 @@ export const marketingHandlers: Record<string, (merchantId: string, args: any) =
   send_bulk_whatsapp: async (merchantId: string, args: any) => {
     try {
       const { recipients, message } = args;
-      const { Queue } = await import("bullmq");
-      const outboundQueue = new Queue("outbound-messages", {
-        connection: { ...redis.options, maxRetriesPerRequest: null }
-      });
+      const { createQueue } = await import("@ace/shared/pgQueue.js");
+      const outboundQueue = createQueue("outbound_messages");
       
       let delayMs = 0;
       let queued = 0;
@@ -558,9 +556,13 @@ export const marketingHandlers: Record<string, (merchantId: string, args: any) =
 
     const BAILEYS_GATEWAY_URL = process.env.BAILEYS_GATEWAY_URL ?? "http://localhost:3005";
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (process.env.INTERNAL_SERVICE_SECRET) {
+        headers["x-internal-secret"] = process.env.INTERNAL_SERVICE_SECRET;
+      }
       const res = await fetch(`${BAILEYS_GATEWAY_URL}/status/${vendorId}/post-now`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ sku })
       });
       const data = await res.json() as any;
@@ -627,10 +629,8 @@ Price: ${formattedPrice}
       `.catch(() => []);
       const vendorId = vendorRows[0]?.id || merchantId;
 
-      const { Queue } = await import("bullmq");
-      const statusQueue = new Queue("status-posts", {
-        connection: { ...redis.options, maxRetriesPerRequest: null }
-      });
+      const { createQueue } = await import("@ace/shared/pgQueue.js");
+      const statusQueue = createQueue("status-posts");
 
       const scheduledList: string[] = [];
       let delayMs = 0;

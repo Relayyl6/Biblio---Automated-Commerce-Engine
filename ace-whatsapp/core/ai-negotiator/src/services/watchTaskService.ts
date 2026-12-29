@@ -194,15 +194,16 @@ export class WatchTaskService {
    */
   static async updateWatchTask(params: {
     taskId: string;
+    merchantId: string;
     customerId?: string;
     newCriteria?: Partial<WatchTaskCriteria>;
     newExpiry?: string;
   }): Promise<CustomerWatchTask | null> {
-    const { taskId, customerId, newCriteria, newExpiry } = params;
+    const { taskId, merchantId, customerId, newCriteria, newExpiry } = params;
 
     const existingRows = customerId
-      ? await sql<CustomerWatchTask[]>`SELECT * FROM customer_watch_tasks WHERE id = ${taskId}::uuid AND customer_id = ${customerId}`
-      : await sql<CustomerWatchTask[]>`SELECT * FROM customer_watch_tasks WHERE id = ${taskId}::uuid`;
+      ? await sql<CustomerWatchTask[]>`SELECT * FROM customer_watch_tasks WHERE id = ${taskId}::uuid AND merchant_id = ${merchantId}::uuid AND customer_id = ${customerId}`
+      : await sql<CustomerWatchTask[]>`SELECT * FROM customer_watch_tasks WHERE id = ${taskId}::uuid AND merchant_id = ${merchantId}::uuid`;
 
     if (!existingRows[0]) {
       return null;
@@ -221,7 +222,7 @@ export class WatchTaskService {
       SET criteria = ${jsonb(mergedCriteria)},
           expiry = ${updatedExpiry},
           updated_at = now()
-      WHERE id = ${taskId}::uuid
+      WHERE id = ${taskId}::uuid AND merchant_id = ${merchantId}::uuid
       RETURNING *
     `;
 
@@ -230,20 +231,20 @@ export class WatchTaskService {
   }
 
   /**
-   * Cancel a watch task
+   * Cancel a watch task (strictly merchant-scoped)
    */
-  static async cancelWatchTask(taskId: string, customerId?: string): Promise<{ success: boolean; task: CustomerWatchTask | null }> {
+  static async cancelWatchTask(taskId: string, merchantId: string, customerId?: string): Promise<{ success: boolean; task: CustomerWatchTask | null }> {
     const rows = customerId
       ? await sql<CustomerWatchTask[]>`
           UPDATE customer_watch_tasks
           SET status = 'cancelled', updated_at = now()
-          WHERE id = ${taskId}::uuid AND customer_id = ${customerId}
+          WHERE id = ${taskId}::uuid AND merchant_id = ${merchantId}::uuid AND customer_id = ${customerId}
           RETURNING *
         `
       : await sql<CustomerWatchTask[]>`
           UPDATE customer_watch_tasks
           SET status = 'cancelled', updated_at = now()
-          WHERE id = ${taskId}::uuid
+          WHERE id = ${taskId}::uuid AND merchant_id = ${merchantId}::uuid
           RETURNING *
         `;
 
@@ -459,24 +460,28 @@ export class WatchTaskService {
       })
     ).catch(() => {});
 
-    // Update task status in database if taskId was provided
+    // Update task status in database if taskId was provided (tenant-scoped)
     if (taskId) {
       const task = await sql<CustomerWatchTask[]>`
-        SELECT * FROM customer_watch_tasks WHERE id = ${taskId}::uuid LIMIT 1
+        SELECT * FROM customer_watch_tasks
+        WHERE id = ${taskId}::uuid AND merchant_id = ${merchantId}::uuid AND customer_id = ${customerId}
+        LIMIT 1
       `;
-      const isOngoing = task[0]?.criteria?.ongoing === true;
+      if (task.length > 0) {
+        const isOngoing = task[0]?.criteria?.ongoing === true;
 
-      await sql`
-        UPDATE customer_watch_tasks
-        SET status = ${isOngoing ? 'active' : 'fulfilled'},
-            matched_items = ${jsonb(items)},
-            notification_sent = true,
-            notification_sent_at = now(),
-            last_checked_at = now(),
-            updated_at = now()
-        WHERE id = ${taskId}::uuid
-      `;
-      logger.info('[WatchTaskService] Marked watch task notified/fulfilled', { taskId, isOngoing });
+        await sql`
+          UPDATE customer_watch_tasks
+          SET status = ${isOngoing ? 'active' : 'fulfilled'},
+              matched_items = ${jsonb(items)},
+              notification_sent = true,
+              notification_sent_at = now(),
+              last_checked_at = now(),
+              updated_at = now()
+          WHERE id = ${taskId}::uuid AND merchant_id = ${merchantId}::uuid AND customer_id = ${customerId}
+        `;
+        logger.info('[WatchTaskService] Marked watch task notified/fulfilled', { taskId, merchantId, isOngoing });
+      }
     }
 
     return { sent: true };

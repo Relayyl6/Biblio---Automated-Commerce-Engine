@@ -12,6 +12,7 @@ type Props = {
   secure?: boolean;
   helper?: string;
   multiline?: boolean;
+  keyboardType?: 'default' | 'email-address' | 'phone-pad' | 'numeric';
 };
 
 /**
@@ -19,7 +20,7 @@ type Props = {
  * Strictly follows DESIGN.md Section 9.5:
  * Height 52px, radius-sm, wellBg fill, clean border.
  */
-export function PanelField({ label, value, onChangeText, placeholder, secure, helper, multiline }: Props) {
+export function PanelField({ label, value, onChangeText, placeholder, secure, helper, multiline, keyboardType }: Props) {
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
@@ -49,6 +50,7 @@ export function PanelField({ label, value, onChangeText, placeholder, secure, he
           autoCapitalize="none"
           autoCorrect={false}
           multiline={multiline}
+          keyboardType={keyboardType}
         />
         {secure && (
           <Pressable onPress={() => setReveal(r => !r)} hitSlop={8}>

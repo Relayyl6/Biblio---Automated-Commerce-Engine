@@ -4,17 +4,17 @@ import {
   Text,
   Pressable,
   StatusBar,
-  Dimensions,
   StyleSheet,
   BackHandler,
   Modal,
   ScrollView,
 } from 'react-native';
-import { X } from 'lucide-react-native';
+import { ArrowLeft } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import Animated, { FadeIn, FadeOut, SlideInRight, SlideOutRight } from 'react-native-reanimated';
-import { colors, shadows } from '../../theme';
+import Animated, { FadeIn, FadeOut } from 'react-native-reanimated';
+import { colors } from '../../theme';
+import { useKeyboardBottomInset } from '../hooks/useKeyboardBottomInset';
 
 type Props = {
   visible: boolean;
@@ -22,15 +22,12 @@ type Props = {
   title: string;
   subtitle?: string;
   children: React.ReactNode;
-  /** Fraction of screen width the panel occupies. Default 0.88. */
   widthFraction?: number;
 };
 
 /**
- * Slide-in drawer panel for secondary configuration & forms.
- * Rendered using a statusBarTranslucent Modal to ensure 100% full-screen coverage
- * from the absolute top to the absolute bottom of the device, eliminating any
- * cutoffs or raised bottom flaws on Android and iOS.
+ * Full-page configuration screen modal for secondary forms & controls (CRM, Suppliers, etc.).
+ * Renders edge-to-edge (100% width & height) with a standard Back header.
  */
 export function SidePanel({
   visible,
@@ -38,11 +35,14 @@ export function SidePanel({
   title,
   subtitle,
   children,
-  widthFraction = 0.88,
 }: Props) {
   const { colorScheme } = useColorScheme();
   const c = colorScheme === 'dark' ? colors.dark : colors.light;
   const insets = useSafeAreaInsets();
+  const { containerRef, onContainerLayout, bottomPadding: kbBottomPadding } = useKeyboardBottomInset({
+    closedMinPadding: Math.max(insets.bottom, 24) + 28,
+    openPadding: 24,
+  });
 
   useEffect(() => {
     if (!visible) return;
@@ -55,83 +55,66 @@ export function SidePanel({
 
   if (!visible) return null;
 
-  const panelWidth = Math.min(Dimensions.get('window').width * widthFraction, 420);
   const topInset = Math.max(insets.top, StatusBar.currentHeight || 0);
 
   return (
     <Modal
       visible={visible}
-      transparent
+      transparent={false}
       statusBarTranslucent
-      animationType="none"
+      animationType="slide"
       onRequestClose={onClose}
     >
-      <View style={StyleSheet.absoluteFill}>
-        {/* Backdrop — tap to dismiss */}
-        <Animated.View
-          entering={FadeIn.duration(200)}
-          exiting={FadeOut.duration(150)}
-          style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.55)' }]}
-        >
-          <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
-        </Animated.View>
-
-        {/* Full-height Drawer Panel */}
-        <Animated.View
-          entering={SlideInRight.duration(260)}
-          exiting={SlideOutRight.duration(200)}
-          style={{
-            position: 'absolute',
-            top: 0,
-            bottom: 0,
-            right: 0,
-            height: '100%',
-            width: panelWidth,
+      <Animated.View
+        ref={containerRef as any}
+        onLayout={onContainerLayout}
+        entering={FadeIn.duration(180)}
+        exiting={FadeOut.duration(140)}
+        style={[
+          StyleSheet.absoluteFill,
+          {
             backgroundColor: c.bg,
-            paddingTop: topInset + 12,
-            ...shadows.md,
-          }}
+            paddingTop: topInset + 8,
+            width: '100%',
+            height: '100%',
+          },
+        ]}
+      >
+        {/* Full-Page TopBar Header */}
+        <View
+          style={{ backgroundColor: c.surface, borderBottomColor: c.border, borderBottomWidth: 1 }}
+          className="px-4 pb-3 flex-row items-center"
         >
-          {/* Header */}
-          <View
-            style={{ borderBottomColor: c.border, borderBottomWidth: 1 }}
-            className="px-5 pb-4 flex-row items-start justify-between"
+          <Pressable
+            onPress={onClose}
+            hitSlop={10}
+            className="w-11 h-11 rounded-full items-center justify-center mr-2 active:opacity-70"
+            accessibilityLabel="Back"
           >
-            <View className="flex-1 pr-3">
-              <Text style={{ color: c.textPrimary }} className="text-xl font-bold tracking-tight">
-                {title}
+            <ArrowLeft size={22} color={c.textPrimary} />
+          </Pressable>
+          <View className="flex-1">
+            <Text style={{ color: c.textPrimary }} className="text-xl font-bold tracking-tight" numberOfLines={1}>
+              {title}
+            </Text>
+            {subtitle && (
+              <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5" numberOfLines={2}>
+                {subtitle}
               </Text>
-              {subtitle && (
-                <Text style={{ color: c.textSecondary }} className="text-xs mt-1 leading-relaxed">
-                  {subtitle}
-                </Text>
-              )}
-            </View>
-            <Pressable
-              onPress={onClose}
-              hitSlop={10}
-              style={{ backgroundColor: c.surfaceAlt }}
-              className="w-9 h-9 rounded-full items-center justify-center active:opacity-70"
-            >
-              <X size={18} color={c.textPrimary} />
-            </Pressable>
+            )}
           </View>
+        </View>
 
-          {/* Scrollable Panel Content */}
-          <ScrollView
-            style={{ flex: 1 }}
-            contentContainerStyle={{
-              paddingHorizontal: 20,
-              paddingTop: 16,
-              paddingBottom: Math.max(insets.bottom, 24) + 24,
-            }}
-            showsVerticalScrollIndicator={false}
-            keyboardShouldPersistTaps="handled"
-          >
-            {children}
-          </ScrollView>
-        </Animated.View>
-      </View>
+        {/* Scrollable Full-Page Content */}
+        <ScrollView
+          className="flex-1 px-5 pt-5"
+          contentContainerStyle={{ paddingBottom: Math.max(kbBottomPadding, Math.max(insets.bottom, 24) + 28) }}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          {children}
+        </ScrollView>
+      </Animated.View>
     </Modal>
   );
 }

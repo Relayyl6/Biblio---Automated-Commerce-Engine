@@ -83,9 +83,6 @@ export const useAlertStore = create<AlertState>((set, get) => ({
           {
             label: cancelLabel,
             variant: 'cancel',
-            onPress: () => {
-              if (onCancel) onCancel();
-            },
           },
           {
             label: confirmLabel,
@@ -134,9 +131,6 @@ export const useAlertStore = create<AlertState>((set, get) => ({
           {
             label: cancelLabel,
             variant: 'cancel',
-            onPress: () => {
-              if (onCancel) onCancel();
-            },
           },
         ],
         onClose: onCancel,
@@ -182,8 +176,14 @@ export const useAlertStore = create<AlertState>((set, get) => ({
 
   closeAlert: () => {
     const currentOnClose = get().options?.onClose;
-    if (currentOnClose) currentOnClose();
     set({ isOpen: false, options: null });
+    if (currentOnClose) {
+      try {
+        currentOnClose();
+      } catch (e) {
+        console.warn('[AlertStore] onClose error:', e);
+      }
+    }
   },
 }));
 

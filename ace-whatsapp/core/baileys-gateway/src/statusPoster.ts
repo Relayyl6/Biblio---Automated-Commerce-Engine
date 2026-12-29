@@ -27,6 +27,7 @@ import P from "pino";
 import { sql } from "@ace/shared/clients";
 import { getSession } from "./sessionManager.js";
 import { buildStatusCaption } from "./inventoryParser.js";
+import { markAiSentMessage, cacheMessageForRetry } from "./outboundAdapter.js";
 
 const logger = P({ level: "info" });
 
@@ -63,12 +64,20 @@ async function sendStatusPost(
     product.sku
   );
 
-  // Post to WhatsApp Status (Stories)
-  // Baileys accepts either a Buffer or a { url } object for the image field
-  await sock.sendMessage("status@broadcast", {
-    image: hasBuffer ? product.imageBuffer! : { url: product.image_url! },
+  // Post to WhatsApp Status (Stories) — fetch & SSRF-validate external URLs to Buffer before passing to Baileys
+  let imagePayload: Buffer;
+  if (hasBuffer) {
+    imagePayload = product.imageBuffer!;
+  } else {
+    const { validateAndFetchExternalMedia } = await import("@ace/shared/security/safeUrl.js");
+    imagePayload = await validateAndFetchExternalMedia(product.image_url!);
+  }
+  const sentMsg = await sock.sendMessage("status@broadcast", {
+    image: imagePayload,
     caption,
   });
+  markAiSentMessage(sentMsg?.key?.id);
+  cacheMessageForRetry(sentMsg?.key?.id, sentMsg?.message);
 
   // Update last_posted_at on the product row
   await sql`
@@ -106,9 +115,8 @@ export async function postProductToStatus(
   try {
     await sendStatusPost(sock, product, vendorId);
   } catch (err) {
-    // Don't crash the inventory intake pipeline if Status posting fails.
-    // The product is already saved — the Status post is a bonus.
     logger.error({ err, vendorId, sku: product.sku }, "Reactive Status post failed");
+    throw err;
   }
 }
 
@@ -369,10 +377,14 @@ export async function processApprovedQueue(): Promise<void> {
     if (!sock) continue;
 
     try {
-      await sock.sendMessage("status@broadcast", {
-        image: { url: item.image_url },
+      const { validateAndFetchExternalMedia } = await import("@ace/shared/security/safeUrl.js");
+      const imageBuffer = await validateAndFetchExternalMedia(item.image_url);
+      const sentMsg = await sock.sendMessage("status@broadcast", {
+        image: imageBuffer,
         caption: item.caption,
       });
+      markAiSentMessage(sentMsg?.key?.id);
+      cacheMessageForRetry(sentMsg?.key?.id, sentMsg?.message);
 
       await sql`
         UPDATE status_post_queue

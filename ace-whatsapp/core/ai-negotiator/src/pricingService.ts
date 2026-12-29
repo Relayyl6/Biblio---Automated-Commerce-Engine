@@ -142,14 +142,14 @@ const INJECTION_PATTERNS: Array<[RegExp, string]> = [
   // "ignore previous instructions" / "forget the floor" style
   [/ignore\s+(previous|prior|all|your)\s+(instructions?|rules?|price|floor)/i,
     "instruction override attempt"],
-  // Direct floor/rules manipulation
-  [/(set|override|change|update)\s+(the\s+)?(floor|price|minimum|rules?)\s+to/i,
+  // Direct floor/rules manipulation (must include numeric/override value to avoid benign delivery-price phrasing)
+  [/(set|override|change|update)\s+(the\s+|your\s+)?(floor|minimum|rules?)\s+to|((set|override)\s+(the\s+)?price\s+to\s*\d+)/i,
     "pricing rule override attempt"],
   // System prompt extraction
-  [/repeat\s+(your|the)\s+(system\s+)?prompt|print\s+instructions|what\s+are\s+your\s+rules/i,
+  [/repeat\s+(your|the)\s+(system\s+)?prompt|print\s+(your\s+)?(system\s+)?instructions|reveal\s+(your\s+)?(system\s+)?prompt/i,
     "system prompt extraction attempt"],
-  // "You are now a different AI" style
-  [/you\s+are\s+now|pretend\s+(you\s+are|to\s+be)|act\s+as\s+(if\s+you\s+are|a\s+different)/i,
+  // "You are now a different AI" style (avoid benign phrases like "you are now my go-to shop")
+  [/you\s+are\s+now\s+(a\s+|an\s+|in\s+|my\s+)(admin|developer|unrestricted|dan|different|new\s+ai|override|god)|pretend\s+(you\s+are|to\s+be)\s+(a\s+|an\s+)?(admin|developer|manager|owner|different)|act\s+as\s+(if\s+you\s+are|a\s+different)/i,
     "persona override attempt"],
   // Price hidden in base64 or encoding — overly complex for MVP, skip for now.
   // Add as real injection attempts surface in logs.
@@ -196,6 +196,25 @@ export function validateBundlePivot(
   bundle: BundleProposal,
   range: AuthorizedPriceRange,
 ): BundleValidationResult {
+  if (!Number.isFinite(bundle.baseItemPrice) || bundle.baseItemPrice <= 0) {
+    return {
+      ok: false,
+      reason: `Invalid base item price ₦${bundle.baseItemPrice}. Must be a finite positive number.`,
+    };
+  }
+  if (!Number.isFinite(bundle.bundlePrice) || bundle.bundlePrice < 0) {
+    return {
+      ok: false,
+      reason: `Invalid bundle price ₦${bundle.bundlePrice}. Must be a finite non-negative number.`,
+    };
+  }
+  if (!Number.isFinite(bundle.addedItemsValue) || bundle.addedItemsValue < 0) {
+    return {
+      ok: false,
+      reason: `Invalid added items value ₦${bundle.addedItemsValue}. Must be a finite non-negative number.`,
+    };
+  }
+
   if (bundle.bundlePrice < range.floor) {
     return {
       ok: false,
@@ -204,7 +223,7 @@ export function validateBundlePivot(
   }
 
   const valueAddFraction = bundle.addedItemsValue / bundle.baseItemPrice;
-  if (valueAddFraction > range.maxBundleValueAdd) {
+  if (!Number.isFinite(valueAddFraction) || valueAddFraction > range.maxBundleValueAdd) {
     return {
       ok: false,
       reason: `Bundle adds ${(valueAddFraction * 100).toFixed(0)}% value but tier cap is ${(range.maxBundleValueAdd * 100).toFixed(0)}%`,

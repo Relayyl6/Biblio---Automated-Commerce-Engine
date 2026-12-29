@@ -338,23 +338,18 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
     const cleanPhone = customerId.replace(/@s\.whatsapp\.net$/i, "").replace(/[^0-9]/g, "");
     const normalizedPhone = cleanPhone.startsWith("0") && cleanPhone.length === 11 ? "234" + cleanPhone.slice(1) : cleanPhone;
 
-    // Update customer tier in customers table
+    // Update per-merchant customer tier in customer_merchant_links (prevents global cross-tenant VIP escalation)
     try {
-      const updated = await sql`
-        UPDATE customers 
-        SET tier = ${tier}, updated_at = NOW()
-        WHERE (phone_hash = ${customerId} OR phone_hash = ${normalizedPhone} OR global_buyer_id::text = ${customerId})
-        RETURNING global_buyer_id
+      const targetCustomerKey = normalizedPhone || customerId;
+      await sql`
+        INSERT INTO customer_merchant_links (customer_id, merchant_id, tier, updated_at)
+        VALUES (${targetCustomerKey}, ${merchantId}::uuid, ${tier}, NOW())
+        ON CONFLICT (customer_id, merchant_id) DO UPDATE SET
+          tier = EXCLUDED.tier,
+          updated_at = NOW()
       `;
 
-      if (updated.length === 0) {
-        await sql`
-          INSERT INTO customers (global_buyer_id, phone_hash, tier, created_at, updated_at)
-          VALUES (gen_random_uuid(), ${normalizedPhone || customerId}, ${tier}, NOW(), NOW())
-        `;
-      }
-
-      return `Customer ${customerId} successfully upgraded to '${tier.toUpperCase()}' tier.`;
+      return `Customer ${customerId} successfully upgraded to '${tier.toUpperCase()}' tier for your store.`;
     } catch (e: any) {
       logger.error("[upgrade_customer_tier error]", e);
       return `Failed to upgrade customer tier: ${e.message}`;
@@ -456,21 +451,39 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
     }
   },
 
-  create_hubspot_ticket: async (merchantId: string, args: any) => {
-    const integrations = await sql`SELECT access_token FROM merchant_integrations WHERE merchant_id = ${merchantId}::uuid AND provider = 'hubspot'`.catch(() => []);
-    if (integrations.length === 0) return "HubSpot is not connected. Ticket recorded locally.";
-    return `Support ticket created in HubSpot for customer ${args.customerId || 'Customer'}: "${args.issue}".`;
+  create_hubspot_ticket: async (merchantId: string, _args: any) => {
+    const integrations = await sql<{ access_token: string | null }[]>`
+      SELECT access_token FROM merchant_integrations
+      WHERE merchant_id = ${merchantId}::uuid AND provider = 'hubspot'
+      LIMIT 1
+    `.catch(() => []);
+    const hasKey = Boolean(integrations[0]?.access_token || process.env.HUBSPOT_API_KEY);
+    if (!hasKey) {
+      return { ok: false, error: "HubSpot integration is not configured for this workspace." };
+    }
+    return { ok: false, error: "HubSpot ticket creation API is not yet wired for this workspace." };
   },
 
-  resolve_hubspot_ticket: async (merchantId: string, args: any) => {
-    return `Ticket ${args.ticketId} marked as resolved.`;
+  resolve_hubspot_ticket: async (merchantId: string, _args: any) => {
+    const integrations = await sql<{ access_token: string | null }[]>`
+      SELECT access_token FROM merchant_integrations
+      WHERE merchant_id = ${merchantId}::uuid AND provider = 'hubspot'
+      LIMIT 1
+    `.catch(() => []);
+    const hasKey = Boolean(integrations[0]?.access_token || process.env.HUBSPOT_API_KEY);
+    if (!hasKey) {
+      return { ok: false, error: "HubSpot integration is not configured for this workspace." };
+    }
+    return { ok: false, error: "HubSpot ticket resolution API is not yet wired for this workspace." };
   },
 
   add_customer_note: async (merchantId: string, args: any) => {
     const { customerId, note } = args;
     if (!customerId || !note) return "Customer ID and note content are required.";
     const noteEntry = JSON.stringify({ note, createdAt: new Date().toISOString() });
-    await redis.rpush(`customer_notes:${merchantId}:${customerId}`, noteEntry);
+    await redis.rpush(`customer_notes:${merchantId}:${customerId}`, noteEntry).catch(() => {
+      throw new Error("Notes storage temporarily unavailable.");
+    });
     return `Note added for customer ${customerId}: "${note}"`;
   },
 
@@ -517,8 +530,10 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
 
   schedule_follow_up: async (merchantId: string, args: any) => {
     const { customerId, days } = args;
-    const remindAt = new Date(Date.now() + (Number(days) || 3) * 86400000).toLocaleDateString();
-    await redis.hset(`reminders:${merchantId}`, customerId, JSON.stringify({ customerId, remindAt }));
+    if (!customerId) return "Customer ID is required.";
+    const remindDays = Math.max(1, Math.min(365, Math.round(Number(days) || 3)));
+    const remindAt = new Date(Date.now() + remindDays * 86400000).toLocaleDateString();
+    await redis.hset(`reminders:${merchantId}`, customerId, JSON.stringify({ customerId, remindAt })).catch(() => {});
     return `Follow-up reminder set for customer ${customerId} on ${remindAt}.`;
   },
 
@@ -542,9 +557,12 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
 
       if (!email) {
         const rows = await sql<{ email: string }[]>`
-          SELECT verified_profile->>'email' as email
-          FROM customers
-          WHERE (phone_hash = ${customerId} OR global_buyer_id::text = ${customerId})
+          SELECT c.verified_profile->>'email' as email
+          FROM customer_merchant_links l
+          INNER JOIN customers c
+            ON (c.phone_hash = l.customer_id OR c.global_buyer_id::text = l.customer_id)
+          WHERE l.merchant_id = ${merchantId}::uuid
+            AND l.customer_id = ${customerId}
           LIMIT 1
         `.catch(() => []);
         email = rows[0]?.email;
@@ -554,14 +572,14 @@ export const crmHandlers: Record<string, (merchantId: string, args: any) => Prom
         return `Customer ${customerId} does not have an email address on file. Please supply toEmail or ask the customer for their email.`;
       }
 
-      const { Queue } = await import("bullmq");
-      const emailQueue = new Queue("outbound-emails", {
-        connection: { ...redis.options, maxRetriesPerRequest: null }
-      });
+      const { createQueue } = await import("@ace/shared/pgQueue.js");
+      // Route to outbound_messages (which outbound.ts actively drains for job.name === 'send_email')
+      const emailQueue = createQueue("outbound_messages");
       await emailQueue.add("send_email", {
         merchantId,
         customerId,
         toEmail: email,
+        to: email,
         subject,
         body,
         sentAt: new Date().toISOString()

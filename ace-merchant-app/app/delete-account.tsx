@@ -46,9 +46,14 @@ export default function DeleteAccountScreen() {
       confirmLabel: 'Permanently Scrub Data',
       destructive: true,
       onConfirm: async () => {
+        if (!merchantId) {
+          logout();
+          router.replace('/login');
+          return;
+        }
         try {
           const res = await deleteMutation.mutateAsync({
-            merchantId: merchantId || '',
+            merchantId,
             confirmation: 'DELETE',
           });
           const receipt = res?.receipt;
@@ -61,7 +66,17 @@ export default function DeleteAccountScreen() {
           logout();
           router.replace('/login');
         } catch (e: any) {
-          alert.error('Deletion Failed', e?.response?.data?.error || e?.message || 'Could not delete account.');
+          const status = e?.response?.status;
+          const isNetworkOrTimeout =
+            !e?.response && (e?.code === 'ECONNABORTED' || /network error|timeout/i.test(e?.message || ''));
+          const detail = isNetworkOrTimeout
+            ? 'Could not reach the Biblio backend server on port 3004. Make sure the backend is running and you are on the same network, then tap Delete again.'
+            : e?.response?.data?.error || e?.response?.data?.message || e?.message || 'Could not delete account.';
+          alert.error('Deletion Failed', status === 404 ? 'Merchant record was already removed.' : detail);
+          if (status === 404) {
+            logout();
+            router.replace('/login');
+          }
         }
       },
     });

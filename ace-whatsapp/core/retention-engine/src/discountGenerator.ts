@@ -27,8 +27,10 @@ export class DiscountGenerator {
             ? JSON.parse(ruleRows[0].max_discount_by_tier)
             : ruleRows[0].max_discount_by_tier;
           
-          const vipVal = tiers.vip ?? tiers.loyal ?? 0.15;
-          maxDiscountPercent = vipVal <= 1 ? Math.round(vipVal * 100) : Math.round(vipVal);
+          const vipVal = Number(tiers.vip ?? tiers.loyal ?? 0.15);
+          // Treat strictly fractional values (0 < v < 1) as decimals; integer >= 1 as whole percentages
+          maxDiscountPercent = vipVal > 0 && vipVal < 1 ? Math.round(vipVal * 100) : Math.round(vipVal);
+          maxDiscountPercent = Math.max(0, Math.min(50, maxDiscountPercent));
         }
         
         proposedDiscount = customer.lifetimeValue > 100000 ? maxDiscountPercent : Math.min(5, maxDiscountPercent);

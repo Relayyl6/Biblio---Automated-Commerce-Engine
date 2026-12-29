@@ -23,22 +23,31 @@ import { logger } from "@ace/shared/logger.js";
 //                              code, not just the prompt.
 
 import { sql, jsonb } from "@ace/shared/clients";
+import { meterGroqChatCompletion } from "../../../../shared/ai-sdk/metering.js";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
 import { getMerchantApiKey } from "@ace/shared/integrations/credentials.js";
 import type { OrderFulfillmentType } from "@ace/shared/types";
 import { transition, TransitionError } from "../../state-machine/src/orderStateMachine";
 import { vendorCommunique } from "../../comms-router/src/vendorCommunique.js";
 import { sendCustomerMessage } from "../../comms-router/src/outbound.js";
+import { renderServiceRequestImage } from "@ace/shared/media/documentImageRenderer.js";
+import {
+  createDynamicAccountNumber,
+  isProvidusConfigured,
+} from "../../payment-verification/src/providusService.js";
 import Groq from "groq-sdk";
 import { AutonomousTaskService } from "./services/autonomousTaskService.js";
 import { watchTaskToolDefinitions, handleWatchTaskTool } from "./tools/watchTaskTools.js";
 
 
 import {
+  computeAuthorizedRange,
   validateProposedPrice,
   validateBundlePivot,
   resolveCustomerTier,
   type AuthorizedPriceRange,
+  type CustomerTier,
+  type MerchantPricingRules,
 } from "./pricingService";
 import {
   advanceArc,
@@ -365,6 +374,7 @@ export interface ToolResult {
   // exactly one place where range computation happens: pricingService.ts.
   rangeUpdate?: {
     basePrice?: number;       // from check_inventory
+    productFloor?: number;    // per-product metadata floor (never go below)
     tier?: import("./pricingService").CustomerTier; // from get_customer_profile
     productSku?: string;      // from check_inventory — fixes the "TBD" arc bug
   };
@@ -393,21 +403,29 @@ export async function executeTool(
 
     case "check_inventory": {
       const rows = await checkInventory(ctx.merchantId, input.query);
-      const topResult = rows[0];
+      const topResult = rows[0] as (Product & { productFloor?: number }) | undefined;
       return {
         output: rows,
         rangeUpdate: topResult
-          ? { basePrice: topResult.price ?? undefined, productSku: topResult.sku }
+          ? {
+              basePrice: topResult.price ?? undefined,
+              productFloor: topResult.productFloor,
+              productSku: topResult.sku,
+            }
           : undefined,
       };
     }
     case "search_visual_catalog": {
       const rows = await searchVisualCatalog(ctx.merchantId, input.query);
-      const topResult = rows[0];
+      const topResult = rows[0] as ({ price?: number | null; productFloor?: number; sku?: string }) | undefined;
       return {
         output: rows,
         rangeUpdate: topResult
-          ? { basePrice: topResult.price ?? undefined, productSku: topResult.sku }
+          ? {
+              basePrice: topResult.price ?? undefined,
+              productFloor: topResult.productFloor,
+              productSku: topResult.sku,
+            }
           : undefined,
       };
     }
@@ -489,14 +507,11 @@ export async function executeTool(
 
 // ─── Tool Implementations ─────────────────────────────────────────────────────
 
-async function checkInventory(merchantId: string, query: string): Promise<Product[]> {
-  // NOTE: products has no per-product floor column in the Phase-1 schema — the
-  // authorized floor is derived from merchant_pricing_rules (absolute_floor) and
-  // the tier discount ceiling in pricingService.computeAuthorizedRange().
-  //
+async function checkInventory(merchantId: string, query: string): Promise<(Product & { productFloor?: number })[]> {
+  // Enforce per-product floor (metadata.floor / metadata.floor_price) in addition
+  // to merchant_pricing_rules.absolute_floor in agentLoop + pricingService.
   // We return the FULL product context (description/category/tags/attributes) so
-  // the agent can sell on value, not just quote a number. Matching widens to the
-  // description and category too, so "the flowy blue one" resolves to a SKU.
+  // the agent can sell on value, not just quote a number.
   const like = "%" + query + "%";
   const rows = await sql<{
     sku: string;
@@ -505,42 +520,57 @@ async function checkInventory(merchantId: string, query: string): Promise<Produc
     price: number;
     description: string | null;
     category: string | null;
-    tags: string[];
-    attributes: Record<string, unknown>;
+    tags: string[] | null;
+    attributes: Record<string, unknown> | null;
+    metadata: Record<string, unknown> | null;
     image_url: string | null;
-    currency: string;
+    currency: string | null;
   }[]>`
-    select sku, name, stock, price, description, category, tags, attributes,
-           image_url, currency
+    select sku,
+           name,
+           COALESCE(quantity, stock, 0)::int as stock,
+           price,
+           COALESCE(description->>'text', detailed_description, '') as description,
+           category,
+           COALESCE(tags, '[]'::jsonb) as tags,
+           COALESCE(attributes, '{}'::jsonb) as attributes,
+           metadata,
+           image_url,
+           COALESCE(currency, 'NGN') as currency
     from products
-    where merchant_id = ${merchantId}
-      and active = true
+    where (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+      and deleted_at is null
+      and COALESCE(available, active, true) = true
       and (
         name ilike ${like}
         or sku ilike ${like}
-        or description ilike ${like}
-        or category ilike ${like}
+        or COALESCE(description->>'text', description::text, detailed_description, '') ilike ${like}
+        or COALESCE(category, '') ilike ${like}
       )
     order by greatest(
       similarity(name, ${query}),
-      similarity(coalesce(description, ''), ${query})
+      similarity(COALESCE(description->>'text', detailed_description, ''), ${query})
     ) desc
     limit 5
   `;
-  return rows.map((r) => ({
-    sku: r.sku,
-    name: r.name,
-    stock: r.stock,
-    price: r.price,
-    description: r.description,
-    category: r.category,
-    tags: r.tags ?? [],
-    attributes: r.attributes ?? {},
-    image_url: r.image_url,
-    currency: r.currency,
-    active: true,
-    source: "db",
-  }));
+  return rows.map((r) => {
+    const rawFloor = Number(r.metadata?.floor ?? r.metadata?.floor_price ?? 0);
+    return {
+      sku: r.sku,
+      name: r.name,
+      stock: Number(r.stock ?? 0),
+      price: Number(r.price ?? 0),
+      description: r.description,
+      category: r.category,
+      tags: Array.isArray(r.tags) ? r.tags : [],
+      attributes: r.attributes ?? {},
+      image_url: r.image_url,
+      currency: r.currency || "NGN",
+      active: true,
+      source: "db",
+      ...(Number.isFinite(rawFloor) && rawFloor > 0 ? { productFloor: rawFloor } : {}),
+    };
+  });
 }
 
 async function searchVisualCatalog(merchantId: string, query: string) {
@@ -564,36 +594,51 @@ async function searchVisualCatalog(merchantId: string, query: string) {
     category: string | null;
     tags: string[] | null;
     attributes: Record<string, string> | null;
+    metadata: Record<string, unknown> | null;
     image_url: string | null;
-    currency: string;
+    currency: string | null;
     distance: number;
   }[]>`
-    SELECT sku, name, stock, price, description, category, tags, attributes,
-           image_url, currency,
+    SELECT sku,
+           name,
+           COALESCE(quantity, stock, 0)::int as stock,
+           price,
+           COALESCE(description->>'text', detailed_description, '') as description,
+           category,
+           COALESCE(tags, '[]'::jsonb) as tags,
+           COALESCE(attributes, '{}'::jsonb) as attributes,
+           metadata,
+           image_url,
+           COALESCE(currency, 'NGN') as currency,
            (image_embedding <=> ${embeddingStr}::vector) as distance
     FROM products
-    WHERE merchant_id = ${merchantId}
-      AND active = true
+    WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+      AND deleted_at IS NULL
+      AND COALESCE(available, active, true) = true
       AND image_embedding IS NOT NULL
     ORDER BY distance ASC
     LIMIT 3
   `;
 
-  return rows.map((r) => ({
-    sku: r.sku,
-    name: r.name,
-    stock: r.stock,
-    price: r.price,
-    description: r.description,
-    category: r.category,
-    tags: r.tags ?? [],
-    attributes: r.attributes ?? {},
-    image_url: r.image_url,
-    currency: r.currency,
-    active: true,
-    source: "db_visual",
-    similarity_score: 1 - r.distance // Output a human-readable similarity score
-  }));
+  return rows.map((r) => {
+    const rawFloor = Number(r.metadata?.floor ?? r.metadata?.floor_price ?? 0);
+    return {
+      sku: r.sku,
+      name: r.name,
+      stock: Number(r.stock ?? 0),
+      price: Number(r.price ?? 0),
+      description: r.description,
+      category: r.category,
+      tags: Array.isArray(r.tags) ? r.tags : [],
+      attributes: r.attributes ?? {},
+      image_url: r.image_url,
+      currency: r.currency || "NGN",
+      active: true,
+      source: "db_visual",
+      similarity_score: 1 - r.distance, // Output a human-readable similarity score
+      ...(Number.isFinite(rawFloor) && rawFloor > 0 ? { productFloor: rawFloor } : {}),
+    };
+  });
 }
 
 async function getCustomerProfile(customerId: string, merchantId: string) {
@@ -607,7 +652,7 @@ async function getCustomerProfile(customerId: string, merchantId: string) {
     order_count: number;
   }[]>`
     select
-      coalesce(sum((o.state->>'total')::numeric), 0) as total_spent,
+      coalesce(sum(coalesce(o.total_amount, 0)), 0) as total_spent,
       count(o.id) as order_count
     from merchants m
     left join orders o
@@ -716,12 +761,29 @@ async function deployTactic(input: any, ctx: ToolContext): Promise<ToolResult> {
     };
   }
 
-  if (tactic === "bundle_pivot" && input.bundleDetails && ctx.authorizedRange) {
+  if (tactic === "bundle_pivot") {
+    if (
+      !input.bundleDetails ||
+      !Number.isFinite(Number(input.bundleDetails.bundlePrice)) ||
+      !Number.isFinite(Number(input.bundleDetails.addedItemsValue))
+    ) {
+      return {
+        output: {
+          ok: false,
+          error: "bundleDetails (bundlePrice and addedItemsValue) are required when deploying 'bundle_pivot'.",
+        },
+      };
+    }
+    if (!ctx.authorizedRange) {
+      return {
+        output: { ok: false, error: "Call check_inventory before deploying 'bundle_pivot'." },
+      };
+    }
     const bundleValidation = validateBundlePivot(
       {
         baseItemPrice: ctx.arc.anchorPrice,
-        bundlePrice: input.bundleDetails.bundlePrice,
-        addedItemsValue: input.bundleDetails.addedItemsValue,
+        bundlePrice: Number(input.bundleDetails.bundlePrice),
+        addedItemsValue: Number(input.bundleDetails.addedItemsValue),
       },
       ctx.authorizedRange,
     );
@@ -795,59 +857,197 @@ async function closeDeal(
     }
   }
 
-  // Edge case 4: Product catalog validation & atomic stock reservation (eliminating zero stock, negative stock, and race conditions)
-  const reservedProducts: { id: string; qty: number }[] = [];
+  // Edge case 4: Multi-SKU catalog lookup, per-SKU floor verification & atomic stock reservation
+  const merchantRuleRows = await sql<{
+    absolute_floor: number | null;
+    max_discount_by_tier: Record<string, number> | null;
+    max_bundle_value_add_by_tier: Record<string, number> | null;
+    future_credit_cap_by_tier: Record<string, number> | null;
+  }[]>`
+    SELECT
+      absolute_floor,
+      max_discount_by_tier,
+      max_bundle_value_add_by_tier,
+      future_credit_cap_by_tier
+    FROM merchant_pricing_rules
+    WHERE merchant_id = ${ctx.merchantId}::uuid
+    LIMIT 1
+  `;
+  const mRules = merchantRuleRows[0];
+  const globalAbsFloor = Number(mRules?.absolute_floor ?? 0) || 0;
+  const maxDiscountByTier = (mRules?.max_discount_by_tier ?? {
+    new: 0.05,
+    returning: 0.15,
+    loyal: 0.22,
+    vip: 0.30,
+  }) as Record<CustomerTier, number>;
+  const maxBundleValueAddByTier = (mRules?.max_bundle_value_add_by_tier ?? {
+    new: 0,
+    returning: 0.10,
+    loyal: 0.20,
+    vip: 0.30,
+  }) as Record<CustomerTier, number>;
+  const futureCreditCapByTier = (mRules?.future_credit_cap_by_tier ?? {
+    new: 0,
+    returning: 1000,
+    loyal: 2500,
+    vip: 5000,
+  }) as Record<CustomerTier, number>;
+
+  const resolvedProducts: Array<{
+    item: OrderItem;
+    prodId: string;
+    sku: string;
+    name: string;
+    qty: number;
+    stock: number;
+    unitFloor: number;
+  }> = [];
+
+  for (const it of items) {
+    const qty = Number(it.quantity);
+    const prodRows = await sql<{
+      id: string;
+      sku: string;
+      name: string;
+      price: number;
+      metadata: any;
+      stock: number;
+    }[]>`
+      SELECT id, sku, name, price, metadata, COALESCE(quantity, stock, 0) as stock
+      FROM products
+      WHERE (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+        AND (sku = ${it.sku} OR id::text = ${it.sku})
+        AND deleted_at IS NULL
+      LIMIT 1
+    `;
+
+    if (prodRows.length === 0) {
+      return { output: { ok: false, error: `Product '${it.name || it.sku}' not found in store catalog.` } };
+    }
+
+    const prod = prodRows[0];
+    const basePrice = Number(prod.price) || 0;
+    const rawMetaFloor = Number(prod.metadata?.floor ?? prod.metadata?.floor_price ?? prod.metadata?.min_price ?? 0);
+    const productFloor = Number.isFinite(rawMetaFloor) && rawMetaFloor > 0 ? rawMetaFloor : 0;
+
+    let unitFloor = Math.max(globalAbsFloor, productFloor);
+    if (basePrice > 0) {
+      const skuRules: MerchantPricingRules = {
+        basePrice,
+        absoluteFloor: Math.max(globalAbsFloor, productFloor),
+        maxDiscountByTier,
+        maxBundleValueAddByTier,
+        futureCreditCapByTier,
+      };
+      const skuRange = computeAuthorizedRange(skuRules, ctx.arc.tier);
+      unitFloor = Math.max(unitFloor, skuRange.floor);
+    }
+
+    if (Number(it.unitPrice) < unitFloor) {
+      return {
+        output: {
+          ok: false,
+          error: `Unit price ₦${it.unitPrice} for '${prod.name}' (SKU: ${prod.sku}) is below authorized floor ₦${unitFloor}.`,
+        },
+      };
+    }
+
+    resolvedProducts.push({
+      item: it,
+      prodId: prod.id,
+      sku: prod.sku,
+      name: prod.name,
+      qty,
+      stock: Number(prod.stock) || 0,
+      unitFloor,
+    });
+  }
+
+  // Enforce basket-level sum of authorized SKU floors & reconcile with line-item total
+  const totalFloor = resolvedProducts.reduce((sum, rp) => sum + rp.unitFloor * rp.qty, 0);
+  const lineItemsTotal = resolvedProducts.reduce((sum, rp) => sum + Number(rp.item.unitPrice) * rp.qty, 0);
+  if (finalPrice < totalFloor) {
+    return {
+      output: {
+        ok: false,
+        error: `Final price ₦${finalPrice} is below combined multi-SKU floor ₦${totalFloor}.`,
+      },
+    };
+  }
+  if (Math.abs(finalPrice - lineItemsTotal) > 1) {
+    return {
+      output: {
+        ok: false,
+        error: `Final price ₦${finalPrice} does not match line-item total ₦${lineItemsTotal}.`,
+      },
+    };
+  }
+
+  // Aggregate duplicate SKUs before atomic stock reservation so single-SKU checks never split incorrectly
+  const aggregated = new Map<string, { prodId: string; sku: string; name: string; qty: number; stock: number }>();
+  for (const rp of resolvedProducts) {
+    const existing = aggregated.get(rp.prodId);
+    if (existing) {
+      existing.qty += rp.qty;
+    } else {
+      aggregated.set(rp.prodId, { prodId: rp.prodId, sku: rp.sku, name: rp.name, qty: rp.qty, stock: rp.stock });
+    }
+  }
+
+  const reservedProducts: { id: string; prevStock: number | null; prevQuantity: number | null; qty: number }[] = [];
   try {
-    for (const it of items) {
-      const qty = Number(it.quantity);
-      const prodRows = await sql<{ id: string; sku: string; name: string; stock: number }[]>`
-        SELECT id, sku, name, COALESCE(stock, quantity, 0) as stock
-        FROM products
-        WHERE (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
-          AND (sku = ${it.sku} OR id::text = ${it.sku})
-          AND deleted_at IS NULL
-        LIMIT 1
-      `.catch(() => []);
-
-      if (prodRows.length === 0) {
-        // Rollback any earlier reservations
-        for (const res of reservedProducts) {
-          await sql`UPDATE products SET stock = stock + ${res.qty}, quantity = quantity + ${res.qty} WHERE id = ${res.id}::uuid`.catch(() => {});
-        }
-        return { output: { ok: false, error: `Product '${it.name || it.sku}' not found in store catalog.` } };
-      }
-
-      const prod = prodRows[0];
-      // Atomic reservation under condition: stock >= requested quantity
-      const updateRes = await sql<{ id: string; stock: number }[]>`
-        UPDATE products
-        SET stock = stock - ${qty},
-            quantity = GREATEST(quantity - ${qty}, 0),
+    for (const agg of aggregated.values()) {
+      const updateRes = await sql<{ id: string; prev_stock: number | null; prev_quantity: number | null }[]>`
+        WITH target AS (
+          SELECT id, stock, quantity
+          FROM products
+          WHERE id = ${agg.prodId}::uuid
+            AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+            AND COALESCE(quantity, stock, 0) >= ${agg.qty}
+          FOR UPDATE
+        )
+        UPDATE products p
+        SET stock = COALESCE(p.quantity, p.stock, 0) - ${agg.qty},
+            quantity = COALESCE(p.quantity, p.stock, 0) - ${agg.qty},
             updated_at = NOW()
-        WHERE id = ${prod.id}::uuid
-          AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
-          AND COALESCE(stock, quantity, 0) >= ${qty}
-        RETURNING id, stock
-      `.catch(() => []);
+        FROM target t
+        WHERE p.id = t.id
+        RETURNING p.id, t.stock AS prev_stock, t.quantity AS prev_quantity
+      `;
 
       if (updateRes.length === 0) {
-        // Insufficient stock or concurrent race condition lost
         for (const res of reservedProducts) {
-          await sql`UPDATE products SET stock = stock + ${res.qty}, quantity = quantity + ${res.qty} WHERE id = ${res.id}::uuid`.catch(() => {});
+          await sql`
+            UPDATE products
+            SET stock = ${res.prevStock}, quantity = ${res.prevQuantity}, updated_at = NOW()
+            WHERE id = ${res.id}::uuid
+              AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+          `.catch(() => {});
         }
         return {
           output: {
             ok: false,
-            error: `Insufficient stock for product '${prod.name}' (SKU: ${prod.sku}). Requested: ${qty}, Available: ${prod.stock}.`
-          }
+            error: `Insufficient stock for product '${agg.name}' (SKU: ${agg.sku}). Requested: ${agg.qty}, Available: ${agg.stock}.`,
+          },
         };
       }
 
-      reservedProducts.push({ id: prod.id, qty });
+      reservedProducts.push({
+        id: agg.prodId,
+        prevStock: updateRes[0].prev_stock,
+        prevQuantity: updateRes[0].prev_quantity,
+        qty: agg.qty,
+      });
     }
   } catch (err: any) {
     for (const res of reservedProducts) {
-      await sql`UPDATE products SET stock = stock + ${res.qty}, quantity = quantity + ${res.qty} WHERE id = ${res.id}::uuid`.catch(() => {});
+      await sql`
+        UPDATE products
+        SET stock = ${res.prevStock}, quantity = ${res.prevQuantity}, updated_at = NOW()
+        WHERE id = ${res.id}::uuid
+          AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+      `.catch(() => {});
     }
     return { output: { ok: false, error: `Stock reservation check failed: ${err.message}` } };
   }
@@ -874,36 +1074,32 @@ async function closeDeal(
     });
     const newArc = advanceArc(ctx.arc, { type: "DEAL_ACCEPTED", finalPrice });
 
-    // Persist draft order
-    try {
-      const totalQty = items.reduce((s, it) => s + Number(it.quantity || 1), 0);
-      await sql`
-        INSERT INTO orders (
-          id, merchant_id, tenant_id, customer_id, items, qty, total_amount, state, status, fulfillment_type, pickup_address, created_at, updated_at
-        )
-        VALUES (
-          ${orderId}::uuid,
-          ${ctx.merchantId}::uuid,
-          ${ctx.merchantId}::uuid,
-          ${rawCustomerId},
-          ${jsonb(items)},
-          ${totalQty},
-          ${finalPrice},
-          ${jsonb(newOrderState)},
-          'pending'::order_status,
-          ${chosenFulfillment},
-          ${chosenFulfillment === 'pickup' ? pickupAddress : null},
-          now(),
-          now()
-        )
-        ON CONFLICT (id) DO UPDATE SET
-          state = ${jsonb(newOrderState)},
-          total_amount = ${finalPrice},
-          updated_at = now()
-      `;
-    } catch (dbErr) {
-      logger.warn("[closeDeal] DB insert notice (continuing in-memory state):", dbErr);
-    }
+    // Persist draft order (throw on failure so reserved stock rolls back instead of leaking)
+    const totalQty = items.reduce((s, it) => s + Number(it.quantity || 1), 0);
+    await sql`
+      INSERT INTO orders (
+        id, merchant_id, tenant_id, customer_id, items, qty, total_amount, state, status, fulfillment_type, pickup_address, created_at, updated_at
+      )
+      VALUES (
+        ${orderId}::uuid,
+        ${ctx.merchantId}::uuid,
+        ${ctx.merchantId}::uuid,
+        ${rawCustomerId},
+        ${jsonb(items)},
+        ${totalQty},
+        ${finalPrice},
+        ${jsonb(newOrderState)},
+        'pending'::order_status,
+        ${chosenFulfillment},
+        ${chosenFulfillment === 'pickup' ? pickupAddress : null},
+        now(),
+        now()
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        state = ${jsonb(newOrderState)},
+        total_amount = ${finalPrice},
+        updated_at = now()
+    `;
 
     // Telemetry: Capture state transition for TrustScore signals
     dataIntelligence.captureOrderStateChange({
@@ -927,9 +1123,14 @@ async function closeDeal(
       newArc,
     };
   } catch (err) {
-    // If state machine transition failed, release reserved inventory
+    // If state machine transition or order insert failed, restore exact pre-decrement inventory
     for (const res of reservedProducts) {
-      await sql`UPDATE products SET stock = stock + ${res.qty}, quantity = quantity + ${res.qty} WHERE id = ${res.id}::uuid`.catch(() => {});
+      await sql`
+        UPDATE products
+        SET stock = ${res.prevStock}, quantity = ${res.prevQuantity}, updated_at = NOW()
+        WHERE id = ${res.id}::uuid
+          AND (merchant_id = ${ctx.merchantId}::uuid OR tenant_id = ${ctx.merchantId}::uuid)
+      `.catch(() => {});
     }
     if (err instanceof TransitionError) return { output: { ok: false, error: err.message } };
     throw err;
@@ -1009,11 +1210,12 @@ async function issuePaymentLink(ctx: ToolContext): Promise<ToolResult> {
   const pickupAddress = ctx.orderState.pickupAddress;
 
   // ── Platform fee calculation from merchant configuration ──────────────────
-  const mRows = await sql<{ platform_fee_percent: number; fee_padding_model: string }[]>`
-    SELECT platform_fee_percent, fee_padding_model
+  const mRows = await sql<{ name: string; platform_fee_percent: number; fee_padding_model: string }[]>`
+    SELECT name, platform_fee_percent, fee_padding_model
     FROM merchants
     WHERE id = ${ctx.merchantId}::uuid LIMIT 1
   `;
+  const merchantName = mRows[0]?.name ?? 'Biblio Store';
   const feePercent = Number(mRows[0]?.platform_fee_percent ?? 3.0);
   const feeModel = mRows[0]?.fee_padding_model ?? 'customer_padded';
   const feeRate = feePercent / 100;
@@ -1025,13 +1227,27 @@ async function issuePaymentLink(ctx: ToolContext): Promise<ToolResult> {
     : dealPrice;
   const platformFee = Math.ceil(dealPrice * feeRate);
 
-  // ── Paystack: dynamic merchant key resolution ────────────────────────────
+  // ── Virtual Account Provisioning: Direct Providus VPS first (when configured), else Paystack ──
   const paystackSecretKey = (await getMerchantApiKey(ctx.merchantId, "paystack")) || process.env.PAYSTACK_SECRET_KEY;
-  let virtualAccountNumber: string;
+  const preferredVanProvider = (process.env.PAYMENT_VAN_PROVIDER || "auto").toLowerCase();
+  let virtualAccountNumber = "";
   let bankName = "Providus Bank";
   let accountName = "Biblio Payments";
 
-  if (paystackSecretKey) {
+  if (preferredVanProvider !== "paystack" && isProvidusConfigured()) {
+    const provRes = await createDynamicAccountNumber({
+      accountName: `${merchantName} ORD-${ctx.orderState.orderId.slice(0, 6).toUpperCase()}`,
+    });
+    if (provRes.ok && provRes.accountNumber) {
+      virtualAccountNumber = provRes.accountNumber;
+      bankName = provRes.bankName;
+      accountName = provRes.accountName || merchantName;
+    } else {
+      logger.warn("[tools] Direct Providus dynamic VAN failed; falling back to Paystack:", provRes.error);
+    }
+  }
+
+  if (!virtualAccountNumber && paystackSecretKey) {
     try {
       const chargeRes = await fetch("https://api.paystack.co/charge", {
         method: "POST",
@@ -1040,7 +1256,7 @@ async function issuePaymentLink(ctx: ToolContext): Promise<ToolResult> {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          amount: customerPayableAmount * 100, // kobo
+          amount: Math.round(customerPayableAmount * 100), // exact integer kobo
           email: `${ctx.customerId.replace(/[^a-zA-Z0-9]/g, "")}@biblio.africa`,
           currency: "NGN",
           bank_transfer: {
@@ -1082,8 +1298,8 @@ async function issuePaymentLink(ctx: ToolContext): Promise<ToolResult> {
       logger.error("[tools] Paystack charge failed:", err);
       return { output: { ok: false, error: "Payment provider unavailable. Tell the customer to try again in a few minutes." } };
     }
-  } else {
-    logger.error("[tools] CRITICAL: PAYSTACK_SECRET_KEY is not configured.");
+  } else if (!virtualAccountNumber) {
+    logger.error("[tools] CRITICAL: Neither Providus VPS nor PAYSTACK_SECRET_KEY is configured.");
     return { output: { ok: false, error: "Payment system misconfigured. Please escalate." } };
   }
 
@@ -1113,6 +1329,61 @@ async function issuePaymentLink(ctx: ToolContext): Promise<ToolResult> {
       timestamp: Date.now(),
     }).catch(() => {});
 
+    let invoiceImageUrl: string | undefined;
+    try {
+      const stateItems = Array.isArray((newOrderState as any).items) ? (newOrderState as any).items : [];
+      const lineItems = stateItems.map((it: any) => ({
+        name: String(it.name || it.sku || "Requested Item"),
+        quantity: Number(it.quantity || 1),
+        unitPriceNgn: Number(it.agreedPrice ?? it.unitPrice ?? it.price ?? dealPrice),
+      }));
+      const primaryTitle = lineItems[0]?.name || "Requested Order";
+      const rendered = await renderServiceRequestImage({
+        merchantName,
+        referenceId: `ORD-${ctx.orderState.orderId.slice(0, 8).toUpperCase()}`,
+        serviceTitle: primaryTitle,
+        customerName: ctx.customerId,
+        customerPhone: ctx.customerId,
+        items: lineItems.length > 0 ? lineItems : [{ name: primaryTitle, quantity: 1, unitPriceNgn: dealPrice }],
+        fulfillmentType: isPickup ? "pickup" : "delivery",
+        addressOrLocation: isPickup ? pickupAddress : undefined,
+        totalNgn: customerPayableAmount,
+        paymentAccount: {
+          bankName,
+          accountNumber: virtualAccountNumber,
+          accountName,
+        },
+        statusLabel: "AWAITING PAYMENT",
+        notes: feeModel === "customer_padded" ? `Includes NGN ${platformFee.toLocaleString("en-NG")} fee` : undefined,
+      });
+      invoiceImageUrl = rendered.imageUrl;
+
+      await sql`
+        INSERT INTO document_renders (
+          merchant_id, order_id, customer_id, doc_type, reference_id, image_url, local_path, sha256, metadata
+        ) VALUES (
+          ${ctx.merchantId}::uuid, ${ctx.orderState.orderId}::uuid, ${ctx.customerId},
+          'service_request', ${`ORD-${ctx.orderState.orderId.slice(0, 8).toUpperCase()}`},
+          ${rendered.imageUrl}, ${rendered.localPath}, ${rendered.sha256},
+          ${jsonb({ customerPayableAmount, virtualAccountNumber, bankName })}
+        )
+      `.catch(() => {});
+
+      if (process.env.NODE_ENV !== "test" && invoiceImageUrl) {
+        await sendCustomerMessage(
+          {
+            toPhone: ctx.customerId,
+            mediaUrl: invoiceImageUrl,
+            text: `Invoice card for Order #${ctx.orderState.orderId.slice(0, 8).toUpperCase()} — ₦${customerPayableAmount.toLocaleString("en-NG")}`,
+          },
+          undefined,
+          ctx.merchantId,
+        ).catch(() => {});
+      }
+    } catch (imgErr) {
+      logger.warn("[issuePaymentLink] Visual service invoice render skipped:", imgErr);
+    }
+
     const fulfillmentNotice = isPickup
       ? `\n🏪 *Store Pickup Selected:*\nPickup Address: ${pickupAddress || "Merchant Store"}\nDelivery fee: ₦0 (FREE). Your secret pickup code will be issued automatically upon payment confirmation.`
       : "";
@@ -1129,6 +1400,7 @@ async function issuePaymentLink(ctx: ToolContext): Promise<ToolResult> {
         feePaddingModel: feeModel,
         fulfillmentType: isPickup ? "pickup" : "delivery",
         pickupAddress: isPickup ? pickupAddress : undefined,
+        imageUrl: invoiceImageUrl,
         expiresInMinutes: 30,
         instructions:
           `Transfer exactly ₦${customerPayableAmount.toLocaleString("en-NG")} to:\n` +
@@ -1136,6 +1408,7 @@ async function issuePaymentLink(ctx: ToolContext): Promise<ToolResult> {
           `Account Number: ${virtualAccountNumber}\n` +
           `Account Name: ${accountName}\n` +
           (feeModel === "customer_padded" ? `(Includes ₦${platformFee.toLocaleString("en-NG")} Biblio processing fee)` : "") +
+          (invoiceImageUrl ? `\nVisual Invoice Image Sent: ${invoiceImageUrl}` : "") +
           fulfillmentNotice,
       },
       newOrderState,
@@ -1151,31 +1424,152 @@ async function issuePaymentLink(ctx: ToolContext): Promise<ToolResult> {
 
 async function getCurrentStock(merchantId: string, sku: string): Promise<number> {
   const rows = await sql<{ stock: number }[]>`
-    select stock from products where merchant_id = ${merchantId} and sku = ${sku}
+    select COALESCE(quantity, stock, 0)::int as stock
+    from products
+    where (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
+      and (sku = ${sku} or id::text = ${sku})
+      and deleted_at is null
+    limit 1
   `;
   return rows[0]?.stock ?? 0;
 }
 
-async function executeSearchWeb(query: string): Promise<{ snippets: string[]; query: string }> {
-  const apiKey = process.env.BRAVE_SEARCH_API_KEY;
-  if (!apiKey) return { snippets: ["Web search not configured. Tell the customer you cannot check market prices right now."], query };
+function stripHtmlTags(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
-  const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=5`;
-  const res = await fetch(url, {
-    headers: {
-      "Accept": "application/json",
-      "X-Subscription-Token": apiKey,
-    },
-  });
+async function executeSearchWeb(query: string): Promise<{ snippets: string[]; query: string; provider?: string }> {
+  // 1. Tavily (optional — 1,000 free searches/mo, NO credit card required at app.tavily.com)
+  const tavilyKey = process.env.TAVILY_API_KEY?.trim();
+  if (tavilyKey) {
+    try {
+      const res = await fetch("https://api.tavily.com/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_key: tavilyKey,
+          query,
+          max_results: 5,
+          search_depth: "basic",
+        }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { results?: Array<{ title?: string; content?: string }> };
+        const snippets = (data.results ?? [])
+          .slice(0, 4)
+          .map((r) => `• ${r.title ?? "Result"}: ${(r.content ?? "").slice(0, 260)}`);
+        if (snippets.length > 0) return { snippets, query, provider: "tavily" };
+      }
+    } catch (err) {
+      logger.warn("[searchWeb] Tavily failed, falling back to free no-key search", err);
+    }
+  }
 
-  if (!res.ok) return { snippets: [`Search failed: ${res.status}`], query };
+  // 2. Serper.dev (optional — 2,500 free Google searches, NO credit card required at serper.dev)
+  const serperKey = process.env.SERPER_API_KEY?.trim();
+  if (serperKey) {
+    try {
+      const res = await fetch("https://google.serper.dev/search", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-API-KEY": serperKey,
+        },
+        body: JSON.stringify({ q: query, num: 5 }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { organic?: Array<{ title?: string; snippet?: string }> };
+        const snippets = (data.organic ?? [])
+          .slice(0, 4)
+          .map((r) => `• ${r.title ?? "Result"}: ${r.snippet ?? ""}`);
+        if (snippets.length > 0) return { snippets, query, provider: "serper" };
+      }
+    } catch (err) {
+      logger.warn("[searchWeb] Serper failed, falling back to free no-key search", err);
+    }
+  }
 
-  const data = await res.json() as any;
-  const snippets: string[] = (data.web?.results ?? [])
-    .slice(0, 3)
-    .map((r: any) => `• ${r.title}: ${r.description}`);
+  // 3. DuckDuckGo HTML (100% free, ZERO API key, ZERO credit card — works out of the box)
+  try {
+    const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+    const res = await fetch(ddgUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; BiblioBot/1.0; +https://biblio.app)",
+        "Accept": "text/html",
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const titleMatches = [...html.matchAll(/class="result__a"[^>]*>([\s\S]*?)<\/a>/gi)];
+      const snippetMatches = [...html.matchAll(/class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi)];
+      const snippets: string[] = [];
+      for (let i = 0; i < Math.min(4, titleMatches.length); i++) {
+        const title = stripHtmlTags(titleMatches[i][1] ?? "");
+        const desc = stripHtmlTags(snippetMatches[i]?.[1] ?? "");
+        if (title) snippets.push(desc ? `• ${title}: ${desc}` : `• ${title}`);
+      }
+      if (snippets.length > 0) return { snippets, query, provider: "duckduckgo" };
+    }
+  } catch (err) {
+    logger.warn("[searchWeb] DuckDuckGo HTML search failed", err);
+  }
 
-  return { snippets, query };
+  // 4. DuckDuckGo Instant Answer JSON API (100% free, no key)
+  try {
+    const iaUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
+    const res = await fetch(iaUrl, { signal: AbortSignal.timeout(6_000) });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        AbstractText?: string;
+        Heading?: string;
+        RelatedTopics?: Array<{ Text?: string }>;
+      };
+      const snippets: string[] = [];
+      if (data.AbstractText) {
+        snippets.push(`• ${data.Heading || query}: ${data.AbstractText}`);
+      }
+      for (const topic of (data.RelatedTopics ?? []).slice(0, 3)) {
+        if (topic.Text) snippets.push(`• ${topic.Text}`);
+      }
+      if (snippets.length > 0) return { snippets, query, provider: "duckduckgo-instant" };
+    }
+  } catch (err) {
+    logger.warn("[searchWeb] DuckDuckGo Instant Answer failed", err);
+  }
+
+  // 5. Wikipedia Search API (100% free, no key)
+  try {
+    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=3&format=json`;
+    const res = await fetch(wikiUrl, { signal: AbortSignal.timeout(6_000) });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        query?: { search?: Array<{ title?: string; snippet?: string }> };
+      };
+      const snippets = (data.query?.search ?? []).map(
+        (r) => `• ${r.title ?? "Wikipedia"}: ${stripHtmlTags(r.snippet ?? "")}`,
+      );
+      if (snippets.length > 0) return { snippets, query, provider: "wikipedia" };
+    }
+  } catch (err) {
+    logger.warn("[searchWeb] Wikipedia search failed", err);
+  }
+
+  return {
+    snippets: ["Live web search is temporarily unreachable. Tell the customer you cannot check external market prices right now."],
+    query,
+  };
 }
 
 async function sourcePrice(productQuery: string, ctx: ToolContext): Promise<ToolResult> {
@@ -1208,18 +1602,25 @@ Select the suppliers that are most likely to carry this product based on their d
 Return a JSON array of the supplier IDs that match. If none match, return [].
 Output ONLY valid JSON in the format: { "matches": ["id1", "id2"] }`;
 
-    const completion = await groq.chat.completions.create({
-      messages: [{ role: "user", content: prompt }],
-      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
-      response_format: { type: "json_object" },
-      temperature: 0,
-    });
+    const completion = await meterGroqChatCompletion(
+      { merchantId: ctx.merchantId, feature: "b2b_source_routing" },
+      () => groq.chat.completions.create({
+        messages: [{ role: "user", content: prompt }],
+        model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+        response_format: { type: "json_object" },
+        max_tokens: 2048,
+        temperature: 0,
+      }),
+    );
 
-    const resultText = completion.choices[0]?.message?.content || '{"matches":[]}';
-    const parsed = JSON.parse(resultText) as { matches: string[] };
-    
-    if (parsed.matches && Array.isArray(parsed.matches)) {
-      matchedSources = sources.filter(s => parsed.matches.includes(s.id));
+    const resultText = completion.choices[0]?.message?.content?.trim();
+    if (resultText) {
+      const parsed = JSON.parse(resultText) as { matches: string[] };
+      if (parsed.matches && Array.isArray(parsed.matches)) {
+        matchedSources = sources.filter(s => parsed.matches.includes(s.id));
+      }
+    } else {
+      logger.warn("[sourcePrice] Empty LLM routing response; falling back to default sources.");
     }
   } catch (err) {
     logger.error("[sourcePrice] Semantic routing failed, falling back to default sources.", err);
@@ -1329,7 +1730,7 @@ async function checkAvailability(merchantId: string, dateStr: string, durationMi
     let durMins = durationMinutes || 30;
 
     if (!durationMinutes && serviceId) {
-      const srv = await sql<{duration_minutes: number}[]>`SELECT duration_minutes FROM services WHERE id = ${serviceId} LIMIT 1`;
+      const srv = await sql<{duration_minutes: number}[]>`SELECT duration_minutes FROM services WHERE id = ${serviceId} AND merchant_id = ${merchantId} LIMIT 1`;
       if (srv.length) durMins = srv[0].duration_minutes;
     }
 
@@ -1394,13 +1795,12 @@ async function checkAvailability(merchantId: string, dateStr: string, durationMi
 async function bookAppointment(merchantId: string, customerId: string, serviceId: string, startTime: string, title: string) {
   try {
     const { createCalendarEvent } = await import("@ace/shared/integrations/googleCalendar");
-    const { Queue } = await import("bullmq");
-    const { redis } = await import("@ace/shared/clients");
+    const { createQueue } = await import("@ace/shared/pgQueue.js");
     const crypto = await import("crypto");
     
-    // 1. Fetch service details
+    // 1. Fetch service details (strictly scoped to merchant)
     const srv = await sql<{name: string; duration_minutes: number; price: number}[]>`
-      SELECT name, duration_minutes, price FROM services WHERE id = ${serviceId} LIMIT 1
+      SELECT name, duration_minutes, price FROM services WHERE id = ${serviceId} AND merchant_id = ${merchantId} LIMIT 1
     `;
     if (!srv.length) return { ok: false, error: "Service not found." };
     const serviceName = srv[0].name;
@@ -1435,15 +1835,18 @@ async function bookAppointment(merchantId: string, customerId: string, serviceId
     const formattedDateTime = new Date(startTime).toLocaleString("en-GB", { timeZone: "Africa/Lagos", dateStyle: "medium", timeStyle: "short" });
     const msgText = `✅ *Appointment Confirmed!*\n\n📅 *${serviceName}*\n🕐 ${formattedDateTime}\n🔖 Ref: ${shortId}\n\nWe'll send you a reminder 30 minutes before. See you then! 🙌`;
     
-    const cust = await sql<{phone: string}[]>`SELECT phone FROM customers WHERE id = ${customerId} LIMIT 1`;
-    if (cust.length && cust[0].phone) {
-       await sendCustomerMessage({ toPhone: cust[0].phone, text: msgText }, undefined, merchantId);
+    if (customerId) {
+      try {
+        await sendCustomerMessage({ toPhone: customerId, text: msgText }, undefined, merchantId);
+      } catch (sendErr) {
+        logger.warn(`[bookAppointment] Failed to send WhatsApp confirmation to ${customerId}:`, sendErr);
+      }
     }
 
     // 6. BullMQ delayed job
     const delay = new Date(startTime).getTime() - Date.now() - 30 * 60000;
     if (delay > 0) {
-      const q = new Queue("appointment-reminders", { connection: redis.options });
+      const q = createQueue("appointment-reminders");
       await q.add("remind", {
         merchantId, customerId, serviceId, appointmentId, startTime, serviceName
       }, { delay });
@@ -1454,7 +1857,8 @@ async function bookAppointment(merchantId: string, customerId: string, serviceId
       try {
         const vendor = await sql<{contact_phone: string}[]>`SELECT contact_phone FROM merchants WHERE id = ${merchantId} LIMIT 1`;
         if (vendor.length && vendor[0].contact_phone) {
-           const oauthLink = `https://biblio.com/oauth/google?merchantId=${merchantId}`;
+           const apiBase = (process.env.MERCHANT_API_PUBLIC_URL || process.env.API_PUBLIC_URL || `http://localhost:${process.env.MERCHANT_API_PORT || 3004}`).replace(/\/+$/, "");
+           const oauthLink = `${apiBase}/oauth/google?merchantId=${encodeURIComponent(merchantId)}`;
            const alertText = `⚠️ *Biblio Alert:* A customer just booked an appointment (*${serviceName}* on *${formattedDateTime}*), but your Google Calendar isn't connected!\n\nPlease link your calendar to sync this and future bookings automatically: ${oauthLink}`;
            await sendCustomerMessage({ toPhone: vendor[0].contact_phone, text: alertText }, undefined, merchantId);
         }

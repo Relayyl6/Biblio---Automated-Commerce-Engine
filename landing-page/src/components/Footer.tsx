@@ -1,225 +1,203 @@
 import React from 'react';
-import {
-  ArrowRight,
-  Sparkles,
-  MessageCircle,
-} from 'lucide-react';
+import { ArrowUpRight, Mail } from 'lucide-react';
+import { Reveal } from './Reveal';
 
 interface FooterProps {
   onOpenWaitlist?: (phone?: string) => void;
 }
 
 export const Footer: React.FC<FooterProps> = ({ onOpenWaitlist }) => {
+  const handleBackToTop = () => {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   return (
-    <footer className="relative bg-[#050608] text-zinc-400 border-t border-white/[0.08] overflow-hidden w-full min-w-full">
-      {/* Top subtle ambient glow */}
-      <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[800px] h-[250px] bg-emerald-500/[0.04] blur-[140px] pointer-events-none rounded-full" />
-      <div className="absolute inset-0 apple-subtle-grid opacity-20 pointer-events-none" />
+    <footer
+      className="relative w-full min-h-[100svh] flex flex-col text-white overflow-x-clip"
+      style={{
+        background:
+          'linear-gradient(180deg, #080201 0%, #240703 24%, #6E1A08 58%, #C43A16 84%, #E8552D 100%)',
+      }}
+    >
+      {/* Subtle architectural sheen */}
+      <div
+        className="absolute inset-0 pointer-events-none opacity-25"
+        style={{
+          background:
+            'radial-gradient(ellipse 80% 45% at 50% 0%, rgba(255,255,255,0.06) 0%, transparent 70%)',
+        }}
+      />
 
-      {/* 1. Contained Pre-Footer Callout Card (Not full-width, clean rounded card atop) */}
-      <div className="relative max-w-4xl mx-auto px-4 sm:px-6 pt-12 sm:pt-20 pb-12 sm:pb-16 z-10">
-        <div className="rounded-2xl sm:rounded-3xl apple-card p-6 sm:p-10 lg:p-12 border border-white/10 relative overflow-hidden bg-gradient-to-b from-white/[0.04] to-transparent shadow-2xl">
-          <div className="relative z-10 max-w-2xl">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-ember-500/20 border border-ember-500/30 text-ember-400 font-mono text-[11px] mb-3 sm:mb-4">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>BATCH 1 NOW OPEN • 80 SPOTS REMAINING</span>
-            </div>
-
-            <h3 className="text-2xl sm:text-4xl font-extrabold text-white tracking-tight leading-tight mb-3">
-              Ready to automate your WhatsApp sales?
-            </h3>
-            
-            <p className="text-zinc-400 text-xs sm:text-base leading-relaxed mb-6 sm:mb-8 max-w-lg">
-              Join 4,200+ Nigerian merchants closing deals 24/7 without fake transfer alerts, haggling stress, or missed DMs.
+      {/* Full-viewport flex column: pt clears the floating navbar at y=0, justify-between fills 100svh cleanly */}
+      <div className="relative z-10 flex-1 flex flex-col justify-between w-full max-w-[1440px] mx-auto px-6 sm:px-10 lg:px-14 pt-28 sm:pt-32 lg:pt-32 pb-6 sm:pb-8">
+        {/* Top Row: Headline & CTA Left + Asymmetric Staggered Editorial Link Groups Right */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-8 items-start">
+          {/* Left CTA Block */}
+          <Reveal direction="left" distance={28} duration={560} className="lg:col-span-5 flex flex-col items-start">
+            <h2 className="font-display font-bold text-3xl sm:text-4xl lg:text-[42px] tracking-[-0.03em] leading-[1.06] text-white max-w-md mb-3">
+              Need help with Biblio?
+            </h2>
+            <p className="text-sm sm:text-base text-white/75 leading-relaxed max-w-sm mb-5 sm:mb-6">
+              Reach out about Lagos Batch 1 access, setup, or your WhatsApp store.
             </p>
 
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
                 onClick={() => onOpenWaitlist && onOpenWaitlist()}
-                className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-ember-500 hover:bg-ember-600 text-white font-bold text-xs sm:text-sm transition-all shadow-lg shadow-ember-500/25 active:scale-98 w-full sm:w-auto"
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-white text-ink-950 hover:bg-paper-50 font-semibold text-sm transition-all duration-150 shadow-lg active:scale-[0.97]"
               >
-                <span>Join Batch 1 Waitlist</span>
-                <ArrowRight className="w-4 h-4" />
+                <span>Join early access</span>
+                <ArrowUpRight className="w-4 h-4" />
               </button>
 
               <a
-                href="#simulator"
-                className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-white/[0.05] hover:bg-white/10 text-white font-semibold text-xs sm:text-sm border border-white/10 transition-colors w-full sm:w-auto"
+                href="mailto:yemuelinc@gmail.com"
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-white font-medium text-sm border border-white/20 transition-all duration-150 backdrop-blur-sm"
               >
-                <span>Try Interactive Demo</span>
+                <span>Email support</span>
+                <Mail className="w-4 h-4" />
               </a>
             </div>
-          </div>
-        </div>
-      </div>
+          </Reveal>
 
-      {/* 2. Full-Width Edge-to-Edge Navigation & Legal Surface (User requested: max-w-full) */}
-      <div className="w-full px-4 sm:px-8 lg:px-14 pb-12 pt-8 sm:pt-12 border-t border-white/[0.08] relative z-10">
-        {/* Clean, Human 4-Column Navigation Layout - Full Width Across All Monitors */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 sm:gap-10 pb-12 sm:pb-16 border-b border-white/[0.08] w-full">
-          {/* Brand & Location Column (Span 5 on Desktop) */}
-          <div className="lg:col-span-5 flex flex-col justify-between">
-            <div>
-              {/* Brand Lockup */}
-              <a href="#" className="flex items-center gap-2 group mb-3">
-                <div className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center flex-shrink-0">
-                  <img src="/biblio-logo.png" alt="Biblio Logo" className="w-full h-full object-contain" />
-                </div>
-                <div className="flex flex-col">
-                  <div className="flex items-center">
-                    <span className="font-extrabold text-base tracking-tight text-white leading-none">
-                      Biblio
-                    </span>
-                    <span className="text-[10px] font-bold text-emerald-400 align-super ml-0.5 leading-none">
-                      ™
-                    </span>
-                  </div>
-                  <span className="text-[9px] font-mono font-medium text-emerald-400/80 tracking-wide uppercase mt-0.5">
-                    Live-in Business Agent
-                  </span>
-                </div>
-              </a>
-
-              <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed max-w-sm mb-5">
-                Autonomous commerce infrastructure built for Nigerian social sellers. Negotiates in natural Pidgin, locks Paystack escrow, and coordinates riders.
-              </p>
-
-              {/* Direct WhatsApp Contact Button */}
-              <div className="mb-4">
-                <a
-                  href="https://wa.me/2349064982841"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-xs text-emerald-400 hover:text-emerald-300 transition-all group"
-                >
-                  <MessageCircle className="w-4 h-4 text-emerald-400 group-hover:scale-105 transition-transform" />
-                  <span className="font-medium">Chat directly with our team on WhatsApp</span>
-                  <span className="text-zinc-500 group-hover:translate-x-0.5 transition-transform">→</span>
-                </a>
+          {/* Right: Intentionally Staggered / Scattered Architectural Navigation Clusters */}
+          <Reveal
+            direction="up"
+            distance={24}
+            delay={90}
+            duration={560}
+            className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-12 gap-x-6 gap-y-8"
+          >
+            {/* Cluster 01 — Explore (Top-left aligned) */}
+            <div className="col-span-1 sm:col-span-4 border-t border-white/15 pt-3">
+              <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-[0.18em] text-white/50 mb-3">
+                <span>Pages</span>
+                <span>01</span>
               </div>
-            </div>
-
-            <div className="text-[11px] text-zinc-500 font-mono">
-              Yaba, Lagos, Nigeria
-            </div>
-          </div>
-
-          {/* Navigation Links: grid-cols-2 on mobile, grid-cols-3 on tab, normal way on desktop (lg:col-span-7) */}
-          <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-3 gap-8 sm:gap-8 lg:gap-10">
-            {/* Col 1: Product */}
-            <div>
-              <h4 className="text-xs font-mono font-bold tracking-wider uppercase text-white mb-3 sm:mb-4">
-                Product
-              </h4>
-              <ul className="space-y-2.5 text-xs">
+              <ul className="space-y-2 text-sm text-white/80">
                 <li>
-                  <a href="#features" className="hover:text-emerald-400 transition-colors">
-                    Pidgin Haggling
+                  <a href="#" className="hover:text-white hover:translate-x-0.5 inline-block transition-all">
+                    Home
                   </a>
                 </li>
                 <li>
-                  <a href="#features" className="hover:text-emerald-400 transition-colors">
-                    Voice Note Orders
+                  <a href="#features" className="hover:text-white hover:translate-x-0.5 inline-block transition-all">
+                    Capabilities
                   </a>
                 </li>
                 <li>
-                  <a href="#features" className="hover:text-emerald-400 transition-colors">
-                    Paystack Escrow
+                  <a href="#app-flow" className="hover:text-white hover:translate-x-0.5 inline-block transition-all">
+                    Order flow
                   </a>
                 </li>
                 <li>
-                  <a href="#features" className="hover:text-emerald-400 transition-colors">
-                    Rider Dispatch
+                  <a href="#simulator" className="hover:text-white hover:translate-x-0.5 inline-block transition-all">
+                    Live demo
                   </a>
                 </li>
                 <li>
-                  <a href="#features" className="hover:text-emerald-400 transition-colors">
-                    Status Stories
-                  </a>
-                </li>
-                <li>
-                  <a href="#simulator" className="hover:text-emerald-400 transition-colors text-emerald-400 font-medium">
-                    Interactive Demo →
+                  <a href="#faq" className="hover:text-white hover:translate-x-0.5 inline-block transition-all">
+                    FAQs
                   </a>
                 </li>
               </ul>
             </div>
 
-            {/* Col 2: Platform */}
-            <div>
-              <h4 className="text-xs font-mono font-bold tracking-wider uppercase text-white mb-3 sm:mb-4">
-                Platform
-              </h4>
-              <ul className="space-y-2.5 text-xs">
+            {/* Cluster 02 — Product (Stepped lower for airy editorial rhythm) */}
+            <div className="col-span-1 sm:col-span-4 sm:mt-7 border-t border-white/15 pt-3">
+              <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-[0.18em] text-white/50 mb-3">
+                <span>Biblio</span>
+                <span>02</span>
+              </div>
+              <ul className="space-y-2 text-sm text-white/80">
                 <li>
-                  <a href="#how-it-works" className="hover:text-emerald-400 transition-colors">
-                    How It Works
+                  <a href="#features" className="hover:text-white hover:translate-x-0.5 inline-block transition-all">
+                    Pidgin haggling
                   </a>
                 </li>
                 <li>
-                  <a href="#pricing" className="hover:text-emerald-400 transition-colors">
-                    Pricing & Plans
+                  <a href="#features" className="hover:text-white hover:translate-x-0.5 inline-block transition-all">
+                    Voice notes
                   </a>
                 </li>
                 <li>
-                  <a href="#features" className="hover:text-emerald-400 transition-colors">
-                    Margin Protection
+                  <a href="#features" className="hover:text-white hover:translate-x-0.5 inline-block transition-all">
+                    Paystack escrow
                   </a>
                 </li>
                 <li>
-                  <a href="#faq" className="hover:text-emerald-400 transition-colors">
-                    Merchant FAQ
+                  <a href="#features" className="hover:text-white hover:translate-x-0.5 inline-block transition-all">
+                    Rider dispatch
                   </a>
                 </li>
               </ul>
             </div>
 
-            {/* Col 3: Trust & Support */}
-            <div>
-              <h4 className="text-xs font-mono font-bold tracking-wider uppercase text-white mb-3 sm:mb-4">
-                Trust & Support
-              </h4>
-              <ul className="space-y-2.5 text-xs">
+            {/* Cluster 03 — Direct Contact (Offset subtly between 01 & 02) */}
+            <div className="col-span-2 sm:col-span-4 sm:mt-3 border-t border-white/15 pt-3">
+              <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-[0.18em] text-white/50 mb-3">
+                <span>Direct</span>
+                <span>03</span>
+              </div>
+              <ul className="grid grid-cols-2 sm:grid-cols-1 gap-x-4 gap-y-2 text-sm text-white/80">
                 <li>
-                  <a href="#faq" className="hover:text-emerald-400 transition-colors">
-                    Privacy Policy
+                  <a
+                    href="https://wa.me/2349064982841"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 hover:text-white transition-colors"
+                  >
+                    <span>WhatsApp</span>
+                    <ArrowUpRight className="w-3 h-3 opacity-60" />
                   </a>
                 </li>
                 <li>
-                  <a href="#faq" className="hover:text-emerald-400 transition-colors">
-                    Terms of Service
+                  <a
+                    href="mailto:yemuelinc@gmail.com"
+                    className="hover:text-white transition-colors break-all sm:break-normal"
+                  >
+                    yemuelinc@gmail.com
                   </a>
                 </li>
                 <li>
-                  <a href="#faq" className="hover:text-emerald-400 transition-colors">
-                    Escrow Guarantee
+                  <a href="#faq" className="hover:text-white transition-colors">
+                    Privacy policy
                   </a>
                 </li>
-                <li>
-                  <a href="mailto:support@biblio.africa" className="hover:text-emerald-400 transition-colors break-all sm:break-normal">
-                    support@biblio.africa
-                  </a>
-                </li>
+                <li className="text-white/55 font-mono text-xs pt-0.5">Yaba, Lagos</li>
               </ul>
             </div>
-          </div>
+          </Reveal>
         </div>
 
-        {/* Minimalist Bottom Bar - Spans Full Width */}
-        <div className="pt-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500 text-center sm:text-left w-full">
+        {/* Monumental Uppercase BIBLIO Wordmark */}
+        <Reveal direction="up" distance={34} delay={110} duration={600} className="w-full my-auto py-2 sm:py-3">
+          <div className="w-full flex items-center justify-center overflow-hidden">
+            <span
+              className="block w-full text-center font-display font-black uppercase text-white select-none leading-[0.82] tracking-[-0.045em]"
+              style={{
+                fontSize: 'clamp(5.2rem, min(25vw, 30svh), 24rem)',
+              }}
+              aria-label="BIBLIO"
+            >
+              BIBLIO
+            </span>
+          </div>
+        </Reveal>
+
+        {/* Minimal Bottom Bar */}
+        <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs sm:text-sm text-white/80">
           <div>
-            © {new Date().getFullYear()} Biblio Technologies Ltd. All rights reserved.
+            © {new Date().getFullYear()} Biblio Technologies Ltd. Built in Lagos, Nigeria.
           </div>
-
-          <div className="text-[11px] text-zinc-500">
-            Built with pride in Lagos, Nigeria 🇳🇬
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <span className="text-[11px] font-mono text-zinc-400">All Systems Operational</span>
-          </div>
+          <button
+            type="button"
+            onClick={handleBackToTop}
+            className="hover:text-white transition-colors font-medium"
+          >
+            Back to top
+          </button>
         </div>
       </div>
     </footer>

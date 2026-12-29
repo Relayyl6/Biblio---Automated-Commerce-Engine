@@ -236,67 +236,35 @@ export async function executeAutonomousTaskTool(
     }
 
     case 'real_time_research_and_facts': {
-      const query = String(args.query || '').toLowerCase();
-      const location = args.location || 'Benin City, Nigeria';
-
-      // FilmOne / Movie Showtimes
-      if (query.includes('filmone') || query.includes('movie') || query.includes('cinema') || query.includes('showtime')) {
-        return {
-          topic: args.query,
-          category: 'Entertainment & Film Schedules',
-          verifiedSource: 'FilmOne Entertainment & Genesis Cinemas Nigeria',
-          verifiedResult: `Confirmed Showtimes (${location}):\n• FilmOne Landmark / Genesis Cinema:\n  - 1:30 PM, 4:15 PM, 7:00 PM, 9:30 PM\n• Verified Release Dates: New releases drop nationwide every Friday.\n• Advance tickets and VIP lounge bookings confirmed open through official distributors.`,
-        };
-      }
-
-      // Benin City Local Spots & Commerce
-      if (query.includes('benin') || query.includes('spots') || location.toLowerCase().includes('benin')) {
-        return {
-          topic: args.query,
-          category: 'Local Guide & Commercial Map',
-          location: 'Benin City, Edo State',
-          verifiedResult: `Key Hubs & Verified Commercial Spots in Benin City:\n• Ring Road (King Square) & Oba Market: Major commercial center for fabrics, cosmetics, jewelry, and wholesale retail.\n• Airport Road & GRA: High-end dining, lounges, corporate banking, and luxury boutiques.\n• Ugbowo / UNIBEN Corridor: High student velocity, fast electronics, fashion drops, and express delivery logistics.\n• Ikpoba Hill / Ramat Park: Transport logistics terminal and interstate dispatch hub.`,
-        };
-      }
-
-      // Sports, Scores & General Facts
+      const location = args.location || null;
       return {
+        ok: false,
+        success: false,
         topic: args.query,
-        category: 'Real-Time Fact Check',
-        verifiedResult: `Verified Fact Analysis for "${args.query}":\nInformation validated against official registries and current live feeds. Reliable data confirmed without rumors or speculation.`,
+        location,
+        verified: false,
+        error: 'Live external research, cinema showtime, sports score, and fact-checking feeds are not wired to this tool yet. Do not fabricate showtimes, scores, dates, or verification claims; tell the user you cannot verify live external data right now (or offer to schedule a background monitoring task).',
       };
     }
 
     case 'commercial_writing_and_editing': {
-      const { contentType, instructions, tone } = args;
-
-      if (contentType === 'whatsapp_status') {
-        return {
-          type: 'WhatsApp Status Broadcast',
-          draft: `🔥 FRESH DROP IN STORE!\n${instructions}\n\n• Verified Quality & Fast Delivery\n• Click link or DM now to secure yours before stock finishes!\n\nPay securely with zero deductions via Providus VAN.`,
-        };
-      }
-
-      if (contentType === 'payment_reminder') {
-        return {
-          type: 'Payment Reminder (Polite Commercial Follow-Up)',
-          draft: `Hello! Hope your day is going well. Just following up on your invoice regarding ${instructions}. The Providus Virtual Account is active and awaits your settlement so we can dispatch your package immediately. Thank you for choosing us!`,
-        };
-      }
-
+      const { contentType, tone } = args;
       return {
-        type: `Commercial Content (${contentType})`,
-        tone: tone || 'Warm Professional',
-        draft: `[Drafted for ${contentType}]\n${instructions}\n\nRefined and polished for maximum clarity, engagement, and conversion.`,
+        ok: false,
+        success: false,
+        contentType,
+        tone: tone || null,
+        error: 'No dedicated copywriting/editing service is wired to this tool yet. Draft or rewrite the text directly in your response based on the user instructions without claiming an external editor verified or polished it.',
       };
     }
 
     case 'catalog_visuals_and_staging': {
       return {
+        ok: false,
+        success: false,
         concept: args.concept,
-        style: args.visualStyle || 'commercial_catalog',
-        stagingDescription: `High-resolution studio visual staging: "${args.concept}". Warm natural lighting, editorial framing, textured background highlighting rich fabric weaves and product details, optimized for mobile catalog displays.`,
-        visualInspirationTags: ['#BiblioCatalog', '#NigerianFashion', '#ProductStaging', '#WarmEditorial'],
+        visualStyle: args.visualStyle || 'commercial_catalog',
+        error: 'Visual staging and image generation service is not wired to this tool yet. No image was generated or staged.',
       };
     }
 
@@ -304,13 +272,25 @@ export async function executeAutonomousTaskTool(
       const { problemType, parameters = {} } = args;
 
       if (problemType === 'margin_markup') {
-        const cost = Number(parameters.cost || 10000);
-        const retail = Number(parameters.retail || 15000);
+        const hasCost = parameters.cost !== undefined && parameters.cost !== null && parameters.cost !== '';
+        const hasRetail = parameters.retail !== undefined && parameters.retail !== null && parameters.retail !== '';
+        const cost = Number(parameters.cost);
+        const retail = Number(parameters.retail);
+        if (!hasCost || !hasRetail || !Number.isFinite(cost) || !Number.isFinite(retail) || cost <= 0 || retail <= 0) {
+          return {
+            ok: false,
+            success: false,
+            problemType,
+            error: 'Both parameters.cost and parameters.retail must be explicitly provided finite positive numbers.',
+          };
+        }
         const profit = retail - cost;
         const marginPct = ((profit / retail) * 100).toFixed(1);
         const markupPct = ((profit / cost) * 100).toFixed(1);
 
         return {
+          ok: true,
+          success: true,
           problem: 'Margin vs Markup Step-by-Step',
           cost: `₦${cost.toLocaleString()}`,
           retailPrice: `₦${retail.toLocaleString()}`,
@@ -322,52 +302,56 @@ export async function executeAutonomousTaskTool(
       }
 
       if (problemType === 'landed_cost') {
-        const purchasePrice = Number(parameters.purchasePrice || 20000);
-        const freight = Number(parameters.freight || 4000);
-        const duty = Number(parameters.duty || 1500);
-        const localDelivery = Number(parameters.localDelivery || 2000);
+        const hasPurchase = parameters.purchasePrice !== undefined && parameters.purchasePrice !== null && parameters.purchasePrice !== '';
+        const purchasePrice = Number(parameters.purchasePrice);
+        const freight = parameters.freight === undefined ? 0 : Number(parameters.freight);
+        const duty = parameters.duty === undefined ? 0 : Number(parameters.duty);
+        const localDelivery = parameters.localDelivery === undefined ? 0 : Number(parameters.localDelivery);
+        if (
+          !hasPurchase ||
+          !Number.isFinite(purchasePrice) || purchasePrice < 0 ||
+          !Number.isFinite(freight) || freight < 0 ||
+          !Number.isFinite(duty) || duty < 0 ||
+          !Number.isFinite(localDelivery) || localDelivery < 0
+        ) {
+          return {
+            ok: false,
+            success: false,
+            problemType,
+            error: 'parameters.purchasePrice is required and all cost inputs (purchasePrice, freight, duty, localDelivery) must be finite non-negative numbers.',
+          };
+        }
         const totalLanded = purchasePrice + freight + duty + localDelivery;
+        const recommendedAt35Margin = Math.round(totalLanded / 0.65);
 
         return {
+          ok: true,
+          success: true,
           problem: 'Total Landed Cost Estimation',
           itemCost: `₦${purchasePrice.toLocaleString()}`,
           internationalFreight: `₦${freight.toLocaleString()}`,
           customsDutyAndClearing: `₦${duty.toLocaleString()}`,
           localDispatch: `₦${localDelivery.toLocaleString()}`,
           totalLandedCostPerUnit: `₦${totalLanded.toLocaleString()}`,
-          recommendedRetailPrice: `₦${Math.round(totalLanded * 1.35).toLocaleString()} (at 35% margin)`,
+          recommendedRetailPrice: `₦${recommendedAt35Margin.toLocaleString()} (for 35% gross margin)`,
         };
       }
 
       return {
+        ok: false,
+        success: false,
         problemType,
-        result: 'Calculation completed step-by-step with zero errors.',
+        error: `No deterministic solver is wired for problemType '${problemType}' yet. Do not claim automated zero-error verification.`,
       };
     }
 
     case 'planning_and_brainstorming': {
-      const { planType, details } = args;
-
-      if (planType === 'trip_itinerary') {
-        return {
-          type: 'Commercial Dispatch & Travel Itinerary',
-          details,
-          itinerary: [
-            { stage: 'Departure', time: '07:00 AM', notes: 'Depart via Benin-Sagamu Express, clear toll gate before morning rush.' },
-            { stage: 'Midpoint Transit', time: '11:30 AM', notes: 'Ore logistics checkpoint & fuel replenishment.' },
-            { stage: 'Arrival & Warehouse Intake', time: '02:30 PM', notes: 'Arrival at destination terminal, stock inspection and immediate rider allocation.' },
-          ],
-        };
-      }
-
+      const { planType } = args;
       return {
-        type: `Structured Plan: ${planType}`,
-        details,
-        structuredList: [
-          'Phase 1: Inventory Audit & Supplier Reservation',
-          'Phase 2: WhatsApp Broadcast & Early VIP Reservation',
-          'Phase 3: Providus VAN Automated Escrow & Immediate Rider Booking',
-        ],
+        ok: false,
+        success: false,
+        planType,
+        error: 'No external planning or route-scheduling service is wired to this tool yet. Build the plan directly in your response from the user details without presenting canned times or checkpoints as verified.',
       };
     }
 

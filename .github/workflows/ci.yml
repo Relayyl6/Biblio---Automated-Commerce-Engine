@@ -50,6 +50,9 @@ jobs:
     - name: TypeScript Compile Check
       run: npm run typecheck
 
+    - name: Run Unit & Security Tests
+      run: npm test
+
     - name: Build Docker Image
       run: docker build -t ace-whatsapp:latest .
 

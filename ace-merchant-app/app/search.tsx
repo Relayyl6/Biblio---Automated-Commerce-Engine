@@ -42,9 +42,6 @@ export default function SearchScreen() {
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedQuery(query);
-      if (query.trim().length >= 2) {
-        addRecentSearch(query.trim());
-      }
     }, 300);
     return () => clearTimeout(timer);
   }, [query]);
@@ -85,7 +82,7 @@ export default function SearchScreen() {
       className="flex-1"
     >
       <View className="px-4 flex-row items-center mb-3">
-        <Pressable onPress={() => router.back()} hitSlop={10} className="p-2 mr-0 active:opacity-60">
+        <Pressable onPress={() => (router.canGoBack() ? router.back() : router.replace('/(tabs)' as any))} hitSlop={10} className="p-2 mr-0 active:opacity-60">
           <ArrowLeft size={24} color={c.textPrimary} />
         </Pressable>
         <Animated.View entering={FadeIn.delay(100)} className="flex-1">
@@ -99,7 +96,12 @@ export default function SearchScreen() {
         </Animated.View>
       </View>
 
-      <ScrollView className="flex-1 px-4" keyboardShouldPersistTaps="handled">
+      <ScrollView
+        className="flex-1 px-4"
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: 120 }}
+      >
         {isLoading && hasQuery ? (
           <SearchSkeleton count={5} />
         ) : hasQuery ? (
@@ -145,7 +147,7 @@ export default function SearchScreen() {
               })}
             </Animated.View>
           ) : (
-            <EmptyState icon={SearchIcon} title="No results" subtitle={`Nothing matched "${debouncedQuery}". Try a different term.`} />
+            <EmptyState beanState="emptyBag" title="Nothing matched" subtitle={`I couldn't find "${debouncedQuery}". Try a product name, phone number, or order note.`} />
           )
         ) : (
           <Animated.View entering={FadeInDown.delay(150).springify()}>

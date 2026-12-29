@@ -11,6 +11,7 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { Check, X, Clock } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
 import { colors, radius, shadows } from '../../theme';
+import { PriceBand } from './PriceBand';
 
 const SCREEN_WIDTH = Dimensions.get('window').width;
 const SWIPE_THRESHOLD = SCREEN_WIDTH * 0.4;
@@ -23,6 +24,10 @@ export interface DraftCardProps {
   title: string;
   subtitle: string;
   status?: string;
+  askedPrice?: number;
+  lowestPrice?: number;
+  listPrice?: number;
+  onPress?: () => void;
   onApprove: (id: string) => void;
   onReject: (id: string) => void;
   onSnooze?: (id: string) => void;
@@ -34,7 +39,20 @@ export interface DraftCardProps {
  * Exception card: left 4px accent bar in review amber (c.review),
  * clear title and subtitle, with reversible swipe actions.
  */
-export function SwipeableDraftCard({ id, type, title, subtitle, status, onApprove, onReject, onSnooze }: DraftCardProps) {
+export function SwipeableDraftCard({
+  id,
+  type,
+  title,
+  subtitle,
+  status,
+  askedPrice,
+  lowestPrice,
+  listPrice,
+  onPress,
+  onApprove,
+  onReject,
+  onSnooze,
+}: DraftCardProps) {
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
@@ -57,6 +75,7 @@ export function SwipeableDraftCard({ id, type, title, subtitle, status, onApprov
   };
 
   const panGesture = Gesture.Pan()
+    .activeOffsetX([-12, 12])
     .onUpdate((event) => {
       translateX.value = event.translationX;
     })
@@ -156,8 +175,15 @@ export function SwipeableDraftCard({ id, type, title, subtitle, status, onApprov
             )}
           </View>
 
-          <Text style={{ color: c.textPrimary }} className="text-lg font-bold tracking-tight mb-1">{title || 'Pending Decision'}</Text>
-          <Text style={{ color: c.textSecondary }} className="text-sm leading-relaxed">{subtitle || ''}</Text>
+          <Pressable onPress={onPress} disabled={!onPress} className="active:opacity-90">
+            <Text style={{ color: c.textPrimary }} className="text-lg font-bold tracking-tight mb-1">{title || 'Pending Decision'}</Text>
+            <Text style={{ color: c.textSecondary }} className="text-sm leading-relaxed">{subtitle || ''}</Text>
+            {typeof askedPrice === 'number' && typeof lowestPrice === 'number' && typeof listPrice === 'number' && (
+              <View className="mt-2.5 pt-2 border-t" style={{ borderColor: c.border }}>
+                <PriceBand askedPrice={askedPrice} lowestPrice={lowestPrice} listPrice={listPrice} />
+              </View>
+            )}
+          </Pressable>
         </Animated.View>
       </GestureDetector>
     </View>

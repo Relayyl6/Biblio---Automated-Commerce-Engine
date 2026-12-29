@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useId } from 'react';
 import {
   View,
   Text,
@@ -14,7 +14,9 @@ import {
 } from 'react-native';
 import { CameraView, CameraType, FlashMode, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
+import Svg, { Defs, LinearGradient as SvgLinearGradient, Rect, Stop } from 'react-native-svg';
 import { safeHaptics } from '../utils/sanitizers';
+import { useKeyboardBottomInset } from '../hooks/useKeyboardBottomInset';
 import {
   Camera,
   SwitchCamera,
@@ -102,12 +104,19 @@ export default function InAppCameraModal({
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView | null>(null);
 
+  const rawScrimId = useId().replace(/[^a-zA-Z0-9]/g, '') || 'cam';
+  const scrimGradId = `camBottomScrim-${rawScrimId}`;
   const [facing, setFacing] = useState<CameraType>('back');
   const [flash, setFlash] = useState<FlashMode>('off');
   const [category, setCategory] = useState<AttachmentType>(initialCategory);
   const [isCapturing, setIsCapturing] = useState(false);
   const [capturedPhoto, setCapturedPhoto] = useState<{ uri: string; base64: string } | null>(null);
   const [note, setNote] = useState('');
+  const {
+    containerRef: reviewContainerRef,
+    onContainerLayout: handleReviewLayout,
+    bottomPadding: reviewBottomPadding,
+  } = useKeyboardBottomInset({ closedMinPadding: 0, openPadding: 8 });
 
   // Sync initial category when opening
   React.useEffect(() => {
@@ -144,9 +153,18 @@ export default function InAppCameraModal({
       });
 
       if (photo && photo.uri) {
+        let base64 = photo.base64 || '';
+        if (!base64) {
+          try {
+            const FS = require('expo-file-system/legacy');
+            if (FS?.readAsStringAsync) {
+              base64 = await FS.readAsStringAsync(photo.uri, { encoding: FS.EncodingType?.Base64 ?? 'base64' });
+            }
+          } catch {}
+        }
         setCapturedPhoto({
           uri: photo.uri,
-          base64: photo.base64 || '',
+          base64,
         });
       }
     } catch (err) {
@@ -170,9 +188,19 @@ export default function InAppCameraModal({
       });
 
       if (!result.canceled && result.assets?.[0]?.uri) {
+        const asset = result.assets[0];
+        let base64 = asset.base64 || '';
+        if (!base64) {
+          try {
+            const FS = require('expo-file-system/legacy');
+            if (FS?.readAsStringAsync) {
+              base64 = await FS.readAsStringAsync(asset.uri, { encoding: FS.EncodingType?.Base64 ?? 'base64' });
+            }
+          } catch {}
+        }
         setCapturedPhoto({
-          uri: result.assets[0].uri,
-          base64: result.assets[0].base64 || '',
+          uri: asset.uri,
+          base64,
         });
       }
     } catch (err) {
@@ -187,7 +215,7 @@ export default function InAppCameraModal({
   };
 
   const handleConfirm = () => {
-    if (!capturedPhoto) return;
+    if (!capturedPhoto || !capturedPhoto.base64) return;
     safeHaptics.impact();
 
     onCapture({
@@ -203,10 +231,10 @@ export default function InAppCameraModal({
   const handleRequestPermission = async () => {
     safeHaptics.impact();
     if (permission && !permission.granted && !permission.canAskAgain) {
-      await Linking.openSettings();
+      await Linking.openSettings().catch(() => {});
       return;
     }
-    await requestPermission();
+    await requestPermission().catch(() => {});
   };
 
   if (!visible) return null;
@@ -227,11 +255,11 @@ export default function InAppCameraModal({
             restock invoices, transfer receipts, and CAC documents.
           </Text>
           <View className="w-full gap-3">
-            <Pressable
+              <Pressable
               onPress={handleRequestPermission}
-              className="w-full py-4 rounded-2xl bg-emerald-500 items-center justify-center active:opacity-80"
+              className="w-full py-4 rounded-2xl bg-[#1B55E2] items-center justify-center active:opacity-80"
             >
-              <Text className="text-black font-bold text-base">
+              <Text className="text-white font-bold text-base">
                 {permission && !permission.granted && !permission.canAskAgain
                   ? 'Open System Settings'
                   : 'Allow Camera Access'}
@@ -252,7 +280,10 @@ export default function InAppCameraModal({
       ) : capturedPhoto ? (
           /* ─── Photo Review & Confirmation Screen ─── */
           <KeyboardAvoidingView
+            ref={reviewContainerRef as any}
+            onLayout={handleReviewLayout}
             behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={Platform.OS === 'android' && reviewBottomPadding > 8 ? { paddingBottom: reviewBottomPadding } : undefined}
             className="flex-1 bg-black"
           >
             <Image
@@ -262,7 +293,7 @@ export default function InAppCameraModal({
             />
 
             {/* Top Bar on Review Screen */}
-            <View className="pt-12 px-4 pb-4 flex-row items-center justify-between bg-gradient-to-b from-black/80 to-transparent">
+            <View className="pt-12 px-4 pb-4 flex-row items-center justify-between bg-black/40">
               <Pressable
                 onPress={handleRetake}
                 className="w-10 h-10 rounded-full bg-black/60 items-center justify-center border border-white/20 active:opacity-70"
@@ -348,11 +379,11 @@ export default function InAppCameraModal({
 
                 <Pressable
                   onPress={handleConfirm}
-                  style={{ backgroundColor: activeCategoryConfig.color }}
-                  className="flex-2 py-3.5 rounded-2xl items-center justify-center flex-row gap-2 active:opacity-80 px-6"
+                  style={{ backgroundColor: activeCategoryConfig.color, flex: 2 }}
+                  className="py-3.5 rounded-2xl items-center justify-center flex-row gap-2 active:opacity-80 px-6"
                 >
-                  <Check size={18} color="#000000" />
-                  <Text className="text-black font-extrabold text-sm">Send to Copilot</Text>
+                  <Check size={18} color="#FFFFFF" />
+                  <Text className="text-white font-extrabold text-sm">Send to Biblio</Text>
                 </Pressable>
               </View>
             </View>
@@ -368,7 +399,7 @@ export default function InAppCameraModal({
             />
 
             {/* Top Bar Controls */}
-            <View className="pt-12 px-4 pb-3 bg-gradient-to-b from-black/80 via-black/40 to-transparent">
+            <View className="pt-12 px-4 pb-3 bg-black/45">
               <View className="flex-row items-center justify-between mb-3">
                 {/* Close Button */}
                 <Pressable
@@ -456,8 +487,20 @@ export default function InAppCameraModal({
               </View>
             </View>
 
-            {/* Bottom Controls Bar */}
-            <View className="pb-12 pt-6 px-8 flex-row items-center justify-between bg-gradient-to-t from-black/90 via-black/60 to-transparent">
+            {/* Bottom Controls Bar with native SVG gradient scrim (RN ignores CSS bg-gradient-to-t) */}
+            <View className="relative pb-12 pt-10 px-8 flex-row items-center justify-between overflow-hidden">
+              <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+                <Svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">
+                  <Defs>
+                    <SvgLinearGradient id={scrimGradId} x1="0" y1="0" x2="0" y2="1">
+                      <Stop offset="0%" stopColor="#000000" stopOpacity="0" />
+                      <Stop offset="45%" stopColor="#000000" stopOpacity="0.62" />
+                      <Stop offset="100%" stopColor="#000000" stopOpacity="0.92" />
+                    </SvgLinearGradient>
+                  </Defs>
+                  <Rect x="0" y="0" width="100" height="100" fill={`url(#${scrimGradId})`} />
+                </Svg>
+              </View>
               {/* Photo Library Picker */}
               <Pressable
                 onPress={handlePickFromLibrary}

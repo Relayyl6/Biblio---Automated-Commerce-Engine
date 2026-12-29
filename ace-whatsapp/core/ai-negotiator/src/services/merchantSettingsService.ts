@@ -142,9 +142,9 @@ export class MerchantSettingsService {
     `;
 
     if (enabled) {
-      await redis.set(`vacation_mode:${merchantId}`, finalMsg, 'EX', 86400 * 14);
+      await redis.set(`vacation_mode:${merchantId}`, finalMsg, 'EX', 86400 * 14).catch(() => {});
     } else {
-      await redis.del(`vacation_mode:${merchantId}`);
+      await redis.del(`vacation_mode:${merchantId}`).catch(() => {});
     }
 
     logger.info(`[MerchantSettingsService] Vacation mode set to ${enabled} for merchant ${merchantId}`);

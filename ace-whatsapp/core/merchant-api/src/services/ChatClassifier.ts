@@ -1,4 +1,9 @@
+import crypto from "node:crypto";
 import { sql } from "@ace/shared/clients";
+
+function hashPhone(raw: string): string {
+  return crypto.createHash("sha256").update(raw.trim().toLowerCase()).digest("hex");
+}
 
 export type ChatClass = 'business' | 'personal' | 'uncertain';
 
@@ -15,9 +20,10 @@ const isUuid = (val: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 
 export class ChatClassifier {
   private static COMMERCIAL_KEYWORDS = [
-    'price', 'how much', 'cost', 'available', 'order', 'stock', 'pay', 'account',
-    'bank', 'transfer', 'delivery', 'deliver', 'size', 'colour', 'color', 'ankara',
-    'buy', 'invoice', 'discount', 'last price', 'sef', 'catalog', 'catalogue'
+    'price', 'how much', 'cost', 'available', 'order', 'stock', 'in stock', 'pay', 'paid',
+    'account', 'bank', 'transfer', 'receipt', 'delivery', 'deliver', 'dispatch', 'pickup',
+    'size', 'colour', 'color', 'ankara', 'buy', 'invoice', 'discount', 'last price',
+    'sef', 'catalog', 'catalogue', 'amount', 'wholesale', 'send account', 'delivery fee'
   ];
 
   private static PERSONAL_KEYWORDS = [
@@ -32,7 +38,8 @@ export class ChatClassifier {
     merchantId: string,
     chatId: string,
     messageText: string,
-    senderPhone?: string
+    senderPhone?: string,
+    senderName?: string
   ): Promise<ClassificationResult> {
     if (!merchantId || !isUuid(merchantId)) {
       throw new Error(`Invalid merchantId format: "${merchantId}" is not a valid UUID`);
@@ -82,6 +89,7 @@ export class ChatClassifier {
 
     let classification: ChatClass = 'uncertain';
     let confidence = 0.5;
+    let preserveExisting = false;
     const reasons: string[] = [];
 
     if (commercialHits.length > 0 && personalHits.length === 0) {
@@ -96,54 +104,77 @@ export class ChatClassifier {
       classification = 'uncertain';
       confidence = 0.5;
       reasons.push(`Mixed commercial and personal markers detected.`);
+    } else if (
+      existing.length > 0 &&
+      (existing[0].classification === 'business' || existing[0].classification === 'personal')
+    ) {
+      // Neutral follow-ups (e.g. "ok", "yes", "thanks") must not downgrade an already-classified thread.
+      classification = existing[0].classification as ChatClass;
+      confidence = Number(existing[0].confidence ?? 0.65);
+      preserveExisting = true;
+      reasons.push(`Retained previous ${classification} classification on neutral follow-up.`);
     } else {
       classification = 'uncertain';
       confidence = 0.4;
       reasons.push('Insufficient signals for definitive classification.');
     }
 
-    // 3. Upsert classification record
-    await sql`
-      INSERT INTO chat_classifications (merchant_id, chat_id, customer_id, classification, confidence, reasons, updated_at)
-      VALUES (${merchantId}::uuid, ${chatId}, ${senderPhone || chatId}, ${classification}, ${confidence}, ${JSON.stringify(reasons)}::jsonb, NOW())
-      ON CONFLICT (merchant_id, chat_id) DO UPDATE SET
-        classification = EXCLUDED.classification,
-        confidence = EXCLUDED.confidence,
-        reasons = EXCLUDED.reasons,
-        updated_at = NOW()
-    `;
+    // 3. Upsert classification record (skip overwriting existing non-uncertain row on neutral follow-up)
+    if (!preserveExisting) {
+      await sql`
+        INSERT INTO chat_classifications (merchant_id, chat_id, customer_id, classification, confidence, reasons, updated_at)
+        VALUES (${merchantId}::uuid, ${chatId}, ${senderPhone || chatId}, ${classification}, ${confidence}, ${JSON.stringify(reasons)}::jsonb, NOW())
+        ON CONFLICT (merchant_id, chat_id) DO UPDATE SET
+          classification = EXCLUDED.classification,
+          confidence = EXCLUDED.confidence,
+          reasons = EXCLUDED.reasons,
+          updated_at = NOW()
+      `;
+    }
 
-    // 4. If uncertain, add message to short-TTL quarantine (24h) in both storage tables
+    // 4. If uncertain, add/refresh message in canonical short-TTL quarantine_chats table (24h, deduped per contact)
     if (classification === 'uncertain') {
-      await sql`
-        INSERT INTO chat_quarantine (merchant_id, chat_id, message_id, content, sender_phone, status, expires_at)
-        VALUES (
-          ${merchantId}::uuid,
-          ${chatId},
-          ${'msg_' + Date.now()},
-          ${messageText},
-          ${senderPhone || null},
-          'quarantined',
-          NOW() + INTERVAL '24 hours'
-        )
+      const rawPhone = senderPhone || chatId;
+      const phoneHash = hashPhone(rawPhone);
+      const cleanName = typeof senderName === 'string' && senderName.trim() ? senderName.trim() : null;
+      const existingQ = await sql<{ id: string }[]>`
+        SELECT id FROM quarantine_chats
+        WHERE merchant_id = ${merchantId}::uuid
+          AND contact_phone_hash = ${phoneHash}
+          AND status = 'quarantined'
+          AND expires_at > NOW()
+        LIMIT 1
       `;
-
-      await sql`
-        INSERT INTO quarantine_chats (
-          id, merchant_id, contact_raw_phone, trigger_message, confidence_score, intent_detected, status, expires_at, created_at, updated_at
-        ) VALUES (
-          gen_random_uuid(),
-          ${merchantId}::uuid,
-          ${senderPhone || chatId},
-          ${messageText},
-          ${confidence},
-          ${classification},
-          'quarantined',
-          NOW() + INTERVAL '24 hours',
-          NOW(),
-          NOW()
-        )
-      `;
+      if (existingQ[0]) {
+        await sql`
+          UPDATE quarantine_chats
+          SET trigger_message = ${safeMessageText},
+              sender_name = COALESCE(${cleanName}, sender_name),
+              confidence_score = ${confidence},
+              expires_at = NOW() + INTERVAL '24 hours',
+              updated_at = NOW()
+          WHERE id = ${existingQ[0].id}::uuid
+        `;
+      } else {
+        await sql`
+          INSERT INTO quarantine_chats (
+            id, merchant_id, contact_phone_hash, contact_raw_phone, sender_name, trigger_message, confidence_score, intent_detected, status, expires_at, created_at, updated_at
+          ) VALUES (
+            gen_random_uuid(),
+            ${merchantId}::uuid,
+            ${phoneHash},
+            ${rawPhone},
+            ${cleanName},
+            ${safeMessageText},
+            ${confidence},
+            ${classification},
+            'quarantined',
+            NOW() + INTERVAL '24 hours',
+            NOW(),
+            NOW()
+          )
+        `;
+      }
     }
 
     const isSoftMode = classification === 'uncertain';
@@ -199,34 +230,27 @@ export class ChatClassifier {
         updated_at = NOW()
     `;
 
-    // Synchronize both quarantine tables
+    // Canonical quarantine_chats update
+    const phoneHash = hashPhone(chatId);
     if (resolution === 'personal' || resolution === 'ignore') {
-      await sql`
-        DELETE FROM chat_quarantine
-        WHERE merchant_id = ${merchantId}::uuid AND chat_id = ${chatId}
-      `;
       await sql`
         UPDATE quarantine_chats
         SET status = 'confirmed_personal', trigger_message = '[PURGED_PERSONAL]', updated_at = NOW()
-        WHERE merchant_id = ${merchantId}::uuid AND contact_raw_phone = ${chatId}
+        WHERE merchant_id = ${merchantId}::uuid
+          AND (contact_raw_phone = ${chatId} OR contact_phone_hash = ${phoneHash})
       `;
     } else {
-      // Mark quarantined as approved/promoted
-      await sql`
-        UPDATE chat_quarantine
-        SET status = 'approved'
-        WHERE merchant_id = ${merchantId}::uuid AND chat_id = ${chatId}
-      `;
       await sql`
         UPDATE quarantine_chats
         SET status = 'promoted_business', updated_at = NOW()
-        WHERE merchant_id = ${merchantId}::uuid AND contact_raw_phone = ${chatId}
+        WHERE merchant_id = ${merchantId}::uuid
+          AND (contact_raw_phone = ${chatId} OR contact_phone_hash = ${phoneHash})
       `;
     }
   }
 
   /**
-   * List pending quarantined chats awaiting vendor prompt
+   * List pending quarantined chats awaiting vendor prompt (from canonical quarantine_chats)
    */
   static async getQuarantinedChats(merchantId: string): Promise<any[]> {
     if (!merchantId || !isUuid(merchantId)) {
@@ -234,11 +258,23 @@ export class ChatClassifier {
     }
 
     return sql`
-      SELECT q.id, q.chat_id, q.content, q.sender_phone, q.expires_at, q.created_at,
-             c.confidence, c.reasons
-      FROM chat_quarantine q
-      LEFT JOIN chat_classifications c ON c.merchant_id = q.merchant_id AND c.chat_id = q.chat_id
-      WHERE q.merchant_id = ${merchantId}::uuid AND q.status = 'quarantined' AND q.expires_at > NOW()
+      SELECT q.id,
+             q.contact_raw_phone AS chat_id,
+             q.contact_raw_phone AS sender_phone,
+             q.sender_name,
+             q.trigger_message AS content,
+             q.confidence_score AS confidence,
+             q.intent_detected,
+             q.status,
+             q.expires_at,
+             q.created_at,
+             c.reasons
+      FROM quarantine_chats q
+      LEFT JOIN chat_classifications c
+        ON c.merchant_id = q.merchant_id AND c.chat_id = q.contact_raw_phone
+      WHERE q.merchant_id = ${merchantId}::uuid
+        AND q.status = 'quarantined'
+        AND q.expires_at > NOW()
       ORDER BY q.created_at DESC
       LIMIT 20
     `;

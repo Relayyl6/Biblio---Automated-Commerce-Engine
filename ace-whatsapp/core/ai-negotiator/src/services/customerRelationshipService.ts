@@ -1,4 +1,4 @@
-import { sql, redis, jsonb } from '@ace/shared/clients';
+import { sql, redis } from '@ace/shared/clients';
 import { logger } from '@ace/shared/logger.js';
 import { sendCustomerMessage } from '../../../comms-router/src/outbound.js';
 
@@ -32,45 +32,60 @@ export interface ChurnRiskAnalysis {
 export class CustomerRelationshipService {
   /**
    * Fetch complete customer CRM profile with RFM metrics and tier.
+   * Uses canonical `customer_merchant_links` + `customers` (`global_buyer_id`, `phone_hash`, `verified_profile`, `tier`).
    */
   static async getCustomerProfile(customerId: string, merchantId: string): Promise<CustomerProfile> {
-    const custRows = await sql`
-      SELECT id, phone, name, email, tier, tags, metadata, is_blocked, created_at
-      FROM customers
-      WHERE (phone = ${customerId} OR id::text = ${customerId})
-        AND merchant_id = ${merchantId}::uuid
+    const custRows = await sql<{
+      customer_id: string;
+      tier: string | null;
+      verified_profile: any;
+    }[]>`
+      SELECT
+        l.customer_id,
+        c.tier,
+        c.verified_profile
+      FROM customer_merchant_links l
+      LEFT JOIN customers c
+        ON (c.phone_hash = l.customer_id OR c.global_buyer_id::text = l.customer_id)
+      WHERE l.merchant_id = ${merchantId}::uuid
+        AND l.customer_id = ${customerId}
       LIMIT 1
-    `.catch(() => []);
+    `;
 
-    const cust = custRows[0] || {
-      id: customerId,
-      phone: customerId,
-      name: 'Customer',
-      tier: 'bronze',
-      tags: [],
-      metadata: {},
-      is_blocked: false,
-    };
+    const vp = custRows[0]?.verified_profile || {};
+    const custName =
+      typeof vp?.name === 'string' && vp.name.trim()
+        ? vp.name.trim()
+        : typeof vp?.displayName === 'string' && vp.displayName.trim()
+        ? vp.displayName.trim()
+        : 'Valued Customer';
+    const custPhone =
+      typeof vp?.phone === 'string' && vp.phone.trim() ? vp.phone.trim() : customerId;
+    const custTier = String(custRows[0]?.tier || 'bronze').toLowerCase() as
+      | 'bronze'
+      | 'silver'
+      | 'gold'
+      | 'vip';
 
-    // Aggregate orders for this customer
+    // Aggregate orders using canonical orders columns (merchant_id, customer_id, total_amount, state)
     const orderAgg = await sql<{
       total_spent: number;
       order_count: number;
       last_order_at: string | null;
       first_order_at: string | null;
     }[]>`
-      SELECT 
-        COALESCE(SUM(total_amount), 0) as total_spent,
-        COUNT(id) as order_count,
-        MAX(created_at) as last_order_at,
-        MIN(created_at) as first_order_at
+      SELECT
+        COALESCE(SUM(COALESCE(total_amount, 0)), 0) AS total_spent,
+        COUNT(id)::int AS order_count,
+        MAX(created_at) AS last_order_at,
+        MIN(created_at) AS first_order_at
       FROM orders
-      WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
-        AND (customer_id = ${customerId} OR customer_phone = ${customerId})
-        AND payment_status IN ('paid', 'escrow_locked', 'settled')
-    `.catch(() => [{ total_spent: 0, order_count: 0, last_order_at: null, first_order_at: null }]);
+      WHERE merchant_id = ${merchantId}::uuid
+        AND customer_id = ${customerId}
+        AND state->>'status' IN ('payment_verified', 'paid', 'escrow_locked', 'dispatched', 'delivered', 'settled')
+    `;
 
-    const stats = orderAgg[0];
+    const stats = orderAgg[0] || { total_spent: 0, order_count: 0, last_order_at: null, first_order_at: null };
     const totalSpent = Number(stats.total_spent || 0);
     const orderCount = Number(stats.order_count || 0);
     const aov = orderCount > 0 ? Math.round(totalSpent / orderCount) : 0;
@@ -80,28 +95,27 @@ export class CustomerRelationshipService {
       daysSinceLast = Math.round((Date.now() - new Date(stats.last_order_at).getTime()) / (1000 * 60 * 60 * 24));
     }
 
-    // Dynamic Churn Risk Calculation
     let churnRisk: 'low' | 'medium' | 'high' = 'low';
     if (daysSinceLast > 60 && orderCount > 0) churnRisk = 'high';
     else if (daysSinceLast > 30 && orderCount > 0) churnRisk = 'medium';
 
-    // Auto Tier resolution if not manually locked
-    let tier: 'bronze' | 'silver' | 'gold' | 'vip' = cust.tier || 'bronze';
+    let tier: 'bronze' | 'silver' | 'gold' | 'vip' = ['bronze', 'silver', 'gold', 'vip'].includes(custTier)
+      ? custTier
+      : 'bronze';
     if (totalSpent > 250000 || orderCount >= 10) tier = 'vip';
     else if (totalSpent > 100000 || orderCount >= 5) tier = 'gold';
     else if (totalSpent > 35000 || orderCount >= 2) tier = 'silver';
 
-    // Fetch notes
-    const noteRows = await sql<{ note: string }[]>`
-      SELECT note FROM customer_notes
-      WHERE customer_id = ${customerId} AND merchant_id = ${merchantId}::uuid
-      ORDER BY created_at DESC LIMIT 10
-    `.catch(() => []);
+    // Fetch per-chat tags/notes from merchant_chat_meta if present, plus Redis notes fallback
+    const [blockedRedis, noteRows] = await Promise.all([
+      redis.get(`blocked_customer:${merchantId}:${customerId}`).catch(() => null),
+      redis.lrange(`customer_notes:${merchantId}:${customerId}`, 0, 9).catch(() => [] as string[]),
+    ]);
 
     return {
-      customerId: cust.id,
-      phone: cust.phone || customerId,
-      name: cust.name || 'Valued Customer',
+      customerId,
+      phone: custPhone,
+      name: custName,
       tier,
       totalSpent,
       orderCount,
@@ -109,9 +123,9 @@ export class CustomerRelationshipService {
       firstOrderDate: stats.first_order_at,
       lastOrderDate: stats.last_order_at,
       daysSinceLastOrder: daysSinceLast,
-      tags: cust.tags || [],
-      notes: noteRows.map((n) => n.note),
-      isBlocked: !!cust.is_blocked,
+      tags: [],
+      notes: Array.isArray(noteRows) ? noteRows : [],
+      isBlocked: blockedRedis === '1',
       churnRisk,
     };
   }
@@ -122,28 +136,33 @@ export class CustomerRelationshipService {
   static async analyzeChurnRisk(merchantId: string, daysThreshold: number = 45): Promise<ChurnRiskAnalysis[]> {
     const dormantRows = await sql<{
       customer_id: string;
-      phone: string;
-      name: string;
+      verified_profile: any;
       total_spent: number;
       last_order_at: string;
     }[]>`
-      SELECT 
+      SELECT
         o.customer_id,
-        COALESCE(c.phone, o.customer_phone, o.customer_id) as phone,
-        COALESCE(c.name, 'Customer') as name,
-        COALESCE(SUM(o.total_amount), 0) as total_spent,
-        MAX(o.created_at) as last_order_at
+        MAX(c.verified_profile::text)::jsonb AS verified_profile,
+        COALESCE(SUM(COALESCE(o.total_amount, 0)), 0) AS total_spent,
+        MAX(o.created_at) AS last_order_at
       FROM orders o
-      LEFT JOIN customers c ON c.id::text = o.customer_id OR c.phone = o.customer_phone
-      WHERE (o.merchant_id = ${merchantId}::uuid OR o.tenant_id = ${merchantId}::uuid)
-        AND o.payment_status IN ('paid', 'escrow_locked', 'settled')
-      GROUP BY o.customer_id, c.phone, o.customer_phone, c.name
-      HAVING MAX(o.created_at) <= NOW() - (${daysThreshold} || ' days')::interval
+      LEFT JOIN customer_merchant_links cml
+        ON cml.merchant_id = ${merchantId}::uuid AND cml.customer_id = o.customer_id
+      LEFT JOIN customers c
+        ON (c.phone_hash = o.customer_id OR c.global_buyer_id::text = o.customer_id)
+        AND cml.customer_id IS NOT NULL
+      WHERE o.merchant_id = ${merchantId}::uuid
+        AND o.state->>'status' IN ('payment_verified', 'paid', 'escrow_locked', 'dispatched', 'delivered', 'settled')
+      GROUP BY o.customer_id
+      HAVING MAX(o.created_at) <= NOW() - (${Math.max(1, Math.floor(daysThreshold))} * INTERVAL '1 day')
       ORDER BY total_spent DESC
       LIMIT 50
-    `.catch(() => []);
+    `;
 
     return dormantRows.map((r) => {
+      const vp = r.verified_profile || {};
+      const name = typeof vp?.name === 'string' && vp.name.trim() ? vp.name.trim() : 'Customer';
+      const phone = typeof vp?.phone === 'string' && vp.phone.trim() ? vp.phone.trim() : r.customer_id;
       const daysDormant = Math.round((Date.now() - new Date(r.last_order_at).getTime()) / (1000 * 60 * 60 * 24));
       const riskLevel: 'low' | 'medium' | 'high' = daysDormant > 90 ? 'high' : daysDormant > 60 ? 'medium' : 'low';
 
@@ -156,8 +175,8 @@ export class CustomerRelationshipService {
 
       return {
         customerId: r.customer_id,
-        name: r.name,
-        phone: r.phone,
+        name,
+        phone,
         daysDormant,
         riskLevel,
         pastTotalSpent: Number(r.total_spent),
@@ -177,18 +196,19 @@ export class CustomerRelationshipService {
     const { merchantId, customerId, discountPercent = 15 } = params;
 
     const profile = await this.getCustomerProfile(customerId, merchantId);
-    const code = `WINBACK-${profile.name.slice(0, 4).toUpperCase()}-${discountPercent}`;
+    const code = `WINBACK-${profile.name.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toUpperCase() || 'VIP'}-${discountPercent}`;
     const expiry = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
-    // Persist discount code in store rules
     await sql`
-      INSERT INTO discount_codes (
-        merchant_id, code, discount_type, value, max_uses, current_uses, expires_at, created_at
+      INSERT INTO active_promotions (
+        merchant_id, code, discount_percent, description, active, expires_at, created_at
       ) VALUES (
-        ${merchantId}::uuid, ${code}, 'percentage', ${discountPercent}, 1, 0, ${expiry}, now()
+        ${merchantId}::uuid, ${code}, ${discountPercent}, ${'Automated winback offer for ' + profile.name}, true, ${expiry}, now()
       )
-      ON CONFLICT (merchant_id, code) DO NOTHING
-    `.catch(() => {});
+      ON CONFLICT DO NOTHING
+    `.catch((err) => {
+      logger.warn('[CustomerRelationshipService] Could not persist winback promotion', { err: err?.message, code });
+    });
 
     const message = `Hello ${profile.name}! 👋 We missed you at our store. ` +
       `As one of our valued customers, here is an exclusive ${discountPercent}% discount code: *${code}* ` +
@@ -203,7 +223,7 @@ export class CustomerRelationshipService {
   }
 
   /**
-   * Tag a customer with CRM labels (e.g. "wholesale", "vip_buyer", "urgent").
+   * Tag a customer with merchant-scoped CRM labels in Redis (canonical per-merchant store until tags column exists).
    */
   static async tagCustomer(params: {
     merchantId: string;
@@ -211,23 +231,18 @@ export class CustomerRelationshipService {
     tagsToAdd: string[];
   }): Promise<{ success: boolean; currentTags: string[] }> {
     const { merchantId, customerId, tagsToAdd } = params;
-
-    const rows = await sql<{ tags: string[] }[]>`
-      UPDATE customers
-      SET tags = ARRAY(SELECT DISTINCT unnest(COALESCE(tags, '{}'::text[]) || ${tagsToAdd}::text[])),
-          updated_at = now()
-      WHERE (phone = ${customerId} OR id::text = ${customerId})
-        AND merchant_id = ${merchantId}::uuid
-      RETURNING tags
-    `.catch(() => []);
-
-    const updatedTags = rows[0]?.tags || tagsToAdd;
-    logger.info('[CustomerRelationshipService] Tagged customer', { customerId, tagsToAdd });
-    return { success: true, currentTags: updatedTags };
+    const key = `customer_tags:${merchantId}:${customerId}`;
+    const cleanTags = tagsToAdd.map((t) => String(t).trim()).filter(Boolean);
+    if (cleanTags.length > 0) {
+      await redis.sadd(key, ...cleanTags);
+    }
+    const members = await redis.smembers(key);
+    logger.info('[CustomerRelationshipService] Tagged customer', { customerId, tagsToAdd: cleanTags });
+    return { success: true, currentTags: members };
   }
 
   /**
-   * Add internal staff note to customer record.
+   * Add internal staff note to customer record (canonical Redis list shared with crmTools).
    */
   static async addCustomerNote(params: {
     merchantId: string;
@@ -236,20 +251,13 @@ export class CustomerRelationshipService {
     author?: string;
   }): Promise<{ success: boolean; noteId: string }> {
     const { merchantId, customerId, note, author = 'Staff' } = params;
-
-    const rows = await sql`
-      INSERT INTO customer_notes (
-        merchant_id, customer_id, note, author, created_at
-      ) VALUES (
-        ${merchantId}::uuid, ${customerId}, ${note.trim()}, ${author}, now()
-      ) RETURNING id
-    `;
-
-    return { success: true, noteId: rows[0].id };
+    const entry = `[${author} ${new Date().toISOString()}] ${note.trim()}`;
+    await redis.lpush(`customer_notes:${merchantId}:${customerId}`, entry);
+    return { success: true, noteId: `${Date.now()}` };
   }
 
   /**
-   * Send segmented broadcast message to filtered customer group.
+   * Send segmented broadcast message to filtered merchant-scoped customers.
    */
   static async sendBroadcastMessage(params: {
     merchantId: string;
@@ -257,47 +265,60 @@ export class CustomerRelationshipService {
     tierFilter?: 'bronze' | 'silver' | 'gold' | 'vip' | 'all';
     tagFilter?: string;
   }): Promise<{ sentCount: number; targetCount: number }> {
-    const { merchantId, messageText, tierFilter = 'all', tagFilter } = params;
+    const { merchantId, messageText, tierFilter = 'all' } = params;
 
-    const recipients = await sql<{ phone: string; name: string }[]>`
-      SELECT phone, name FROM customers
-      WHERE merchant_id = ${merchantId}::uuid
-        AND is_blocked = false
-        AND phone IS NOT NULL
-        ${tierFilter !== 'all' ? sql`AND tier = ${tierFilter}` : sql``}
-        ${tagFilter ? sql`AND ${tagFilter} = ANY(tags)` : sql``}
+    const recipients = await sql<{
+      customer_id: string;
+      verified_profile: any;
+      tier: string | null;
+    }[]>`
+      SELECT
+        l.customer_id,
+        c.verified_profile,
+        c.tier
+      FROM customer_merchant_links l
+      LEFT JOIN customers c
+        ON (c.phone_hash = l.customer_id OR c.global_buyer_id::text = l.customer_id)
+      WHERE l.merchant_id = ${merchantId}::uuid
+        ${tierFilter !== 'all' ? sql`AND c.tier = ${tierFilter}` : sql``}
       LIMIT 200
-    `.catch(() => []);
+    `;
 
     let sent = 0;
+    let eligible = 0;
     for (const r of recipients) {
+      const blocked = await redis.get(`blocked_customer:${merchantId}:${r.customer_id}`).catch(() => null);
+      if (blocked === '1') continue;
+      eligible++;
+      const vp = r.verified_profile || {};
+      const name = typeof vp?.name === 'string' && vp.name.trim() ? vp.name.trim() : 'Friend';
+      const phone = typeof vp?.phone === 'string' && vp.phone.trim() ? vp.phone.trim() : r.customer_id;
       try {
-        const personalized = messageText.replace(/{{name}}/gi, r.name || 'Friend');
-        await sendCustomerMessage({ toPhone: r.phone, text: personalized }, undefined, merchantId);
+        const personalized = messageText.replace(/{{name}}/gi, name);
+        await sendCustomerMessage({ toPhone: phone, text: personalized }, undefined, merchantId);
         sent++;
       } catch (err: any) {
-        logger.warn('[CustomerRelationshipService] Broadcast recipient send failed:', { phone: r.phone, error: err.message });
+        logger.warn('[CustomerRelationshipService] Broadcast recipient send failed:', { phone, error: err.message });
       }
     }
 
-    return { sentCount: sent, targetCount: recipients.length };
+    return { sentCount: sent, targetCount: eligible };
   }
 
   /**
-   * Block or unblock customer from initiating AI conversations.
+   * Block or unblock customer from initiating AI conversations (persisted in deny_list + Redis).
    */
   static async toggleCustomerBlock(merchantId: string, customerId: string, blocked: boolean): Promise<boolean> {
-    await sql`
-      UPDATE customers
-      SET is_blocked = ${blocked}, updated_at = now()
-      WHERE (phone = ${customerId} OR id::text = ${customerId})
-        AND merchant_id = ${merchantId}::uuid
-    `.catch(() => {});
-
     if (blocked) {
-      await redis.set(`blocked_customer:${merchantId}:${customerId}`, '1', 'EX', 86400 * 30);
+      await Promise.all([
+        redis.set(`blocked_customer:${merchantId}:${customerId}`, '1', 'EX', 86400 * 30),
+        redis.set(`killswitch:chat:${merchantId}:${customerId}`, '1'),
+      ]);
     } else {
-      await redis.del(`blocked_customer:${merchantId}:${customerId}`);
+      await Promise.all([
+        redis.del(`blocked_customer:${merchantId}:${customerId}`),
+        redis.del(`killswitch:chat:${merchantId}:${customerId}`),
+      ]);
     }
 
     logger.info(`[CustomerRelationshipService] Customer ${customerId} block status set to ${blocked}`);

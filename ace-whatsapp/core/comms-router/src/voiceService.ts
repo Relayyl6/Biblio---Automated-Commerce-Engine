@@ -211,13 +211,25 @@ export async function triggerAutonomousVoiceCall(params: OutboundVoiceCallReques
   return { action: 'dialed_immediately', callRecord };
 }
 
+function escapeXml(raw: string): string {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
 /**
- * Approves a queued voice call and dials it immediately.
+ * Approves a queued voice call and dials it immediately (tenant-scoped).
  */
-export async function approvePendingVoiceCall(queueId: string): Promise<VoiceCallRecord> {
+export async function approvePendingVoiceCall(queueId: string, merchantId?: string): Promise<VoiceCallRecord> {
   const item = pendingQueue.get(queueId);
   if (!item) {
     throw new Error(`Queued voice call ${queueId} not found`);
+  }
+  if (merchantId && item.merchantId !== merchantId) {
+    throw new Error("Forbidden: unauthorized access to another merchant's queued voice call");
   }
 
   item.status = 'approved';
@@ -239,11 +251,14 @@ export async function approvePendingVoiceCall(queueId: string): Promise<VoiceCal
 }
 
 /**
- * Rejects and cancels a queued voice call.
+ * Rejects and cancels a queued voice call (tenant-scoped).
  */
-export function rejectPendingVoiceCall(queueId: string): boolean {
+export function rejectPendingVoiceCall(queueId: string, merchantId?: string): boolean {
   const item = pendingQueue.get(queueId);
   if (!item) return false;
+  if (merchantId && item.merchantId !== merchantId) {
+    throw new Error("Forbidden: unauthorized access to another merchant's queued voice call");
+  }
   item.status = 'rejected';
   pendingQueue.delete(queueId);
   logger.log(`[VoiceService] Vendor rejected voice call ${queueId}. Call cancelled.`);
@@ -326,14 +341,17 @@ export async function makeVendorProxyCall(params: OutboundVoiceCallRequest): Pro
   if (twilioSid && twilioAuth && twilioFrom) {
     try {
       const twilioClient = twilio(twilioSid, twilioAuth);
+      const safeScript = escapeXml(script);
+      const safeCallId = encodeURIComponent(callId);
+      const safeMerchantName = escapeXml(params.merchantName);
       const twiml = `
         <Response>
           <Pause length="1"/>
-          <Say voice="Polly.Ayanda" language="en-ZA">${script}</Say>
-          <Gather numDigits="1" timeout="10" action="/voice/callback?callId=${callId}" method="POST">
+          <Say voice="Polly.Ayanda" language="en-ZA">${safeScript}</Say>
+          <Gather numDigits="1" timeout="10" action="/voice/callback?callId=${safeCallId}" method="POST">
             <Pause length="2"/>
           </Gather>
-          <Say>Thank you for shopping with ${params.merchantName}. Goodbye.</Say>
+          <Say>Thank you for shopping with ${safeMerchantName}. Goodbye.</Say>
         </Response>
       `;
 

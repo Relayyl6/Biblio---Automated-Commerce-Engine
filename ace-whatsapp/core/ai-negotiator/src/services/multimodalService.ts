@@ -1,7 +1,9 @@
 import { Groq, toFile } from "groq-sdk";
 import { logger } from "@ace/shared/logger.js";
 import { sql } from "@ace/shared/clients.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine.js";
 import { runBiblioAgentTurn } from "../biblioAgentLoop.js";
+import { meterGroqChatCompletion, recordLlmCall } from "../../../../../shared/ai-sdk/metering.js";
 
 const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
 const groq = new Groq({ apiKey: GROQ_API_KEY });
@@ -25,17 +27,14 @@ export interface MultimodalAudioResult {
 
 /**
  * Ordered priority list of Gemini models to cascade through.
- * Uses Gemini 3.8 Flash, 3.5 Flash, or 3.5 Flash Lite first as requested,
- * then falls back to 2.5 Flash / 1.5 Flash before resorting to Groq Whisper.
+ * Uses supported Gemini Flash models before resorting to Groq Whisper / Claude Vision.
  */
 function getGeminiModelCascade(): string[] {
   const preferredModel = process.env.GEMINI_MODEL;
   const defaultCascade = [
+    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-1.5-flash",
   ];
 
   if (preferredModel && !defaultCascade.includes(preferredModel)) {
@@ -44,18 +43,169 @@ function getGeminiModelCascade(): string[] {
   return defaultCascade;
 }
 
+const ANTHROPIC_VISION_MODEL = "claude-sonnet-4-5-20250929";
+
+async function analyzeImageWithAnthropic(
+  merchantId: string,
+  base64Data: string,
+  mimeType: string,
+  prompt: string,
+): Promise<string | null> {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey?.startsWith("sk-ant-")) return null;
+  const startedAt = Date.now();
+  const safeMediaType =
+    mimeType === "image/png" || mimeType === "image/gif" || mimeType === "image/webp"
+      ? mimeType
+      : "image/jpeg";
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": "2023-06-01",
+    },
+    signal: AbortSignal.timeout(25000),
+    body: JSON.stringify({
+      model: ANTHROPIC_VISION_MODEL,
+      max_tokens: 1024,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: safeMediaType,
+                data: base64Data,
+              },
+            },
+            { type: "text", text: prompt },
+          ],
+        },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Anthropic vision HTTP ${res.status}: ${errText.slice(0, 150)}`);
+  }
+  const data = (await res.json()) as any;
+  const textBlocks = Array.isArray(data?.content)
+    ? data.content.filter((b: any) => b?.type === "text" && typeof b?.text === "string").map((b: any) => b.text)
+    : [];
+  const analysis = textBlocks.join("\n").trim();
+  await recordLlmCall({
+    merchantId,
+    feature: "multimodal_image_vision",
+    provider: "anthropic",
+    modelId: ANTHROPIC_VISION_MODEL,
+    inputTokens: Number(data?.usage?.input_tokens || 0),
+    outputTokens: Number(data?.usage?.output_tokens || 0),
+    latencyMs: Date.now() - startedAt,
+  }).catch(() => {});
+  return analysis || null;
+}
+
 /**
  * Process spoken audio from the merchant app or WhatsApp voice notes.
  *
- * Cascades through Gemini 3.8 Flash -> 3.5 Flash -> 3.5 Flash Lite -> 2.5 Flash
+ * Cascades through Gemini 2.5 Flash -> 1.5 Flash
  * for single-pass audio listening across pauses and entity extraction.
  *
  * Only resorts to Groq Whisper Large v3 + Llama 3.3 if all Gemini models fail or key is unset.
  */
-export async function processAudioMultimodal(
+export async function transcribeAudioWithGroqWhisper(
   merchantId: string,
   audioBase64: string,
   mimeType: string = "audio/m4a"
+): Promise<{ ok: boolean; transcription: string; engineUsed: string; error?: string }> {
+  const cleanBase64 = (audioBase64 || "").replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, "");
+  if (!cleanBase64 || cleanBase64.length < 100) {
+    return { ok: false, transcription: "", engineUsed: "groq-whisper-large-v3-turbo", error: "Recording was too short or empty." };
+  }
+  if (!GROQ_API_KEY) {
+    return { ok: false, transcription: "", engineUsed: "groq-whisper-large-v3-turbo", error: "GROQ_API_KEY is not configured." };
+  }
+
+  const audioBuffer = Buffer.from(cleanBase64, "base64");
+  const safeMime = mimeType.includes("webm")
+    ? "audio/webm"
+    : mimeType.includes("wav")
+    ? "audio/wav"
+    : mimeType.includes("mp3") || mimeType.includes("mpeg")
+    ? "audio/mpeg"
+    : mimeType.includes("ogg")
+    ? "audio/ogg"
+    : "audio/mp4";
+  const ext = safeMime.includes("webm")
+    ? "webm"
+    : safeMime.includes("wav")
+    ? "wav"
+    : safeMime.includes("mpeg")
+    ? "mp3"
+    : safeMime.includes("ogg")
+    ? "ogg"
+    : "m4a";
+
+  const models = ["whisper-large-v3-turbo", "whisper-large-v3"];
+  let lastErr: any = null;
+  for (const model of models) {
+    try {
+      const whisperStarted = Date.now();
+      const file = await toFile(audioBuffer, `voice-note.${ext}`, { type: safeMime });
+      const res = await groq.audio.transcriptions.create({
+        file,
+        model,
+        temperature: 0.0,
+        response_format: "verbose_json",
+        prompt: "Nigerian business commerce voice note, may include English, Pidgin, Naira (₦), product names, restock dates, bank details, or customer names.",
+      });
+      const text = (res.text || "").trim();
+      if (text) {
+        await recordLlmCall({
+          merchantId,
+          feature: "whisper_transcribe",
+          provider: "groq",
+          modelId: model,
+          inputTokens: Math.max(20, Math.ceil(audioBuffer.length / 4096)),
+          outputTokens: Math.max(10, Math.ceil(text.length / 4)),
+          latencyMs: Date.now() - whisperStarted,
+        }).catch(() => {});
+        void dataIntelligence.logAgentTrainingSignal({
+          service: "multimodal-voice",
+          merchantId,
+          signalType: "voice_transcription",
+          metadata: {
+            engineUsed: `groq-${model}`,
+            mimeType: safeMime,
+            audioBytes: audioBuffer.length,
+            transcriptLength: text.length,
+          },
+        });
+        return { ok: true, transcription: text, engineUsed: `groq-${model}` };
+      }
+      lastErr = new Error(`${model} returned empty transcription`);
+    } catch (err: any) {
+      lastErr = err;
+      logger.warn(`[MultimodalService] ${model} transcription failed, trying next:`, err?.message || err);
+    }
+  }
+
+  return {
+    ok: false,
+    transcription: "",
+    engineUsed: "groq-whisper-large-v3-turbo",
+    error: lastErr?.message || "Could not transcribe voice recording.",
+  };
+}
+
+export async function processAudioMultimodal(
+  merchantId: string,
+  audioBase64: string,
+  mimeType: string = "audio/m4a",
+  sessionId?: string | null
 ): Promise<MultimodalAudioResult> {
   const geminiApiKey =
     process.env.GEMINI_API_KEY ||
@@ -64,9 +214,9 @@ export async function processAudioMultimodal(
     "";
 
   // Clean raw base64 string
-  const cleanBase64 = audioBase64.replace(/^data:audio\/[a-z0-9]+;base64,/, "");
+  const cleanBase64 = audioBase64.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, "");
 
-  // ─── 1. Cascade through Gemini 3.8 / 3.5 Flash / 3.5 Flash Lite ───────────
+  // ─── 1. Cascade through Gemini 2.5 Flash / 1.5 Flash ──────────────────────
   if (geminiApiKey) {
     const modelsToTry = getGeminiModelCascade();
 
@@ -100,10 +250,11 @@ Respond ONLY with valid, raw JSON with this exact schema:
         });
 
         const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
           {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
+            signal: AbortSignal.timeout(20000),
             body: JSON.stringify({
               contents: [
                 {
@@ -114,7 +265,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
                         mimeType:
                           mimeType.includes("mp4") || mimeType.includes("m4a")
                             ? "audio/mp4"
-                            : mimeType,
+                            : mimeType.split(";")[0].trim(),
                         data: cleanBase64,
                       },
                     },
@@ -160,7 +311,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
                 orderState: { status: "no_order" as const },
               };
 
-              const agentReply = await runBiblioAgentTurn(turn, "in_app");
+              const agentReply = await runBiblioAgentTurn(turn, "in_app", { sessionId });
 
               return {
                 ok: true,
@@ -183,27 +334,16 @@ Respond ONLY with valid, raw JSON with this exact schema:
     }
   }
 
-  // ─── 2. Resilient Fallback: Groq Whisper Large v3 + Llama 3.3 ───────────────
+  // ─── 2. Resilient Free Primary/Fallback: Groq Whisper v3 Turbo ───────────────
   try {
-    logger.info("[MultimodalService] All Gemini models exhausted or key unset. Ingesting via Groq Whisper Large v3...", { merchantId });
-
-    const audioBuffer = Buffer.from(cleanBase64, "base64");
-    const file = await toFile(audioBuffer, "voice-note.m4a", { type: mimeType });
-
-    const transcriptionRes = await groq.audio.transcriptions.create({
-      file,
-      model: "whisper-large-v3",
-      language: "en",
-      temperature: 0.0,
-      response_format: "verbose_json",
-    });
-
-    const transcription = transcriptionRes.text?.trim() || "";
-    if (!transcription) {
-      throw new Error("Whisper returned empty transcription.");
+    logger.info("[MultimodalService] Ingesting audio via Groq Whisper v3 Turbo...", { merchantId });
+    const whisperRes = await transcribeAudioWithGroqWhisper(merchantId, cleanBase64, mimeType);
+    if (!whisperRes.ok || !whisperRes.transcription) {
+      throw new Error(whisperRes.error || "Whisper returned empty transcription.");
     }
+    const transcription = whisperRes.transcription;
 
-    logger.info("[MultimodalService] Whisper transcribed audio:", { transcription });
+    logger.info("[MultimodalService] Whisper transcribed audio:", { transcription, engine: whisperRes.engineUsed });
 
     // Extract structured intent using Llama 3.3
     let intent = "general_inquiry";
@@ -212,24 +352,31 @@ Respond ONLY with valid, raw JSON with this exact schema:
 
     try {
       const groqChatModel = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
-      const extraction = await groq.chat.completions.create({
-        model: groqChatModel,
-        messages: [
-          {
-            role: "system",
-            content: `You are an intent extractor for African merchant audio. Analyze this transcription and return JSON only:
+      const extraction = await meterGroqChatCompletion(
+        { merchantId, feature: "multimodal_audio_intent_extract" },
+        () => groq.chat.completions.create({
+          model: groqChatModel,
+          messages: [
+            {
+              role: "system",
+              content: `You are an intent extractor for African merchant audio. Analyze this transcription and return JSON only:
 {"intent": "book_appointment" | "catalog_product" | "update_payout" | "logistics_quote" | "check_van" | "general_inquiry", "entities": {}, "action_summary": "..."}`,
-          },
-          { role: "user", content: transcription },
-        ],
-        temperature: 0.1,
-        response_format: { type: "json_object" },
-      });
+            },
+            { role: "user", content: transcription },
+          ],
+          max_tokens: 2048,
+          temperature: 0.1,
+          response_format: { type: "json_object" },
+        }),
+      );
 
-      const parsedExtract = JSON.parse(extraction.choices[0]?.message?.content || "{}");
-      intent = parsedExtract.intent || intent;
-      entities = parsedExtract.entities || {};
-      actionSummary = parsedExtract.action_summary || "";
+      const rawExtract = extraction.choices[0]?.message?.content?.trim();
+      if (rawExtract) {
+        const parsedExtract = JSON.parse(rawExtract);
+        intent = parsedExtract.intent || intent;
+        entities = parsedExtract.entities || {};
+        actionSummary = parsedExtract.action_summary || "";
+      }
     } catch (e) {
       logger.warn("[MultimodalService] Entity extraction fallback warning:", e);
     }
@@ -251,7 +398,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
       orderState: { status: "no_order" as const },
     };
 
-    const agentReply = await runBiblioAgentTurn(turn, "in_app");
+    const agentReply = await runBiblioAgentTurn(turn, "in_app", { sessionId });
 
     return {
       ok: true,
@@ -260,7 +407,7 @@ Respond ONLY with valid, raw JSON with this exact schema:
       entities,
       actionSummary,
       reply: agentReply,
-      engineUsed: "groq-whisper",
+      engineUsed: whisperRes.engineUsed,
     };
   } catch (groqErr: any) {
     logger.error("[MultimodalService] Audio transcription failed completely:", groqErr);
@@ -285,15 +432,16 @@ export async function processImageMultimodal(
   imageBase64: string,
   promptText?: string,
   attachmentType: AttachmentType = "product_photo",
-  mimeType: string = "image/jpeg"
-): Promise<{ ok: boolean; analysis: string; reply: string; engineUsed: string }> {
+  mimeType: string = "image/jpeg",
+  options?: { turnId?: string; sessionId?: string | null }
+): Promise<{ ok: boolean; error?: string; analysis: string; reply: string; engineUsed: string }> {
   const geminiApiKey =
     process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_API_KEY ||
     process.env.GOOGLE_AI_API_KEY ||
     "";
 
-  const cleanBase64 = imageBase64.replace(/^data:image\/[a-z0-9]+;base64,/, "");
+  const cleanBase64 = imageBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "");
 
   // Tailor prompt specifically to the distinguishable attachment type
   let systemInstruction = "";
@@ -335,10 +483,11 @@ export async function processImageMultimodal(
         logger.info(`[MultimodalService] Analyzing ${attachmentType} image via ${model}...`);
 
         const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
           {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
+            signal: AbortSignal.timeout(20000),
             body: JSON.stringify({
               contents: [
                 {
@@ -380,13 +529,49 @@ export async function processImageMultimodal(
               orderState: { status: "no_order" as const },
             };
 
-            const agentReply = await runBiblioAgentTurn(turn, "in_app");
+            const agentReply = await runBiblioAgentTurn(turn, "in_app", {
+              turnId: options?.turnId,
+              sessionId: options?.sessionId ?? null,
+            });
             return { ok: true, analysis, reply: agentReply, engineUsed: model };
           }
         }
       } catch (e: any) {
         logger.warn(`[MultimodalService] ${model} image analysis failed, trying next:`, e.message);
       }
+    }
+  }
+
+  // Anthropic Claude vision fallback only when a valid sk-ant- key is configured
+  if (process.env.ANTHROPIC_API_KEY?.startsWith("sk-ant-")) {
+    try {
+      logger.info(`[MultimodalService] Analyzing ${attachmentType} image via Anthropic ${ANTHROPIC_VISION_MODEL}...`);
+      const analysis = await analyzeImageWithAnthropic(merchantId, cleanBase64, mimeType, userPrompt);
+      if (analysis) {
+        const turn = {
+          customerId: merchantId,
+          merchantId: merchantId,
+          messages: [
+            {
+              content: { text: `${headerPrefix}\n${analysis}` },
+              metadata: {
+                attachmentType,
+                hasImage: true,
+                modelUsed: ANTHROPIC_VISION_MODEL,
+              },
+            } as any,
+          ],
+          orderState: { status: "no_order" as const },
+        };
+
+        const agentReply = await runBiblioAgentTurn(turn, "in_app", {
+          turnId: options?.turnId,
+          sessionId: options?.sessionId ?? null,
+        });
+        return { ok: true, analysis, reply: agentReply, engineUsed: ANTHROPIC_VISION_MODEL };
+      }
+    } catch (e: any) {
+      logger.warn(`[MultimodalService] Anthropic vision analysis failed:`, e.message);
     }
   }
 
@@ -409,10 +594,14 @@ export async function processImageMultimodal(
     orderState: { status: "no_order" as const },
   };
 
-  const agentReply = await runBiblioAgentTurn(turn, "in_app");
+  const agentReply = await runBiblioAgentTurn(turn, "in_app", {
+    turnId: options?.turnId,
+    sessionId: options?.sessionId ?? null,
+  });
   return {
-    ok: true,
-    analysis: `${attachmentType} registered and saved.`,
+    ok: false,
+    error: "Image analysis unavailable right now. Text note was passed to Biblio.",
+    analysis: `${attachmentType} could not be visually analyzed.`,
     reply: agentReply,
     engineUsed: "fallback",
   };

@@ -28,13 +28,15 @@
 import Groq from "groq-sdk";
 import type { WAMessage, WASocket } from "@whiskeysockets/baileys";
 import P from "pino";
-import { Queue } from "bullmq";
+import { createQueue } from "@ace/shared/pgQueue.js";
 import { v2 as cloudinary } from "cloudinary";
 import { sql, redis } from "@ace/shared/clients";
 import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
 import type { VendorConfig } from "./sessionManager.js";
 import { postProductToStatus } from "./statusPoster.js";
+import { markAiSentMessage } from "./outboundAdapter.js";
 import { downloadBuffer, transcribeBuffer, unwrapWAMessage, isValidImageBuffer } from "./mediaProcessor.js";
+import { meterGroqChatCompletion } from "../../../../shared/ai-sdk/metering.js";
 
 // ─── Cloudinary config ────────────────────────────────────────────────────────
 // Configured once at module load. If any credential is absent, uploadImage()
@@ -128,7 +130,10 @@ function parsePostInstruction(raw: string): { content: string; instruction: Post
   // Match: "post to 09023287443" or "post to +2349023287443"
   const directMatch = raw.match(/\bpost(?:\s+(?:this|it))?\s+to\s+([+\d][\d\s]{7,14})\b/i);
   if (directMatch) {
-    const targetPhone = directMatch[1].replace(/[^\d]/g, "");
+    let targetPhone = directMatch[1].replace(/[^\d]/g, "");
+    if (targetPhone.startsWith("0") && targetPhone.length === 11) {
+      targetPhone = `234${targetPhone.slice(1)}`;
+    }
     return {
       content: raw.replace(directMatch[0], "").trim(),
       instruction: { type: "direct", targetPhone },
@@ -185,7 +190,7 @@ export async function parseVendorSubmission(
 
   // Standalone status command
   if (!hasImage && !hasAudio && /^status\s+(on|off)$/i.test(rawText.trim())) {
-    await handleTextOnlySubmission(msg, senderJid, sock);
+    await handleTextOnlySubmission(msg, senderJid, sock, vendor);
     return;
   }
 
@@ -202,9 +207,10 @@ export async function parseVendorSubmission(
     } catch (err) {
       logger.error({ err, vendorId: vendor.id }, "Failed to download or validate vendor image");
       if (senderJid) {
-        await sock.sendMessage(senderJid, {
+        const errMsg = await sock.sendMessage(senderJid, {
           text: "❌ Couldn't process your photo (download failed or corrupt format). Please try sending it again.",
         });
+        markAiSentMessage(errMsg?.key?.id);
       }
       return;
     }
@@ -215,7 +221,7 @@ export async function parseVendorSubmission(
       const audioBuffer = await downloadBuffer(msg, sock, 15_000);
       if (audioBuffer) {
         const mimetype = msgContent?.audioMessage?.mimetype;
-        audioTranscript = await transcribeBuffer(audioBuffer, mimetype);
+        audioTranscript = await transcribeBuffer(audioBuffer, mimetype, vendor.id);
       }
     } catch (err) {
       logger.warn({ err, vendorId: vendor.id }, "Audio transcription failed — proceeding without it");
@@ -251,8 +257,10 @@ export async function parseVendorSubmission(
     "Vendor message buffered in 10s debounce window"
   );
 
-  inflight.timer = setTimeout(async () => {
-    await flushVendorBuffer(vendor, sock);
+  inflight.timer = setTimeout(() => {
+    void flushVendorBuffer(vendor, sock).catch((err) => {
+      logger.error({ err, vendorId: vendor.id }, "Vendor debounce flush failed");
+    });
   }, VENDOR_DEBOUNCE_MS);
 }
 
@@ -308,9 +316,10 @@ async function processGroupedVendorSubmission(
 
   if (!imageBuffer && !fullRaw.trim()) {
     if (senderJid && items.some(i => i.hadAudio)) {
-      await sock.sendMessage(senderJid, {
+      const errMsg = await sock.sendMessage(senderJid, {
         text: "❌ Couldn't transcribe your voice note. Please send a text message with the product name and price, or try again.",
       });
+      markAiSentMessage(errMsg?.key?.id);
     }
     return;
   }
@@ -321,16 +330,17 @@ async function processGroupedVendorSubmission(
   // ── Groq extraction with full consolidated context ────────────────────────
   let parsed: ParsedProduct;
   try {
-    parsed = await parseWithGroq(imageBuffer, cleanContent);
+    parsed = await parseWithGroq(imageBuffer, cleanContent, vendor.id);
   } catch (err) {
     logger.error({ err, vendorId: vendor.id, cleanContent }, "Groq parse failed on grouped submission");
     if (senderJid) {
-      await sock.sendMessage(senderJid, {
+      const errMsg = await sock.sendMessage(senderJid, {
         text:
           "❌ Couldn't extract product details from your submission.\n\n" +
           "Please include the price, for example:\n" +
           '"Ankara fabric – ₦8,000" or "Gown – 15k"',
       });
+      markAiSentMessage(errMsg?.key?.id);
     }
     return;
   }
@@ -428,9 +438,10 @@ async function processGroupedVendorSubmission(
   ].filter(Boolean);
 
   if (senderJid) {
-    await sock.sendMessage(senderJid, {
+    const confirmMsg = await sock.sendMessage(senderJid, {
       text: confirmationLines.join("\n"),
     });
+    markAiSentMessage(confirmMsg?.key?.id);
   }
 }
 
@@ -444,20 +455,28 @@ async function scheduleOrSendPost(
 ): Promise<string> {
   switch (instruction.type) {
     case "now":
-      await postProductToStatus(sock, product, vendor.id);
-      return "📢 Posted to your Status now ✅";
+      try {
+        await postProductToStatus(sock, product, vendor.id);
+        return "📢 Posted to your Status now ✅";
+      } catch (err) {
+        logger.error({ err, vendorId: vendor.id, sku: product.sku }, "Immediate Status post failed");
+        return "⚠️ Saved to inventory, but Status post failed — try again from the dashboard.";
+      }
 
     case "delayed": {
       const { delayMs, label } = instruction;
       // Production-grade: push a delayed BullMQ job instead of setTimeout.
       // This survives process restarts and guarantees the post fires even if
       // the pod crashes between now and the scheduled time.
-      const statusPostQueue = new Queue("status-posts", {
-        connection: { ...redis.options, maxRetriesPerRequest: null }
-      });
+      const statusPostQueue = createQueue("status-posts");
       await statusPostQueue.add(
         "delayed-status-post",
-        { vendorId: vendor.id, sku: product.sku },
+        {
+          vendorId: vendor.id,
+          merchantId: vendor.merchant_id,
+          sku: product.sku,
+          imageUrl: product.image_url,
+        },
         {
           delay: delayMs,
           attempts: 3,
@@ -480,9 +499,11 @@ async function scheduleOrSendPost(
       );
       try {
         if (product.image_url) {
-          await sock.sendMessage(targetJid, { image: { url: product.image_url }, caption });
+          const sentMsg = await sock.sendMessage(targetJid, { image: { url: product.image_url }, caption });
+          markAiSentMessage(sentMsg?.key?.id);
         } else {
-          await sock.sendMessage(targetJid, { text: `${product.product_name}\n${caption}` });
+          const sentMsg = await sock.sendMessage(targetJid, { text: `${product.product_name}\n${caption}` });
+          markAiSentMessage(sentMsg?.key?.id);
         }
         return `📤 Sent directly to ${targetPhone} ✅`;
       } catch (err) {
@@ -496,8 +517,13 @@ async function scheduleOrSendPost(
       // Fall back to the vendor's auto_status_enabled setting
       if (vendor.auto_status_enabled) {
         if (!vendor.approve_before_post) {
-          await postProductToStatus(sock, product, vendor.id);
-          return "📢 Posted to your Status ✅";
+          try {
+            await postProductToStatus(sock, product, vendor.id);
+            return "📢 Posted to your Status ✅";
+          } catch (err) {
+            logger.error({ err, vendorId: vendor.id, sku: product.sku }, "Auto Status post failed");
+            return "⚠️ Saved to inventory, but auto-Status post failed — try again from the dashboard.";
+          }
         } else {
           await sql`
             INSERT INTO status_post_queue (vendor_id, sku, image_url, caption, queued_at)
@@ -569,7 +595,8 @@ function extractPriceFromText(text: string): number | null {
 
 async function parseWithGroq(
   imageBuffer: Buffer | null,
-  textContext: string
+  textContext: string,
+  merchantId?: string,
 ): Promise<ParsedProduct> {
   const client = getGroq();
   const messages: Groq.Chat.ChatCompletionMessageParam[] = [];
@@ -594,12 +621,15 @@ async function parseWithGroq(
     // NOTE: llama-3.2-11b-vision-preview does NOT support response_format JSON mode.
     // We ask for JSON in the prompt and parse robustly instead.
     try {
-      const response = await client.chat.completions.create({
-        model: "llama-3.2-11b-vision-preview",
-        max_tokens: 512,
-        temperature: 0.1,
-        messages,
-      });
+      const response = await meterGroqChatCompletion(
+        { merchantId: merchantId || "", feature: "inventory_parser_vision" },
+        () => client.chat.completions.create({
+          model: "llama-3.2-11b-vision-preview",
+          max_tokens: 512,
+          temperature: 0.1,
+          messages,
+        }),
+      );
       rawContent = response.choices[0]?.message?.content ?? "{}";
     } catch (err: any) {
       if (err?.error?.error?.code === "model_decommissioned" || err?.status === 400 || err?.status === 404) {
@@ -607,13 +637,16 @@ async function parseWithGroq(
           throw new Error("Vision analysis is unavailable and no caption was provided with the photo. Please include a description with price.");
         }
         // Groq took their vision models offline. Fallback to text-only extraction using the caption text.
-        const textResponse = await client.chat.completions.create({
-          model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
-          max_tokens: 512,
-          temperature: 0.1,
-          response_format: { type: "json_object" },
-          messages: [{ role: "user", content: GROQ_PARSE_PROMPT(textContext) }],
-        });
+        const textResponse = await meterGroqChatCompletion(
+          { merchantId: merchantId || "", feature: "inventory_parser_text_fallback" },
+          () => client.chat.completions.create({
+            model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+            max_tokens: 512,
+            temperature: 0.1,
+            response_format: { type: "json_object" },
+            messages: [{ role: "user", content: GROQ_PARSE_PROMPT(textContext) }],
+          }),
+        );
         rawContent = textResponse.choices[0]?.message?.content ?? "{}";
       } else {
         throw err;
@@ -626,13 +659,16 @@ async function parseWithGroq(
       content: GROQ_PARSE_PROMPT(textContext),
     });
 
-    const response = await client.chat.completions.create({
-      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
-      max_tokens: 512,
-      temperature: 0.1,
-      response_format: { type: "json_object" },
-      messages,
-    });
+    const response = await meterGroqChatCompletion(
+      { merchantId: merchantId || "", feature: "inventory_parser_text" },
+      () => client.chat.completions.create({
+        model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+        max_tokens: 512,
+        temperature: 0.1,
+        response_format: { type: "json_object" },
+        messages,
+      }),
+    );
     rawContent = response.choices[0]?.message?.content ?? "{}";
   }
 
@@ -699,8 +735,11 @@ export function buildStatusCaption(
     ? `₦${product.price.toLocaleString("en-NG")}`
     : "DM for price";
 
-  // Normalise phone: strip leading + and spaces so wa.me accepts it
-  const normalised = businessPhone.replace(/^\+/, "").replace(/\s+/g, "");
+  // Normalise phone: strip non-digits and convert Nigerian 0... (11 digits) to 234... so wa.me accepts it
+  let normalised = businessPhone.replace(/\D/g, "");
+  if (normalised.startsWith("0") && normalised.length === 11) {
+    normalised = `234${normalised.slice(1)}`;
+  }
 
   // Pre-filled message customers tap-to-send — includes SKU so the vendor
   // immediately knows which product is being referenced
@@ -815,24 +854,41 @@ function generateSku(vendorId: string, productName: string): string {
 async function handleTextOnlySubmission(
   msg: WAMessage,
   senderJid: string,
-  sock: WASocket
+  sock: WASocket,
+  vendor: VendorConfig
 ): Promise<void> {
+  const inner = unwrapWAMessage(msg.message);
   const text =
-    msg.message?.conversation ||
-    msg.message?.extendedTextMessage?.text ||
+    inner?.conversation ||
+    inner?.extendedTextMessage?.text ||
     "";
 
   // Simple command: "status on" / "status off"
   if (/^status\s+(on|off)$/i.test(text.trim())) {
     const enable = /on/i.test(text);
-    await sock.sendMessage(senderJid, {
-      text: `Auto-Status posting ${enable ? "enabled ✅" : "disabled ⏸️"}. Update settings in your dashboard to make this permanent.`,
-    });
+    try {
+      await sql`
+        UPDATE vendors
+        SET auto_status_enabled = ${enable}, updated_at = now()
+        WHERE id = ${vendor.id}::uuid
+      `;
+      vendor.auto_status_enabled = enable;
+      const sentMsg = await sock.sendMessage(senderJid, {
+        text: `Auto-Status posting ${enable ? "enabled ✅" : "disabled ⏸️"} and saved to your store settings.`,
+      });
+      markAiSentMessage(sentMsg?.key?.id);
+    } catch (err) {
+      logger.error({ err, vendorId: vendor.id, enable }, "[InventoryParser] Failed to persist auto_status_enabled");
+      const sentMsg = await sock.sendMessage(senderJid, {
+        text: `⚠️ Couldn't save your Auto-Status preference right now. Please try again or update it in your dashboard.`,
+      });
+      markAiSentMessage(sentMsg?.key?.id);
+    }
     return;
   }
 
   // Default: show help
-  await sock.sendMessage(senderJid, {
+  const helpMsg = await sock.sendMessage(senderJid, {
     text:
       "📦 *Adding a product:*\n" +
       "Send a photo OR voice note with the name and price.\n\n" +
@@ -847,4 +903,5 @@ async function handleTextOnlySubmission(
       "• _...post to 09023287443_ → DM directly to that number\n\n" +
       "Without a post instruction, auto-Status uses your dashboard settings.",
   });
+  markAiSentMessage(helpMsg?.key?.id);
 }

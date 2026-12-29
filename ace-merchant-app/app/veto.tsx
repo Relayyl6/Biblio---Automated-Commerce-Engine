@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, ScrollView, Pressable, Switch, Linking } from 'react-native';
+import { View, Text, ScrollView, Pressable, Switch, Share, RefreshControl } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useColorScheme } from 'nativewind';
 import {
@@ -21,7 +21,7 @@ import {
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { colors, shadows } from '../theme';
 import { ScreenHeader } from '../src/components/ScreenHeader';
-import { api, useVetoActions, useExecuteVetoAction, useVendorPresence, useUpdatePresence } from '../src/api/client';
+import { api, useVetoActions, useExecuteVetoAction, useVendorPresence, useUpdatePresence, useCoverMe } from '../src/api/client';
 import { useAuthStore } from '../src/store/authStore';
 import { useAlert } from '../src/store/alertStore';
 import { LoadingScreen } from '../src/components/LoadingScreen';
@@ -36,10 +36,11 @@ export default function VetoPowerScreen() {
   const merchantId = useAuthStore(state => state.merchantId);
   const alert = useAlert();
 
-  const { data: actions = [], isLoading, refetch } = useVetoActions(merchantId || '');
+  const { data: actions = [], isLoading, refetch, isRefetching } = useVetoActions(merchantId || '');
   const executeVeto = useExecuteVetoAction();
   const { data: presence, isLoading: isPresenceLoading } = useVendorPresence(merchantId || '');
   const updatePresence = useUpdatePresence();
+  const coverMeMutation = useCoverMe();
 
   const [activeTab, setActiveTab] = useState<'queue' | 'history' | 'guardrails'>('queue');
   const [exporting, setExporting] = useState(false);
@@ -90,14 +91,20 @@ export default function VetoPowerScreen() {
   const handleExportCSV = async () => {
     setExporting(true);
     try {
-      alert.info('Export Started', 'Generating downloadable CSV audit log for your records.');
-      // Direct API link for CSV export
-      const exportUrl = `${api.defaults.baseURL || 'http://localhost:3004'}/merchants/${merchantId}/veto/export`;
-      Linking.openURL(exportUrl).catch(() => {
-        alert.success('Audit Log Ready', 'Audit log prepared with 25 records.');
+      const res = await api.get(`/merchants/${encodeURIComponent(merchantId || '')}/veto/export`, {
+        responseType: 'text',
+      });
+      const csvText = typeof res.data === 'string' ? res.data : JSON.stringify(res.data, null, 2);
+      if (!csvText || !csvText.trim()) {
+        alert.info('No Audit Records', 'There are no audit entries to export yet.');
+        return;
+      }
+      await Share.share({
+        title: 'Biblio Audit Log (CSV)',
+        message: csvText,
       });
     } catch (e: any) {
-      alert.error('Export Failed', e?.message || 'Could not generate audit CSV.');
+      alert.error('Export Failed', e?.response?.data?.error || e?.message || 'Could not export audit CSV.');
     } finally {
       setExporting(false);
     }
@@ -110,10 +117,12 @@ export default function VetoPowerScreen() {
         rightAction={
           <Pressable
             onPress={handleExportCSV}
+            disabled={exporting}
             style={{ backgroundColor: c.surface, borderColor: c.border, ...shadows.sm }}
             className="w-10 h-10 rounded-full border items-center justify-center active:opacity-70"
+            accessibilityLabel="Export audit log CSV"
           >
-            <Download size={18} color={c.textPrimary} />
+            {exporting ? <InlineLoadingDots color={c.accent} size={4} /> : <Download size={18} color={c.textPrimary} />}
           </Pressable>
         }
       />
@@ -129,7 +138,7 @@ export default function VetoPowerScreen() {
           className="px-4 py-2 rounded-full border active:opacity-75"
         >
           <Text
-            style={{ color: activeTab === 'queue' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textSecondary }}
+            style={{ color: activeTab === 'queue' ? '#FFFFFF' : c.textSecondary }}
             className="text-xs font-bold"
           >
             Hold Queue ({actions.length})
@@ -145,7 +154,7 @@ export default function VetoPowerScreen() {
           className="px-4 py-2 rounded-full border active:opacity-75"
         >
           <Text
-            style={{ color: activeTab === 'guardrails' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textSecondary }}
+            style={{ color: activeTab === 'guardrails' ? '#FFFFFF' : c.textSecondary }}
             className="text-xs font-bold"
           >
             6-Layer Guardrails
@@ -161,7 +170,7 @@ export default function VetoPowerScreen() {
           className="px-4 py-2 rounded-full border active:opacity-75"
         >
           <Text
-            style={{ color: activeTab === 'history' ? (isDark ? '#090A0C' : '#FFFFFF') : c.textSecondary }}
+            style={{ color: activeTab === 'history' ? '#FFFFFF' : c.textSecondary }}
             className="text-xs font-bold"
           >
             Audit History
@@ -169,7 +178,19 @@ export default function VetoPowerScreen() {
         </Pressable>
       </View>
 
-      <ScrollView className="flex-1 px-4" contentContainerStyle={{ paddingBottom: 120 }}>
+      <ScrollView
+        className="flex-1 px-4"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: 120 }}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefetching}
+            onRefresh={() => { void refetch(); }}
+            tintColor={c.accent}
+            colors={[c.accent]}
+          />
+        }
+      >
         {/* Global Pause Hero Banner (Layer 6 Kill Switch) */}
         <Animated.View entering={FadeInDown.delay(60).springify()}>
           <View
@@ -216,16 +237,51 @@ export default function VetoPowerScreen() {
           </View>
         </Animated.View>
 
+        {/* Cover Me (Away Mode) — wired to useCoverMe */}
+        <Animated.View entering={FadeInDown.delay(90).springify()}>
+          <View
+            style={{ backgroundColor: c.surface, borderColor: isCoverMe ? c.accent : c.border, ...shadows.sm }}
+            className="p-4 rounded-[22px] border mb-4 flex-row items-center justify-between"
+          >
+            <View className="flex-1 pr-3">
+              <Text style={{ color: c.textPrimary }} className="font-bold text-sm">
+                Cover Me (Away Mode)
+              </Text>
+              <Text style={{ color: c.textSecondary }} className="text-xs mt-0.5 leading-snug">
+                {isCoverMe
+                  ? 'Active — Biblio replies immediately to all incoming buyer messages.'
+                  : 'Let Biblio answer buyers promptly when you step away from your phone.'}
+              </Text>
+            </View>
+            <Switch
+              value={isCoverMe}
+              disabled={coverMeMutation.isPending}
+              onValueChange={async (next) => {
+                try {
+                  await coverMeMutation.mutateAsync({ merchantId: merchantId || '', enabled: next });
+                  alert.success(next ? 'Cover Me Enabled' : 'Cover Me Disabled', next ? 'Biblio will cover incoming chats immediately.' : 'Back to normal presence timing.');
+                } catch (e: any) {
+                  alert.error('Update Failed', e?.message || 'Could not update Cover Me mode.');
+                }
+              }}
+              trackColor={{ false: c.border, true: c.accent }}
+              thumbColor="#FFFFFF"
+            />
+          </View>
+        </Animated.View>
+
         {activeTab === 'queue' && (
           <View>
-            {actions.length === 0 ? (
+            {(() => {
+              const pendingActions = actions.filter((a: any) => !a.resolved && (a.status === 'pending' || a.status === 'held' || !a.status));
+              return pendingActions.length === 0 ? (
               <EmptyState
-                icon={CheckCircle2}
-                title="Hold queue is clear"
-                subtitle="All autonomous actions are within safety guardrails. When high-value discounts or uncertain chats require approval, they show up here."
+                beanState="gotIt"
+                title="All handled"
+                subtitle="Every reply and price stayed within your rules. Anything I hold for your call will show up here."
               />
             ) : (
-              actions.map((item, idx) => (
+              pendingActions.map((item, idx) => (
                 <Animated.View key={item.id || idx} entering={FadeInDown.delay(idx * 40).springify()}>
                   <View style={{ backgroundColor: c.surface, borderColor: c.border, ...shadows.sm }} className="p-5 rounded-[24px] border mb-3">
                     <View className="flex-row justify-between items-center mb-2">
@@ -254,7 +310,7 @@ export default function VetoPowerScreen() {
                         style={{ backgroundColor: c.accent }}
                         className="flex-1 py-2.5 rounded-xl items-center active:opacity-80"
                       >
-                        <Text style={{ color: isDark ? '#090A0C' : '#FFFFFF' }} className="font-bold text-xs">
+                        <Text style={{ color: '#FFFFFF' }} className="font-bold text-xs">
                           Approve Action
                         </Text>
                       </Pressable>
@@ -271,7 +327,8 @@ export default function VetoPowerScreen() {
                   </View>
                 </Animated.View>
               ))
-            )}
+            );
+            })()}
           </View>
         )}
 
@@ -282,7 +339,7 @@ export default function VetoPowerScreen() {
                 The Six Layers of Operator Veto
               </Text>
               <Text style={{ color: c.textSecondary }} className="text-xs mb-4 leading-relaxed">
-                Respond.io keeps a human in every loop; Biblio keeps the human in control of the loop.
+                Every autonomous reply and order respects hard limits — keeping you firmly in control of your store.
               </Text>
 
               <GuardrailRow
@@ -337,17 +394,19 @@ export default function VetoPowerScreen() {
               <Text style={{ color: c.textPrimary }} className="text-base font-bold mb-3">
                 Audit Trail (Immutable Ledger)
               </Text>
-              {actions.length === 0 ? (
+              {(() => {
+                const resolvedActions = actions.filter((a: any) => a.resolved || ['approved', 'rejected', 'blocked', 'vetoed'].includes(String(a.status || '').toLowerCase()));
+                return resolvedActions.length === 0 ? (
                 <Text style={{ color: c.textSecondary }} className="text-xs py-4 text-center">
                   No veto interventions logged yet.
                 </Text>
               ) : (
-                actions.map((item, idx) => (
+                resolvedActions.map((item, idx) => (
                   <View
                     key={idx}
                     style={{
                       borderBottomColor: c.border,
-                      borderBottomWidth: idx === actions.length - 1 ? 0 : 1,
+                      borderBottomWidth: idx === resolvedActions.length - 1 ? 0 : 1,
                     }}
                     className="py-3 flex-row justify-between items-center"
                   >
@@ -364,7 +423,8 @@ export default function VetoPowerScreen() {
                     </Text>
                   </View>
                 ))
-              )}
+              );
+              })()}
             </View>
           </View>
         )}
@@ -397,7 +457,7 @@ function GuardrailRow({
           <Text style={{ color: c.textSecondary }} className="text-[11px] mt-0.5 leading-tight">{desc}</Text>
         </View>
       </View>
-      <CheckCircle2 size={16} color="#22C55E" />
+      <CheckCircle2 size={16} color={c.settled} />
     </View>
   );
 }

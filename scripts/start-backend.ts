@@ -182,7 +182,7 @@ function startService(service: ServiceConfig) {
     env: { 
       ...process.env, 
       REDIS_URL: process.env.REDIS_URL || 'redis://127.0.0.1:6381',
-      NODE_OPTIONS: '--max-old-space-size=2048 --dns-result-order=ipv4first',
+      NODE_OPTIONS: '--max-old-space-size=320 --dns-result-order=ipv4first --no-network-family-autoselection',
       FORCE_COLOR: '1' 
     },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -208,11 +208,13 @@ function startService(service: ServiceConfig) {
 
 async function main() {
   printBanner();
-  await startRedisBridge();
+  if (!process.env.REDIS_URL || process.env.REDIS_URL.includes('127.0.0.1:6381')) {
+    await startRedisBridge();
+  }
   for (const s of SERVICES) {
     startService(s);
-    // Stagger process startup to prevent simultaneous TSX compilation spikes on Windows
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    // Stagger process startup to prevent simultaneous TSX/esbuild/V8 commit spikes on Windows
+    await new Promise((resolve) => setTimeout(resolve, 3000));
   }
   // Keep parent process alive while children run
   setInterval(() => {}, 60000);

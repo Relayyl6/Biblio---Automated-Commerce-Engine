@@ -173,6 +173,7 @@ export async function handleWatchTaskTool(
       const updated = await WatchTaskService.updateWatchTask({
         taskId: input.task_id,
         customerId,
+        merchantId,
         newCriteria: input.new_criteria,
         newExpiry: input.new_expiry,
       });
@@ -187,7 +188,7 @@ export async function handleWatchTaskTool(
     }
 
     case 'cancel_watch_task': {
-      const res = await WatchTaskService.cancelWatchTask(input.task_id, customerId);
+      const res = await WatchTaskService.cancelWatchTask(input.task_id, customerId, merchantId);
       if (!res.success) {
         return { error: 'Task not found or already cancelled' };
       }

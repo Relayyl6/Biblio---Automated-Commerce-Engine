@@ -1,5 +1,6 @@
-import { sql, redis } from "@ace/shared/clients";
+import { sql, redis, jsonb } from "@ace/shared/clients";
 import { logger } from "@ace/shared/logger.js";
+import { dataIntelligence } from "@ace/shared/data-intelligence/engine";
 import crypto from "crypto";
 import { MerchantSettingsService } from "../services/merchantSettingsService.js";
 
@@ -262,6 +263,20 @@ export const settingsTools = [
   {
     "type": "function",
     "function": {
+      "name": "set_tax_rate",
+      "description": "Configure the store's VAT or Sales Tax percentage (e.g. 7.5)",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "rate": { "type": "number", "description": "VAT/tax rate percentage between 0 and 100" }
+        },
+        "required": ["rate"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "get_business_profile",
       "description": "Fetch the merchant's current complete business profile: store name, legal registration status (CAC RC number), warehouse address, operating hours, policies, support contact, and settlement bank details.",
       "parameters": {
@@ -345,18 +360,29 @@ export const settingsHandlers: Record<string, (merchantId: string, args: any) =>
     }
   },
   update_store_hours: async (merchantId: string, args: { schedule: string | object }) => {
-    const parsedSchedule = typeof args.schedule === 'string' ? JSON.parse(args.schedule) : (args.schedule || {});
+    let parsedSchedule: any = {};
+    if (typeof args.schedule === 'string') {
+      try {
+        parsedSchedule = JSON.parse(args.schedule);
+      } catch {
+        parsedSchedule = { scheduleText: args.schedule.trim() };
+      }
+    } else if (args.schedule && typeof args.schedule === 'object') {
+      parsedSchedule = args.schedule;
+    }
     await MerchantSettingsService.updateStoreHours(merchantId, parsedSchedule);
     return `Store operating hours successfully updated: ${JSON.stringify(parsedSchedule)}`;
   },
   update_welcome_message: async (merchantId: string, args: any) => {
     try {
+      const msg = String(args.message || '').trim();
+      if (!msg) return "Welcome greeting message cannot be empty.";
       await sql`
         UPDATE merchants 
-        SET tone_guide = ${args.message}, updated_at = NOW() 
+        SET tone_guide = ${msg}, updated_at = NOW() 
         WHERE id = ${merchantId}::uuid
       `;
-      return `Welcome greeting updated to: "${args.message}"`;
+      return `Welcome greeting updated to: "${msg}"`;
     } catch (e: any) {
       return "Failed to update welcome message.";
     }
@@ -371,105 +397,245 @@ export const settingsHandlers: Record<string, (merchantId: string, args: any) =>
   },
   set_store_language: async (merchantId: string, args: any) => {
     try {
+      const rawLang = String(args.language || 'english').trim().toLowerCase();
+      const dialectMap: Record<string, string> = {
+        en: 'english',
+        english: 'english',
+        pcm: 'pidgin',
+        pidgin: 'pidgin',
+        nigeria_pidgin: 'pidgin',
+        yo: 'yoruba',
+        yoruba: 'yoruba',
+        ig: 'igbo',
+        igbo: 'igbo',
+        ha: 'hausa',
+        hausa: 'hausa',
+      };
+      const normalized = dialectMap[rawLang] || rawLang;
       await sql`
         UPDATE merchants 
-        SET dialect = ${args.language}, updated_at = NOW() 
+        SET dialect = ${normalized}, updated_at = NOW() 
         WHERE id = ${merchantId}::uuid
       `;
-      return `Store dialect calibrated to '${args.language}'. Biblio will respond using culturally authentic phrasing.`;
+      return `Store dialect calibrated to '${normalized}'. Biblio will respond using culturally authentic phrasing.`;
     } catch (e: any) {
       return "Failed to set store language.";
     }
   },
   toggle_vacation_mode: async (merchantId: string, args: any) => {
     const enabled = args.enabled !== false;
-    await MerchantSettingsService.toggleVacationMode(merchantId, enabled, args.autoResponder);
-    return enabled
-      ? "Vacation mode enabled. Biblio will handle incoming inquiries with automated holding messages."
-      : "Vacation mode disabled. Standard store operations resumed.";
+    const res = await MerchantSettingsService.toggleVacationMode(merchantId, enabled, args.autoResponder);
+    return res.message;
   },
   add_staff_member: async (merchantId: string, args: any) => {
-    return `Staff member '${args.name || 'Staff'}' (${args.phone || args.email}) added with '${args.role || 'support'}' permissions.`;
+    const phone = String(args.phone || args.email || '').trim();
+    if (!phone) return "Staff phone number or email is required.";
+    const name = String(args.name || 'Staff Member').trim();
+    const role = String(args.role || 'support').trim();
+    const defaultPerms = Array.isArray(args.permissions) ? args.permissions : ['orders:read', 'customers:read'];
+
+    await sql`
+      INSERT INTO merchant_staff (merchant_id, phone, name, role, permissions, active, updated_at)
+      VALUES (${merchantId}::uuid, ${phone}, ${name}, ${role}, ${jsonb(defaultPerms)}, true, now())
+      ON CONFLICT (merchant_id, phone) DO UPDATE SET
+        name = EXCLUDED.name,
+        role = EXCLUDED.role,
+        permissions = EXCLUDED.permissions,
+        active = true,
+        updated_at = now()
+    `;
+    const activeStaff = await sql`
+      SELECT phone, name, role, permissions, active
+      FROM merchant_staff
+      WHERE merchant_id = ${merchantId}::uuid AND active = true
+      ORDER BY created_at ASC
+    `.catch(() => []);
+    await sql`
+      UPDATE merchants SET staff_members = ${jsonb(activeStaff)}, updated_at = now()
+      WHERE id = ${merchantId}::uuid
+    `.catch(() => {});
+
+    return `Staff member '${name}' (${phone}) added with '${role}' permissions.`;
   },
   remove_staff_member: async (merchantId: string, args: any) => {
-    return `Staff access revoked for '${args.staffId || 'Staff'}'.`;
+    const identifier = String(args.phone || args.staffId || '').trim();
+    if (!identifier) return "Staff phone number or ID is required.";
+
+    await sql`
+      UPDATE merchant_staff
+      SET active = false, updated_at = now()
+      WHERE merchant_id = ${merchantId}::uuid
+        AND (phone = ${identifier} OR id::text = ${identifier})
+    `;
+    const activeStaff = await sql`
+      SELECT phone, name, role, permissions, active
+      FROM merchant_staff
+      WHERE merchant_id = ${merchantId}::uuid AND active = true
+      ORDER BY created_at ASC
+    `.catch(() => []);
+    await sql`
+      UPDATE merchants SET staff_members = ${jsonb(activeStaff)}, updated_at = now()
+      WHERE id = ${merchantId}::uuid
+    `.catch(() => {});
+
+    return `Staff access revoked for '${identifier}'.`;
   },
   set_staff_permissions: async (merchantId: string, args: any) => {
-    return `Staff permissions updated for '${args.staffId || 'Staff'}': ${JSON.stringify(args.permissions || {})}.`;
+    const identifier = String(args.phone || args.staffId || '').trim();
+    if (!identifier) return "Staff phone number or ID is required.";
+    const perms = Array.isArray(args.permissions) ? args.permissions : [];
+
+    const rows = await sql`
+      UPDATE merchant_staff
+      SET permissions = ${jsonb(perms)}, updated_at = now()
+      WHERE merchant_id = ${merchantId}::uuid
+        AND (phone = ${identifier} OR id::text = ${identifier})
+      RETURNING id
+    `;
+    if (rows.length === 0) {
+      await sql`
+        INSERT INTO merchant_staff (merchant_id, phone, name, role, permissions, active)
+        VALUES (${merchantId}::uuid, ${identifier}, 'Staff Member', 'support', ${jsonb(perms)}, true)
+        ON CONFLICT (merchant_id, phone) DO UPDATE SET permissions = ${jsonb(perms)}, active = true, updated_at = now()
+      `;
+    }
+    const activeStaff = await sql`
+      SELECT phone, name, role, permissions, active
+      FROM merchant_staff
+      WHERE merchant_id = ${merchantId}::uuid AND active = true
+      ORDER BY created_at ASC
+    `.catch(() => []);
+    await sql`
+      UPDATE merchants SET staff_members = ${jsonb(activeStaff)}, updated_at = now()
+      WHERE id = ${merchantId}::uuid
+    `.catch(() => {});
+
+    return `Staff permissions updated for '${identifier}': ${JSON.stringify(perms)}.`;
   },
   update_business_address: async (merchantId: string, args: any) => {
     try {
       const addressObj = typeof args.address === 'object' ? args.address : { address: args.address, street: args.address, city: 'Lagos', state: 'Lagos' };
       await sql`
         UPDATE merchants 
-        SET physical_address = ${JSON.stringify(addressObj)}::jsonb, updated_at = NOW() 
+        SET physical_address = ${jsonb(addressObj)}, updated_at = NOW() 
         WHERE id = ${merchantId}::uuid
       `;
-      return `Store physical address updated to "${typeof args.address === 'string' ? args.address : args.address.address || 'Address updated'}".`;
+      return `Store physical address updated to "${typeof args.address === 'string' ? args.address : args.address.address || addressObj.street || 'Address updated'}".`;
     } catch (e: any) {
       return "Failed to update business address.";
     }
   },
   link_social_accounts: async (merchantId: string, args: any) => {
     try {
+      const platform = String(args.platform || 'instagram').trim().toLowerCase();
+      const handle = String(args.handle || '').trim();
+      if (!handle) return "Social handle is required.";
       await sql`
         UPDATE merchants 
-        SET social_links = jsonb_set(COALESCE(social_links, '{}'::jsonb), ARRAY[${args.platform || 'instagram'}]::text[], ${JSON.stringify(args.handle)}::jsonb), updated_at = NOW() 
+        SET social_links = jsonb_set(
+              CASE WHEN jsonb_typeof(social_links) = 'object' THEN social_links ELSE '{}'::jsonb END,
+              ARRAY[${platform}]::text[],
+              ${jsonb(handle)}
+            ),
+            updated_at = NOW() 
         WHERE id = ${merchantId}::uuid
       `;
-      return `Social account linked: ${args.platform || 'Social'} -> ${args.handle}.`;
+      return `Social account linked: ${platform} -> ${handle}.`;
     } catch (e: any) {
-      return "Failed to link social accounts.";
+      await logger.error("[link_social_accounts error]", e);
+      return `Failed to link social accounts: ${e.message}`;
     }
+  },
+  set_tax_rate: async (merchantId: string, args: any) => {
+    const rate = Number(args.rate);
+    if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+      return "Invalid tax rate. Please provide a percentage between 0 and 100.";
+    }
+    await sql`
+      UPDATE merchants
+      SET tax_rate_percent = ${rate},
+          metadata = jsonb_set(
+            CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END,
+            '{tax_rate}',
+            ${jsonb(rate)}
+          ),
+          updated_at = NOW()
+      WHERE id = ${merchantId}::uuid
+    `;
+    return `Store VAT / Sales Tax rate configured to ${rate}%. Applied to applicable customer checkouts.`;
   },
   set_vendor_profile: async (merchantId: string, args: any) => {
     const {
-      ownerFirstName, businessName, isRegistered, rcNumber, businessType, taxId,
-      category, storeDescription, supportEmail, supportPhone, websiteUrl,
+      ownerFirstName, ownerLastName, businessName, isRegistered, rcNumber, businessType, taxId,
+      supportEmail, supportPhone, websiteUrl,
       physicalAddress, operatingHours, returnPolicy, deliveryNotes,
       bankName, accountNumber, accountName, payoutFrequency,
       feePaddingModel, platformFeePercent
     } = args;
-    await logger.log(`[ToolHandler:set_vendor_profile] Updating robust business profile for merchant ${merchantId}`, { args });
 
-    // Fetch existing bank details and address to merge
-    const currentRows = await sql<{ bank_details: any; bank_account_number: string; physical_address: any; owner_first_name: string; name: string }[]>`
-      SELECT bank_details, bank_account_number, physical_address, owner_first_name, name FROM merchants WHERE id = ${merchantId} LIMIT 1
-    `;
-    let currentBank: any = {};
-    const rawBank = currentRows[0]?.bank_details;
-    if (typeof rawBank === "string") {
-      try { currentBank = JSON.parse(rawBank); } catch { currentBank = {}; }
-    } else if (rawBank && typeof rawBank === "object") {
-      currentBank = rawBank;
+    const cleanAcct = accountNumber !== undefined ? String(accountNumber).replace(/\s+/g, '') : undefined;
+    if (cleanAcct !== undefined && !/^\d{10}$/.test(cleanAcct)) {
+      return `Invalid Nigerian NUBAN account number '${cleanAcct}'. Account number must be exactly 10 digits.`;
     }
-    const existingBankName = currentBank.bankName || currentBank.bank_name || "";
-    const existingAccountNumber = currentBank.accountNumber || currentBank.account_number || currentRows[0]?.bank_account_number || "";
-    const existingAccountName = currentBank.accountName || currentBank.account_name || "";
 
-    const finalBankName = bankName ? String(bankName).trim() : existingBankName;
-    const finalAccountNumber = accountNumber ? String(accountNumber).trim() : existingAccountNumber;
-    const finalAccountName = accountName ? String(accountName).trim() : existingAccountName;
+    let validFeePct: number | null = null;
+    if (platformFeePercent !== undefined) {
+      const parsed = Number(platformFeePercent);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 25) {
+        return "Invalid platform fee percentage. Please provide a percentage between 0 and 25.";
+      }
+      validFeePct = parsed;
+    }
 
+    const validFeeModel = feePaddingModel
+      ? (feePaddingModel === 'vendor_absorbed' ? 'vendor_absorbed' : 'customer_padded')
+      : null;
+
+    const currentRows = await sql<{
+      physical_address: any;
+      operating_hours: any;
+      bank_details: any;
+      bank_account_number: string | null;
+      owner_first_name: string;
+      name: string;
+    }[]>`
+      SELECT physical_address, operating_hours, bank_details, bank_account_number, owner_first_name, name
+      FROM merchants WHERE id = ${merchantId}::uuid LIMIT 1
+    `;
+    const current = currentRows[0];
+    if (!current) return "Merchant record not found.";
+
+    const currentAddr = (current.physical_address && typeof current.physical_address === 'object') ? current.physical_address : {};
+    const addrPatch = typeof physicalAddress === 'string' ? { address: physicalAddress, street: physicalAddress } : (physicalAddress || {});
+    const updatedAddr = physicalAddress ? { ...currentAddr, ...addrPatch } : currentAddr;
+
+    let updatedHours = current.operating_hours || {};
+    if (operatingHours !== undefined) {
+      if (typeof operatingHours === 'string') {
+        try { updatedHours = JSON.parse(operatingHours); } catch { updatedHours = { scheduleText: operatingHours }; }
+      } else if (operatingHours && typeof operatingHours === 'object') {
+        updatedHours = operatingHours;
+      }
+    }
+
+    const currentBank = (current.bank_details && typeof current.bank_details === 'object') ? current.bank_details : {};
     const updatedBank = {
-      bankName: finalBankName,
-      accountNumber: finalAccountNumber,
-      accountName: finalAccountName,
-      configuredAt: currentBank.configuredAt || currentBank.configured_at || new Date().toISOString()
+      ...currentBank,
+      ...(bankName ? { bankName: String(bankName).trim() } : {}),
+      ...(cleanAcct ? { accountNumber: cleanAcct } : {}),
+      ...(accountName ? { accountName: String(accountName).trim() } : {}),
+      ...(bankName || cleanAcct || accountName ? { configuredAt: new Date().toISOString() } : {}),
     };
-
-    const currentAddr = currentRows[0]?.physical_address || {};
-    const updatedAddr = physicalAddress ? { ...currentAddr, ...physicalAddress } : currentAddr;
 
     const registeredBool = isRegistered !== undefined ? Boolean(isRegistered) : (rcNumber ? true : null);
 
     await sql`
       UPDATE merchants SET
         owner_first_name     = COALESCE(${ownerFirstName || null}, owner_first_name),
+        owner_last_name      = COALESCE(${ownerLastName || null}, owner_last_name),
         name                 = COALESCE(${businessName || null}, name),
-        bank_details         = ${JSON.stringify(updatedBank)}::jsonb,
-        bank_account_number  = COALESCE(${updatedBank.accountNumber || null}, bank_account_number),
-        physical_address     = ${JSON.stringify(updatedAddr)}::jsonb,
+        physical_address     = ${jsonb(updatedAddr)},
+        operating_hours      = ${jsonb(updatedHours)},
         is_registered        = COALESCE(${registeredBool}, is_registered),
         rc_number            = COALESCE(${rcNumber || null}, rc_number),
         business_type        = COALESCE(${businessType || null}, business_type),
@@ -480,11 +646,12 @@ export const settingsHandlers: Record<string, (merchantId: string, args: any) =>
         return_policy        = COALESCE(${returnPolicy || null}, return_policy),
         delivery_notes       = COALESCE(${deliveryNotes || null}, delivery_notes),
         delivery_info        = COALESCE(${deliveryNotes || null}, delivery_info),
+        bank_details         = ${jsonb(updatedBank)},
+        bank_account_number  = COALESCE(${cleanAcct || null}, bank_account_number),
         payout_frequency     = COALESCE(${payoutFrequency || null}, payout_frequency),
-        fee_padding_model    = COALESCE(${feePaddingModel || null}, fee_padding_model),
-        platform_fee_percent = COALESCE(${platformFeePercent !== undefined ? platformFeePercent : null}, platform_fee_percent),
+        fee_padding_model    = COALESCE(${validFeeModel}, fee_padding_model),
         updated_at           = now()
-      WHERE id = ${merchantId}
+      WHERE id = ${merchantId}::uuid
     `;
 
     await sql`
@@ -493,37 +660,61 @@ export const settingsHandlers: Record<string, (merchantId: string, args: any) =>
         is_registered        = COALESCE(${registeredBool}, is_registered),
         rc_number            = COALESCE(${rcNumber || null}, rc_number),
         business_type        = COALESCE(${businessType || null}, business_type),
-        fee_padding_model    = COALESCE(${feePaddingModel || null}, fee_padding_model),
-        platform_fee_percent = COALESCE(${platformFeePercent !== undefined ? platformFeePercent : null}, platform_fee_percent),
+        payout_frequency     = COALESCE(${payoutFrequency || null}, payout_frequency),
+        fee_padding_model    = COALESCE(${validFeeModel}, fee_padding_model),
         updated_at           = now()
-      WHERE merchant_id = ${merchantId}
-    `;
+      WHERE merchant_id = ${merchantId}::uuid
+    `.catch(() => {});
 
-    const effectiveName = ownerFirstName || currentRows[0]?.owner_first_name || "Merchant";
-    const effectiveBiz = businessName || currentRows[0]?.name || "Store";
+    dataIntelligence.auditLog({
+      service: 'biblio-assistant',
+      merchantId,
+      action: 'merchant_profile_updated',
+      metadata: {
+        updatedFields: Object.keys(args || {}).filter((k) => args[k] !== undefined),
+        hasBankUpdate: Boolean(bankName || cleanAcct || accountName),
+      },
+    }).catch(() => {});
+
+    const effectiveBiz = businessName || current.name || "Store";
     const regLabel = rcNumber ? `Verified (${rcNumber} - ${businessType || 'Registered'})` : registeredBool ? "Registered" : "Sole Proprietor";
-    const feeModelDesc = (feePaddingModel || "customer_padded") === "customer_padded"
-      ? "Zero-Deduction Model (customer pays VAN 2% + Biblio fee; you receive 100% of price)"
-      : "Standard Absorption Model (fees deducted from payout)";
+    const bankSummary = updatedBank.accountNumber
+      ? `\nSettlement Bank: ${updatedBank.bankName || 'Recorded'} (${updatedBank.accountNumber}${updatedBank.accountName ? ` - ${updatedBank.accountName}` : ''})`
+      : '';
 
-    return `Settlement and business profile updated for ${effectiveBiz}.\nLegal status: ${regLabel}\nPayout destination: ${updatedBank.bankName} (${updatedBank.accountNumber || "Not set"})\nAccount name: ${updatedBank.accountName || "Not set"}\nPayout frequency: ${payoutFrequency || "instant"}\nFee model: ${feeModelDesc}${supportPhone ? `\nSupport line: ${supportPhone}` : ""}`;
+    return `Business profile updated for ${effectiveBiz}.\nLegal status: ${regLabel}${supportPhone ? `\nSupport line: ${supportPhone}` : ""}${bankSummary}`;
   },
   configure_fee_padding: async (merchantId: string, args: { model: string; platformFeePercent?: number }) => {
-    const { model, platformFeePercent } = args;
+    const rawModel = String(args.model || '').trim();
+    const model = rawModel === 'merchant_absorbed' ? 'vendor_absorbed' : rawModel;
+    if (model !== 'customer_padded' && model !== 'vendor_absorbed') {
+      return "Invalid fee model. Choose 'customer_padded' or 'vendor_absorbed'.";
+    }
+    // SECURITY: platform_fee_percent is platform-controlled (admin-only); merchant AI tools may NOT alter it.
+    if (args.platformFeePercent !== undefined) {
+      logger.warn('[settingsTools] Blocked merchant AI attempt to modify platform_fee_percent', { merchantId, attempted: args.platformFeePercent });
+    }
+
     await sql`
       UPDATE merchants SET
         fee_padding_model = ${model},
-        platform_fee_percent = COALESCE(${platformFeePercent !== undefined ? platformFeePercent : null}, platform_fee_percent),
         updated_at = now()
-      WHERE id = ${merchantId}
+      WHERE id = ${merchantId}::uuid
     `;
     await sql`
       UPDATE vendors SET
         fee_padding_model = ${model},
-        platform_fee_percent = COALESCE(${platformFeePercent !== undefined ? platformFeePercent : null}, platform_fee_percent),
         updated_at = now()
-      WHERE merchant_id = ${merchantId}
-    `;
+      WHERE merchant_id = ${merchantId}::uuid
+    `.catch(() => {});
+
+    dataIntelligence.auditLog({
+      service: 'biblio-assistant',
+      merchantId,
+      action: 'fee_padding_updated',
+      metadata: { model },
+    }).catch(() => {});
+
     const desc = model === "customer_padded"
       ? "Zero-Deduction Fee Padding enabled. Customers are invoiced for product + 2% VAN fee + Biblio platform fee. You receive 100% of your sales price."
       : "Vendor Absorption mode enabled. Fees will be deducted from your net payout.";

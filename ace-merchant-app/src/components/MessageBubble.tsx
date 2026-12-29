@@ -1,9 +1,10 @@
 import React from 'react';
-import { View, Text } from 'react-native';
-import { Check, CheckCheck, Clock, AlertCircle, Sparkles, User } from 'lucide-react-native';
+import { View, Text, Pressable } from 'react-native';
+import { Check, CheckCheck, Clock, AlertCircle, Sparkles } from 'lucide-react-native';
 import { useColorScheme } from 'nativewind';
-import Animated, { FadeInUp } from 'react-native-reanimated';
+import Animated, { FadeIn } from 'react-native-reanimated';
 import { colors } from '../../theme';
+import { safeHaptics } from '../utils/sanitizers';
 
 export type MessageSender = 'customer' | 'ai' | 'human';
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
@@ -14,25 +15,66 @@ export type ChatMessage = {
   text: string;
   time: string;
   status?: MessageStatus;
+  dateKey?: string;
 };
 
-function StatusIcon({ status, color }: { status?: MessageStatus; color: string }) {
+export type MessageBubbleProps = {
+  message: ChatMessage;
+  index: number;
+  isDraft?: boolean;
+  isHighlighted?: boolean;
+  onLongPress?: (message: ChatMessage) => void;
+};
+
+function StatusIcon({ status, color, dangerColor }: { status?: MessageStatus; color: string; dangerColor: string }) {
   if (status === 'sending') return <Clock size={11} color={color} />;
-  if (status === 'failed') return <AlertCircle size={11} color="#C8322B" />;
+  if (status === 'failed') return <AlertCircle size={11} color={dangerColor} />;
   if (status === 'read') return <CheckCheck size={11} color={color} />;
   if (status === 'delivered' || status === 'sent') return <Check size={11} color={color} />;
   return null;
 }
 
+function parseQuotedText(raw: string): { quote: string | null; body: string } {
+  const value = String(raw ?? '');
+  if (!value.startsWith('> ')) {
+    return { quote: null, body: value };
+  }
+  const doubleNewline = value.indexOf('\n\n');
+  if (doubleNewline !== -1) {
+    const quote = value
+      .slice(0, doubleNewline)
+      .split('\n')
+      .map((line) => line.replace(/^>\s?/, ''))
+      .join(' ')
+      .trim();
+    const body = value.slice(doubleNewline + 2).trim();
+    return { quote: quote || null, body: body || value };
+  }
+  const singleNewline = value.indexOf('\n');
+  if (singleNewline !== -1) {
+    const quote = value.slice(0, singleNewline).replace(/^>\s?/, '').trim();
+    const body = value.slice(singleNewline + 1).trim();
+    return { quote: quote || null, body: body || value };
+  }
+  return { quote: null, body: value };
+}
+
 /**
  * MessageBubble
- * Follows DESIGN.md Section 9.4:
- * - Customer messages: paper-0 on paper background, aligned left.
- * - Merchant messages: ink-950 background with white text, aligned right.
- * - ACE messages: signal-50 tint with sparkle mark and "ACE" label.
- * - Max bubble width: 78% of screen width.
+ * Crisp Biblio cobalt/surface message bubble with:
+ * - Sender micro-tag (`Biblo AI` / `You`) on outgoing messages
+ * - Optional quote block rendering for `> snippet` replies
+ * - Optimistic sending / failed indicators
+ * - Optional long-press callback for message actions
+ * - Non-springy crisp FadeIn animation
  */
-export function MessageBubble({ message, index, isDraft = false }: { message: ChatMessage; index: number; isDraft?: boolean }) {
+export function MessageBubble({
+  message,
+  index,
+  isDraft = false,
+  isHighlighted = false,
+  onLongPress,
+}: MessageBubbleProps) {
   const { colorScheme } = useColorScheme();
   const isDark = colorScheme === 'dark';
   const c = isDark ? colors.dark : colors.light;
@@ -40,73 +82,160 @@ export function MessageBubble({ message, index, isDraft = false }: { message: Ch
 
   const isCustomer = sender === 'customer';
   const isAI = sender === 'ai';
+  const isHuman = sender === 'human';
+  const isSending = status === 'sending';
+  const isFailed = status === 'failed';
 
-  // Background and text colours strictly per DESIGN.md Section 9.4
-  let bubbleBg = isDark ? c.surfaceAlt : c.textPrimary; // Merchant: ink-950
+  let bubbleBg = c.accent; // Human / Merchant: clean Biblio cobalt
   let bubbleTextColor = '#FFFFFF';
   let borderColor = 'transparent';
+  let quoteBg = 'rgba(255,255,255,0.16)';
+  let quoteBorder = 'rgba(255,255,255,0.65)';
+  let quoteTextColor = 'rgba(255,255,255,0.92)';
 
   if (isDraft) {
     bubbleBg = c.accentTint;
     bubbleTextColor = c.textPrimary;
-    borderColor = c.border;
+    borderColor = isDark ? 'rgba(106,157,255,0.45)' : 'rgba(27,85,226,0.32)';
+    quoteBg = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(27,85,226,0.07)';
+    quoteBorder = c.accent;
+    quoteTextColor = c.textSecondary;
   } else if (isCustomer) {
-    bubbleBg = c.surface; // paper-0
+    bubbleBg = c.surface;
     bubbleTextColor = c.textPrimary;
-    borderColor = c.border;
+    borderColor = 'transparent';
+    quoteBg = c.surfaceAlt;
+    quoteBorder = c.accent;
+    quoteTextColor = c.textSecondary;
   } else if (isAI) {
-    bubbleBg = c.signalTint; // signal-50
-    bubbleTextColor = isDark ? '#E9F0FD' : '#1E3A8A';
-    borderColor = isDark ? 'rgba(106,157,255,0.2)' : 'rgba(47,111,219,0.15)';
+    bubbleBg = c.accentTint;
+    bubbleTextColor = isDark ? '#E9F0FD' : '#163075';
+    borderColor = 'transparent';
+    quoteBg = isDark ? 'rgba(255,255,255,0.07)' : 'rgba(27,85,226,0.08)';
+    quoteBorder = c.accent;
+    quoteTextColor = isDark ? '#C8DBFF' : '#25448F';
   }
+
+  const showBorder = isDraft || isFailed || isHighlighted;
+  if (isFailed) {
+    borderColor = c.danger;
+  } else if (isHighlighted) {
+    borderColor = c.accent;
+  }
+
+  const { quote, body } = parseQuotedText(text);
+
+  const handleLongPress = () => {
+    if (!onLongPress || isDraft) return;
+    safeHaptics.impact();
+    onLongPress(message);
+  };
+
+  const footerLabel = isDraft
+    ? 'Drafting...'
+    : isSending
+    ? 'Sending...'
+    : isFailed
+    ? `${time ? `${time} · ` : ''}Not sent`
+    : time;
 
   return (
     <Animated.View
-      entering={FadeInUp.delay(Math.min(index * 30, 300)).duration(250).springify()}
+      entering={FadeIn.delay(Math.min(index * 10, 70)).duration(130)}
       style={{
         alignSelf: isCustomer ? 'flex-start' : 'flex-end',
-        maxWidth: '78%',
-        opacity: isDraft ? 0.8 : 1,
+        maxWidth: '82%',
+        opacity: isDraft ? 0.88 : isSending ? 0.78 : 1,
       }}
-      className="mb-3"
+      className="mb-2.5"
     >
-      {isAI && (
-        <View className="flex-row items-center mb-1 ml-1" style={{ gap: 4 }}>
-          <Sparkles size={11} color={c.signal} />
-          <Text style={{ color: c.signal }} className="text-[10px] font-bold uppercase tracking-wider">
-            ACE
-          </Text>
+      {/* Subtle outgoing sender label */}
+      {!isCustomer && (
+        <View
+          className="flex-row items-center justify-end mb-0.5 mr-1"
+          style={{ gap: 4 }}
+        >
+          {isAI ? (
+            <>
+              <Sparkles size={10} color={c.accent} />
+              <Text
+                style={{ color: c.textTertiary }}
+                className="text-[11px] font-medium"
+              >
+                {isDraft ? 'Biblo draft' : 'Biblo'}
+              </Text>
+            </>
+          ) : (
+            <Text
+              style={{ color: c.textTertiary }}
+              className="text-[11px] font-medium"
+            >
+              You
+            </Text>
+          )}
         </View>
       )}
 
-      <View
-        style={{
+      <Pressable
+        onLongPress={onLongPress && !isDraft ? handleLongPress : undefined}
+        delayLongPress={260}
+        disabled={!onLongPress || isDraft}
+        style={({ pressed }) => ({
           backgroundColor: bubbleBg,
           borderColor,
-          borderWidth: 1,
-          borderTopLeftRadius: isCustomer ? 4 : 18,
-          borderTopRightRadius: isCustomer ? 18 : 4,
+          borderWidth: showBorder ? (isFailed || isHighlighted ? 1.5 : 1) : 0,
+          borderStyle: isDraft ? 'dashed' : 'solid',
           borderRadius: 18,
-        }}
-        className="px-4 py-2.5"
+          borderTopLeftRadius: isCustomer ? 6 : 18,
+          borderTopRightRadius: isCustomer ? 18 : 6,
+          opacity: pressed ? 0.86 : 1,
+        })}
+        className="px-3.5 py-2.5"
       >
-        <Text style={{ color: bubbleTextColor }} className="text-[15px] leading-5">
-          {text}
-        </Text>
-      </View>
+        {quote ? (
+          <View
+            style={{
+              backgroundColor: quoteBg,
+              borderLeftColor: quoteBorder,
+              borderLeftWidth: 2.5,
+            }}
+            className="px-2.5 py-1.5 rounded-lg mb-2"
+          >
+            <Text
+              style={{ color: quoteTextColor }}
+              className="text-xs leading-4"
+              numberOfLines={2}
+            >
+              {quote}
+            </Text>
+          </View>
+        ) : null}
 
-      <View className="flex-row items-center mt-1 justify-end" style={{ gap: 4 }}>
-        {!isCustomer && (
-          isAI ? (
-            <Sparkles size={10} color={c.signal} />
-          ) : (
-            <User size={10} color={c.textTertiary} />
-          )
-        )}
-        <Text style={{ color: c.textTertiary }} className="text-[10px]">
-          {isDraft ? 'ACE is drafting...' : `${time} · ${isAI ? 'Handled by ACE' : 'You'}`}
+        <Text
+          style={{ color: bubbleTextColor }}
+          className="text-[15px] leading-[21px]"
+          selectable={false}
+        >
+          {body}
         </Text>
-        {!isCustomer && !isDraft && <StatusIcon status={status} color={c.textTertiary} />}
+      </Pressable>
+
+      {/* Timestamp & status row */}
+      <View
+        className={`flex-row items-center mt-0.5 mx-1 ${isCustomer ? 'justify-start' : 'justify-end'}`}
+        style={{ gap: 4 }}
+      >
+        {footerLabel ? (
+          <Text
+            style={{ color: isFailed ? c.danger : c.textTertiary }}
+            className={`text-[10px] ${isFailed ? 'font-medium' : ''}`}
+          >
+            {footerLabel}
+          </Text>
+        ) : null}
+        {!isCustomer && !isDraft && (
+          <StatusIcon status={status} color={c.textTertiary} dangerColor={c.danger} />
+        )}
       </View>
     </Animated.View>
   );

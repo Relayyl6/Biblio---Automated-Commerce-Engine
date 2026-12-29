@@ -1,6 +1,6 @@
 import { LogisticsProvider, OrderPayload, DispatchResult, TrackingUpdate } from '../types.js';
 import { getMerchantApiKey } from '@ace/shared/integrations/credentials.js';
-import crypto from 'node:crypto';
+import { verifyHmacSha256Signature } from '../verifyHmacSignature.js';
 
 export class FezAdapter implements LogisticsProvider {
   private explicitApiKey?: string;
@@ -85,19 +85,7 @@ export class FezAdapter implements LogisticsProvider {
 
   verifyWebhook(signature: string, payload: any): boolean {
     const secret = process.env.FEZ_WEBHOOK_SECRET || process.env.LOGISTICS_WEBHOOK_SECRET;
-    if (!secret) return true; // If no secret configured, allow in dev/sandbox
-    if (!signature) return false;
-
-    try {
-      const rawBody = typeof payload === 'string' ? payload : JSON.stringify(payload);
-      const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-      const a = Buffer.from(expected);
-      const b = Buffer.from(signature.replace(/^sha256=/i, ''));
-      if (a.length !== b.length) return false;
-      return crypto.timingSafeEqual(a, b);
-    } catch {
-      return false;
-    }
+    return verifyHmacSha256Signature(secret, signature, payload);
   }
 
   parseWebhook(payload: any): TrackingUpdate | null {

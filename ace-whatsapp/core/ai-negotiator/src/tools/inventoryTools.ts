@@ -4,6 +4,7 @@ import crypto from "crypto";
 import Groq from "groq-sdk";
 import { loadNegotiatorEnv } from "@ace/shared/env.js";
 import { InventoryManagementService } from "../services/inventoryManagementService.js";
+import { meterGroqChatCompletion } from "../../../../../shared/ai-sdk/metering.js";
 
 const env = loadNegotiatorEnv();
 const groq = new Groq({ apiKey: env.GROQ_API_KEY || process.env.GROQ_API_KEY || "" });
@@ -436,13 +437,21 @@ Extract structured JSON strictly with these fields:
 
     let extracted: any = {};
     try {
-      const completion = await groq.chat.completions.create({
-        model: GROQ_MODEL,
-        messages: [{ role: "system", content: systemPrompt }],
-        response_format: { type: "json_object" },
-        temperature: 0.1,
-      });
-      extracted = JSON.parse(completion.choices[0]?.message?.content || "{}");
+      const completion = await meterGroqChatCompletion(
+        { merchantId, feature: "tool_extract_and_enrich_product" },
+        () => groq.chat.completions.create({
+          model: GROQ_MODEL,
+          messages: [{ role: "system", content: systemPrompt }],
+          response_format: { type: "json_object" },
+          max_tokens: 2048,
+          temperature: 0.1,
+        }),
+      );
+      const rawContent = completion.choices[0]?.message?.content?.trim();
+      if (!rawContent) {
+        throw new Error("Empty JSON completion from Groq in extract_and_enrich_product");
+      }
+      extracted = JSON.parse(rawContent);
     } catch (err: any) {
       await logger.error("[extract_and_enrich_product] Groq inference error, attempting deterministic parsing as last resort", err);
       const kMatch = rawText.match(/(\d+(?:\.\d+)?)\s*k\b/i);
@@ -551,46 +560,55 @@ Extract structured JSON strictly with these fields:
       const fallbackRows = await sql<{
         sku: string;
         name: string;
-        title: string | null;
         price: number;
-        floor: number | null;
-        quantity: number | null;
+        stock: number;
         category: string | null;
         subcategory: string | null;
         image_url: string | null;
-        description: string | null;
+        description_text: string | null;
       }[]>`
-        SELECT sku, name, title, price, floor, quantity, category, subcategory, image_url, description
+        SELECT sku, name, price,
+               COALESCE(quantity, stock, 0)::int AS stock,
+               category, subcategory, image_url,
+               COALESCE(description->>'text', detailed_description, '') AS description_text
         FROM products
-        WHERE merchant_id = ${merchantId}::uuid
+        WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
           AND deleted_at IS NULL
-          AND (name ILIKE ${like} OR description ILIKE ${like} OR category ILIKE ${like})
+          AND COALESCE(available, active, true) = true
+          AND (
+            name ILIKE ${like}
+            OR sku ILIKE ${like}
+            OR COALESCE(description->>'text', description::text, detailed_description, '') ILIKE ${like}
+            OR COALESCE(category, '') ILIKE ${like}
+          )
         LIMIT ${limit}
       `;
       if (fallbackRows.length === 0) return `No products found matching "${query}".`;
       return `Found ${fallbackRows.length} matching products (keyword fallback):\n` + fallbackRows.map(r => 
-        `• ${r.title || r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.quantity ?? 0}] - ${r.category || 'General'}`
+        `• ${r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.stock ?? 0}] - ${r.category || 'General'}`
       ).join("\n");
     }
 
     const rows = await sql<{
       sku: string;
       name: string;
-      title: string | null;
       price: number;
-      floor: number | null;
-      quantity: number | null;
+      stock: number;
       category: string | null;
       subcategory: string | null;
       image_url: string | null;
-      description: string | null;
+      description_text: string | null;
       distance: number;
     }[]>`
-      SELECT sku, name, title, price, floor, quantity, category, subcategory, image_url, description,
+      SELECT sku, name, price,
+             COALESCE(quantity, stock, 0)::int AS stock,
+             category, subcategory, image_url,
+             COALESCE(description->>'text', detailed_description, '') AS description_text,
              (image_embedding <=> ${embeddingStr}::vector) as distance
       FROM products
-      WHERE merchant_id = ${merchantId}::uuid
+      WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
         AND deleted_at IS NULL
+        AND COALESCE(available, active, true) = true
         AND image_embedding IS NOT NULL
       ORDER BY distance ASC
       LIMIT ${limit}
@@ -601,31 +619,39 @@ Extract structured JSON strictly with these fields:
       const fallbackRows = await sql<{
         sku: string;
         name: string;
-        title: string | null;
         price: number;
-        floor: number | null;
-        quantity: number | null;
+        stock: number;
         category: string | null;
         subcategory: string | null;
         image_url: string | null;
-        description: string | null;
+        description_text: string | null;
       }[]>`
-        SELECT sku, name, title, price, floor, quantity, category, subcategory, image_url, description
+        SELECT sku, name, price,
+               COALESCE(quantity, stock, 0)::int AS stock,
+               category, subcategory, image_url,
+               COALESCE(description->>'text', detailed_description, '') AS description_text
         FROM products
-        WHERE merchant_id = ${merchantId}::uuid
+        WHERE (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)
           AND deleted_at IS NULL
-          AND (name ILIKE ${like} OR description ILIKE ${like} OR category ILIKE ${like})
+          AND COALESCE(available, active, true) = true
+          AND (
+            name ILIKE ${like}
+            OR sku ILIKE ${like}
+            OR COALESCE(description->>'text', description::text, detailed_description, '') ILIKE ${like}
+            OR COALESCE(category, '') ILIKE ${like}
+          )
         LIMIT ${limit}
       `;
       if (fallbackRows.length === 0) return `No products found matching "${query}".`;
       return `Found ${fallbackRows.length} matching products (fallback):\n` + fallbackRows.map(r => 
-        `• ${r.title || r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.quantity ?? 0}] - ${r.category || 'General'}`
+        `• ${r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.stock ?? 0}] - ${r.category || 'General'}`
       ).join("\n");
     }
 
     const matches = rows.map((r) => {
       const similarity = Math.max(0, Math.round((1 - r.distance) * 100));
-      return `• ${r.title || r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.quantity ?? 0}, Similarity: ${similarity}%]\n  Category: ${r.category || 'General'}${r.subcategory ? ` > ${r.subcategory}` : ''}\n  ${r.description ? `Description: ${r.description.slice(0, 100)}...` : ''}`;
+      const descSnippet = r.description_text ? `Description: ${r.description_text.slice(0, 100)}...` : '';
+      return `• ${r.name} (SKU: ${r.sku}) - ₦${Number(r.price).toLocaleString()} [Stock: ${r.stock ?? 0}, Similarity: ${similarity}%]\n  Category: ${r.category || 'General'}${r.subcategory ? ` > ${r.subcategory}` : ''}\n  ${descSnippet}`;
     });
 
     return `Found ${rows.length} semantically relevant products:\n\n${matches.join("\n\n")}`;
@@ -661,6 +687,7 @@ Extract structured JSON strictly with these fields:
       merchantId,
       name: args.name || 'New Item',
       price: Number(args.price || 0),
+      floor: args.floor !== undefined ? Number(args.floor) : args.floorPrice !== undefined ? Number(args.floorPrice) : undefined,
       stock: Number(args.stock || 0),
       category: args.category,
       description: args.description,
@@ -674,7 +701,10 @@ Extract structured JSON strictly with these fields:
       sku: args.sku,
       name: args.name,
       price: args.price !== undefined ? Number(args.price) : undefined,
-      stock: args.stock !== undefined ? Number(args.stock) : undefined
+      floor: args.floor !== undefined ? Number(args.floor) : args.floorPrice !== undefined ? Number(args.floorPrice) : undefined,
+      stock: args.stock !== undefined ? Number(args.stock) : undefined,
+      category: args.category,
+      description: args.description,
     });
     return `Inventory updated for ${res.name} (SKU: ${res.sku}). New price: ₦${Number(res.price).toLocaleString()}, Stock: ${res.stock} units.`;
   },
@@ -739,7 +769,7 @@ Extract structured JSON strictly with these fields:
   },
   archive_product: async (merchantId: string, args: any) => {
     try {
-      await sql`UPDATE products SET active = false WHERE (sku = ${args.sku}) AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)`;
+      await sql`UPDATE products SET active = false, available = false, updated_at = NOW() WHERE (sku = ${args.sku} OR id::text = ${args.sku}) AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)`;
       return `Product ${args.sku} archived.`;
     } catch (e) {
       return "Archive failed.";
@@ -747,7 +777,7 @@ Extract structured JSON strictly with these fields:
   },
   unarchive_product: async (merchantId: string, args: any) => {
     try {
-      await sql`UPDATE products SET active = true WHERE (sku = ${args.sku}) AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)`;
+      await sql`UPDATE products SET active = true, available = true, updated_at = NOW() WHERE (sku = ${args.sku} OR id::text = ${args.sku}) AND (merchant_id = ${merchantId}::uuid OR tenant_id = ${merchantId}::uuid)`;
       return `Product ${args.sku} restored to active catalog.`;
     } catch (e) {
       return "Unarchive failed.";

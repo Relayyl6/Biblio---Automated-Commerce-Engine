@@ -195,20 +195,28 @@ export const bookingHandlers: Record<string, (merchantId: string, args: any) => 
   },
 
   book_appointment: async (merchantId: string, args: any) => {
-    const parsedDate = new Date(args.time || Date.now());
+    const rawTime = args.time || args.appointment_time || args.appointmentTime || Date.now();
+    const parsedDate = new Date(rawTime);
     const dateStr = !isNaN(parsedDate.getTime()) ? parsedDate.toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
     const timeStr = !isNaN(parsedDate.getTime()) ? parsedDate.toISOString().slice(11, 16) : '10:00';
+    const serviceId = args.serviceId || args.service_id || args.serviceName || 'Service Booking';
+    const customerPhone = args.customerPhone || args.customer_phone || args.customerId || '+2348000000000';
     const res = await AppointmentBookingService.bookAppointment({
       merchantId,
-      customerId: args.customerId || 'guest',
-      customerName: args.customerName || 'Customer',
-      customerPhone: args.customerPhone || args.customerId || '+2348000000000',
-      serviceId: args.serviceId,
+      customerId: args.customerId || customerPhone || 'guest',
+      customerName: args.customerName || args.customer_name || 'Customer',
+      customerPhone,
+      serviceId,
       date: dateStr,
       startTime: timeStr,
       notes: args.notes
     });
-    return res.message;
+    return {
+      ok: true,
+      appointment: res.appointment,
+      paymentLink: res.paymentLink,
+      message: res.message,
+    };
   },
 
   check_calendar_availability: async (merchantId: string, args: any) => {

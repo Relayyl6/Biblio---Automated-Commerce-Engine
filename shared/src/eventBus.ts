@@ -1,17 +1,14 @@
-import { Queue } from "bullmq";
-import { redis } from "./clients.js";
+import { createQueue, type QueueLike } from "./pgQueue.js";
 import { logger } from "./logger.js";
 
 export class DomainEventBus {
-  private queue: Queue;
+  private queue: QueueLike;
 
   constructor() {
-    this.queue = new Queue("domain-events", {
-      connection: { ...redis.options, maxRetriesPerRequest: null },
-    });
+    this.queue = createQueue("domain-events");
     
     this.queue.on('error', (err) => {
-      logger.error("[DomainEventBus] Redis error:", err);
+      logger.error("[DomainEventBus] Queue error:", err);
     });
   }
 

@@ -118,7 +118,12 @@ export const analyticsHandlers: Record<string, (merchantId: string, args: any) =
       const rows = await sql`
         SELECT event_type, payload, created_at
         FROM outbox_events
-        WHERE payload::text ILIKE ${q}
+        WHERE (
+          payload->>'merchantId' = ${merchantId}
+          OR payload->>'merchant_id' = ${merchantId}
+          OR payload->>'tenantId' = ${merchantId}
+        )
+          AND payload::text ILIKE ${q}
         ORDER BY created_at DESC
         LIMIT 10
       `.catch(() => []);
@@ -156,22 +161,31 @@ ${items}`;
 
   get_competitor_pricing: async (merchantId: string, args: any) => {
     try {
+      const query = String(args.sku || '').trim();
+      if (!query) return 'Please provide a SKU or product name.';
       const rows = await sql`
         SELECT 
           AVG(price) as avg_price,
           MIN(price) as min_price,
           MAX(price) as max_price,
-          COUNT(id) as count
+          COUNT(id) as count,
+          COUNT(DISTINCT COALESCE(merchant_id, tenant_id)) as merchant_count
         FROM products
-        WHERE sku = ${args.sku} OR name ILIKE ${'%' + (args.sku || '') + '%'}
-      `.catch(() => [{ avg_price: 0, min_price: 0, max_price: 0, count: 0 }]);
+        WHERE (sku = ${query} OR name ILIKE ${'%' + query + '%'})
+          AND COALESCE(merchant_id, tenant_id) IS DISTINCT FROM ${merchantId}::uuid
+          AND deleted_at IS NULL
+      `.catch(() => [{ avg_price: 0, min_price: 0, max_price: 0, count: 0, merchant_count: 0 }]);
 
       const count = Number(rows[0]?.count || 0);
-      if (count === 0) return `No market benchmarks found for '${args.sku}'.`;
+      const merchantCount = Number(rows[0]?.merchant_count || 0);
+      // Enforce k-anonymity (at least 3 distinct peer merchants) so single-competitor prices aren't leaked
+      if (count === 0 || merchantCount < 3) {
+        return `Not enough anonymized peer market listings (need 3+ distinct merchants) to benchmark '${query}'.`;
+      }
       const avg = Math.round(Number(rows[0]?.avg_price || 0));
       const min = Math.round(Number(rows[0]?.min_price || 0));
       const max = Math.round(Number(rows[0]?.max_price || 0));
-      return `Market Intel for '${args.sku}':\n- Average Market Price: ₦${avg.toLocaleString()}\n- Market Range: ₦${min.toLocaleString()} — ₦${max.toLocaleString()} across ${count} listings.`;
+      return `Market Intel for '${query}':\n- Average Market Price: ₦${avg.toLocaleString()}\n- Market Range: ₦${min.toLocaleString()} — ₦${max.toLocaleString()} across ${count} listings (${merchantCount} merchants).`;
     } catch (e: any) {
       logger.error("[get_competitor_pricing error]", e);
       return "Market pricing data unavailable.";

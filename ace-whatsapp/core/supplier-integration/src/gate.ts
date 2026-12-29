@@ -1,13 +1,11 @@
 import { sql } from '@ace/shared/clients.js';
-import { Queue } from 'bullmq';
-import { redis } from '@ace/shared/clients.js';
+import { createQueue } from '@ace/shared/pgQueue.js';
+import { dataIntelligence } from '@ace/shared/data-intelligence/engine.js';
 import P from 'pino';
 
 const logger = P({ level: process.env.LOG_LEVEL || 'info' });
 
-export const outboundQueue = new Queue('outbound_messages', {
-  connection: { ...redis.options, maxRetriesPerRequest: null }
-});
+export const outboundQueue = createQueue('outbound_messages');
 
 export class ApprovalGate {
   
@@ -19,7 +17,7 @@ export class ApprovalGate {
       const drafts = await sql<any[]>`
         SELECT d.id, d.message_draft, d.status, s.phone, s.email, s.metadata
         FROM restock_drafts d
-        JOIN suppliers s ON d.supplier_id = s.id
+        JOIN suppliers s ON d.supplier_id = s.id AND s.tenant_id = ${merchantId}::uuid AND s.deleted_at IS NULL
         WHERE d.id = ${draftId} AND d.merchant_id = ${merchantId}::uuid
       `;
 
@@ -35,16 +33,27 @@ export class ApprovalGate {
         return false;
       }
 
-      // Mark as approved and sent
-      await sql`
-        UPDATE restock_drafts 
-        SET status = 'sent', updated_at = NOW() 
-        WHERE id = ${draftId}
-      `;
-
-      // Dispatch via preferred channel (WhatsApp phone or email)
-      const supplierPhone = draft.phone || draft.metadata?.contact_phone;
+      // Validate supplier contact info BEFORE atomically claiming the draft as sent
+      const supplierPhone = draft.phone || draft.metadata?.contact_phone || draft.metadata?.channelId;
       const supplierEmail = draft.email || draft.metadata?.contact_email;
+      if (!supplierPhone && !supplierEmail) {
+        logger.error({ draftId }, 'Supplier has no valid contact info');
+        return false;
+      }
+
+      // Atomic tenant-scoped claim prevents concurrent double-send
+      const claimed = await sql`
+        UPDATE restock_drafts
+        SET status = 'sent', updated_at = NOW()
+        WHERE id = ${draftId}
+          AND merchant_id = ${merchantId}::uuid
+          AND status IN ('pending_approval', 'pending', 'draft', 'snoozed')
+        RETURNING id
+      `;
+      if (claimed.length === 0) {
+        logger.warn({ draftId }, 'Restock draft already claimed or status changed');
+        return false;
+      }
 
       if (supplierPhone) {
         await outboundQueue.add('send_system_message', {
@@ -54,7 +63,7 @@ export class ApprovalGate {
           source: 'system'
         });
         logger.info({ draftId, channel: 'whatsapp', supplierPhone }, 'Restock message dispatched to outbound queue');
-      } else if (supplierEmail) {
+      } else {
         await outboundQueue.add('send_email', {
           to: supplierEmail,
           subject: 'Restock Request from Biblio',
@@ -63,10 +72,14 @@ export class ApprovalGate {
           draftId
         });
         logger.info({ draftId, email: supplierEmail }, 'Restock email queued for dispatch');
-      } else {
-        logger.error({ draftId }, 'Supplier has no valid contact info');
-        return false;
       }
+
+      void dataIntelligence.logAgentTrainingSignal({
+        service: 'supplier-integration',
+        merchantId,
+        signalType: 'supplier_event',
+        metadata: { draftId, action: 'approved_and_sent', channel: supplierPhone ? 'whatsapp' : 'email' },
+      });
 
       return true;
     } catch (err) {
@@ -89,6 +102,12 @@ export class ApprovalGate {
       
       if (result.length > 0) {
         logger.info({ draftId }, 'Restock draft rejected safely');
+        void dataIntelligence.logAgentTrainingSignal({
+          service: 'supplier-integration',
+          merchantId,
+          signalType: 'supplier_event',
+          metadata: { draftId, action: 'rejected' },
+        });
         return true;
       }
       return false;

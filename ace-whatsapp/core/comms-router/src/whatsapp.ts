@@ -31,7 +31,7 @@ import { logger } from "@ace/shared/logger.js";
 // 5) MEDIA MESSAGE SUPPORT. Real commerce conversations involve sending
 //    product photos, not just text.
 
-import { redis, sql } from "@ace/shared/clients";
+import { redis, sql, isRedisQuotaExceeded } from "@ace/shared/clients";
 import { loadCommsEnv } from "@ace/shared/env";
 import type { OutboundMessage } from "@ace/shared/types";
 
@@ -79,11 +79,27 @@ async function resolveAccessToken(merchantId: string): Promise<string> {
 
 // ─── 24h session window ─────────────────────────────────────────────────────
 
+function normalizeRecipientPhone(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.endsWith("@lid") || trimmed.endsWith("@g.us")) return trimmed;
+  let bare = trimmed.split("@")[0].replace(/\D/g, "");
+  if (bare.startsWith("0") && bare.length === 11) {
+    bare = `234${bare.slice(1)}`;
+  }
+  return bare;
+}
+
 async function isWithinSessionWindow(merchantId: string, customerPhone: string): Promise<boolean> {
+  if (!customerPhone || isRedisQuotaExceeded()) return false;
   const windowKey = `conv:${merchantId}:${customerPhone}:window`;
-  const expiresAtRaw = await redis.get(windowKey);
-  if (!expiresAtRaw) return false; // no record — treat as expired/never-opened, safest default
-  return Number(expiresAtRaw) > Date.now();
+  try {
+    const expiresAtRaw = await redis.get(windowKey);
+    if (!expiresAtRaw) return false; // no record — treat as expired/never-opened, safest default
+    return Number(expiresAtRaw) > Date.now();
+  } catch {
+    return false;
+  }
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────────
@@ -111,7 +127,8 @@ export async function sendWhatsAppMessage(
 
   const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${resolvedPhoneId}/messages`;
 
-  const withinWindow = await isWithinSessionWindow(merchantId, msg.toPhone ?? "");
+  const normalizedPhone = normalizeRecipientPhone(msg.toPhone ?? msg.toSenderId ?? "");
+  const withinWindow = await isWithinSessionWindow(merchantId, normalizedPhone);
 
   let body: unknown;
   if (!withinWindow) {
@@ -206,6 +223,7 @@ async function sendWithRetry(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
     });
   } catch (err: any) {
     if (attempt < MAX_RETRIES) {
@@ -213,8 +231,8 @@ async function sendWithRetry(
       await new Promise((r) => setTimeout(r, backoffMs));
       return sendWithRetry(url, body, accessToken, attempt + 1);
     }
-    logger.warn("[whatsapp] Failed to reach Meta Graph API:", err.message);
-    return; // Don't crash the caller, just log
+    logger.warn("[whatsapp] Failed to reach Meta Graph API after retries:", err.message);
+    throw err;
   }
 
   if (res.ok) return;

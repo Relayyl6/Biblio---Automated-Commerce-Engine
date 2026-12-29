@@ -17,11 +17,163 @@
 
 import { jidNormalizedUser, BufferJSON, type WASocket } from "@whiskeysockets/baileys";
 import P from "pino";
-import { redis } from "@ace/shared/clients.js";
-import { getSession } from "./sessionManager.js";
+import { redis, isRedisQuotaExceeded } from "@ace/shared/clients.js";
+import { getSession, recordOutboundActivity } from "./sessionManager.js";
 import type { OutboundMessage } from "@ace/shared/types";
 
 const logger = P({ level: "info" });
+
+// ─── AI Self-Echo Tracking (bounded TTL Map + Redis) ────────────────────────
+// Records every message ID sent by Biblo (replies, status posts, welcome DMs,
+// inventory confirmations) so Baileys' `fromMe` echo never pauses AI for 24h.
+const AI_SENT_TTL_MS = 60 * 60 * 1000; // 1 hour
+const AI_SENT_MAX_ENTRIES = 2_000;
+const aiSentMessageIds = new Map<string, number>();
+
+function pruneBoundedMap<V>(
+  map: Map<string, { value: V; expiresAt: number }>,
+  maxEntries: number
+): void {
+  const now = Date.now();
+  for (const [key, entry] of map) {
+    if (entry.expiresAt <= now) map.delete(key);
+  }
+  while (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+export function markAiSentMessage(id?: string | null): void {
+  if (!id) return;
+  const now = Date.now();
+  if (aiSentMessageIds.size >= AI_SENT_MAX_ENTRIES) {
+    for (const [k, exp] of aiSentMessageIds) {
+      if (exp <= now) aiSentMessageIds.delete(k);
+    }
+    while (aiSentMessageIds.size >= AI_SENT_MAX_ENTRIES) {
+      const oldest = aiSentMessageIds.keys().next().value;
+      if (oldest === undefined) break;
+      aiSentMessageIds.delete(oldest);
+    }
+  }
+  aiSentMessageIds.set(id, now + AI_SENT_TTL_MS);
+
+  if (!isRedisQuotaExceeded()) {
+    redis
+      .setex(`ai_sent:${id}`, 3600, "1")
+      .catch(err => logger.warn({ err, msgId: id }, "[OutboundAdapter] Failed to record ai_sent key in Redis"));
+  }
+}
+
+export async function isAiSentMessage(id?: string | null): Promise<boolean> {
+  if (!id) return false;
+  const exp = aiSentMessageIds.get(id);
+  if (exp !== undefined) {
+    if (exp > Date.now()) return true;
+    aiSentMessageIds.delete(id);
+  }
+  if (!isRedisQuotaExceeded()) {
+    try {
+      const hit = await redis.get(`ai_sent:${id}`);
+      if (hit) {
+        aiSentMessageIds.set(id, Date.now() + AI_SENT_TTL_MS);
+        return true;
+      }
+    } catch (err) {
+      logger.warn({ err, msgId: id }, "[OutboundAdapter] Failed to check ai_sent key in Redis");
+    }
+  }
+  return false;
+}
+
+// ─── Bounded In-Memory LRU Message Cache + Redis (for getMessage retries) ────
+const MSG_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const MSG_CACHE_MAX_ENTRIES = 500;
+const localMsgCache = new Map<string, { value: string; expiresAt: number }>();
+
+export function cacheMessageForRetry(id?: string | null, message?: unknown): void {
+  if (!id || !message) return;
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(message, BufferJSON.replacer);
+  } catch (err) {
+    logger.warn({ err, msgId: id }, "[OutboundAdapter] Failed to serialize message for retry cache");
+    return;
+  }
+
+  pruneBoundedMap(localMsgCache, MSG_CACHE_MAX_ENTRIES);
+  if (localMsgCache.has(id)) localMsgCache.delete(id);
+  localMsgCache.set(id, { value: serialized, expiresAt: Date.now() + MSG_CACHE_TTL_MS });
+
+  if (!isRedisQuotaExceeded()) {
+    redis
+      .setex(`msg_cache:${id}`, 3600, serialized)
+      .catch(err => logger.warn({ err, msgId: id }, "[OutboundAdapter] Failed to cache message in Redis"));
+  }
+}
+
+export async function getCachedMessage(id?: string | null): Promise<any | undefined> {
+  if (!id) return undefined;
+
+  // 1. Fast local LRU hit (works even during Redis blips/quota backoff)
+  const local = localMsgCache.get(id);
+  if (local) {
+    if (local.expiresAt > Date.now()) {
+      // Refresh LRU position
+      localMsgCache.delete(id);
+      localMsgCache.set(id, local);
+      try {
+        return JSON.parse(local.value, BufferJSON.reviver);
+      } catch {
+        localMsgCache.delete(id);
+      }
+    } else {
+      localMsgCache.delete(id);
+    }
+  }
+
+  // 2. Fallback to Redis
+  if (isRedisQuotaExceeded()) return undefined;
+  try {
+    const raw = await redis.get(`msg_cache:${id}`);
+    if (!raw) return undefined;
+    pruneBoundedMap(localMsgCache, MSG_CACHE_MAX_ENTRIES);
+    localMsgCache.set(id, { value: raw, expiresAt: Date.now() + MSG_CACHE_TTL_MS });
+    return JSON.parse(raw, BufferJSON.reviver);
+  } catch (err) {
+    logger.warn({ err, msgId: id }, "[OutboundAdapter] Redis getMessage lookup failed");
+    return undefined;
+  }
+}
+
+function isTransientSendError(err: unknown): boolean {
+  const e = err as { message?: string; code?: string; output?: { statusCode?: number }; statusCode?: number } | undefined;
+  const code = e?.output?.statusCode ?? e?.statusCode;
+  if (code === 408 || code === 428 || code === 503 || code === 504) return true;
+  const msg = String(e?.message || "").toLowerCase();
+  const netCode = String(e?.code || "").toUpperCase();
+  if (["ECONNRESET", "ETIMEDOUT", "EPIPE", "ENOTFOUND", "EAI_AGAIN"].includes(netCode)) return true;
+  return (
+    msg.includes("timed out") ||
+    msg.includes("timeout") ||
+    msg.includes("connection closed") ||
+    msg.includes("connection reset") ||
+    msg.includes("socket hang up") ||
+    msg.includes("stream errored") ||
+    msg.includes("not open")
+  );
+}
+
+function isSocketLive(sock: WASocket | undefined): sock is WASocket {
+  if (!sock) return false;
+  if (!sock.user?.id) return false;
+  const readyState = (sock as any)?.ws?.readyState;
+  // ws readyState: 0 CONNECTING, 1 OPEN, 2 CLOSING, 3 CLOSED
+  if (typeof readyState === "number" && readyState !== 1) return false;
+  return true;
+}
 
 // ─── Anti-Spam Rate Limiter & Pacer ──────────────────────────────────────────
 interface RateLimitState {
@@ -83,22 +235,23 @@ async function paceOutboundSend(merchantId: string, recipientJid: string, textLe
  * be used to send messages.
  */
 export function canSendViaBaileys(merchantId: string): boolean {
-  return getSession(merchantId) !== undefined;
+  return isSocketLive(getSession(merchantId));
 }
 
 /**
  * Send an outbound message to a customer via the vendor's Baileys session.
- * Supports text, images, documents, audio, and interactive buttons with rate limiting
- * and retry caching.
+ * Supports text, images, documents, audio, and interactive buttons with rate limiting,
+ * self-echo tracking, retry caching (in-memory LRU + Redis), and one short retry
+ * on transient socket send errors.
  */
 export async function sendViaBaileys(
   msg: OutboundMessage,
   merchantId: string
 ): Promise<void> {
-  const sock = getSession(merchantId);
-  if (!sock) {
+  const initialSock = getSession(merchantId);
+  if (!isSocketLive(initialSock)) {
     throw new Error(
-      `No active Baileys session for merchant ${merchantId} — cannot send`
+      `No live Baileys session for merchant ${merchantId} — cannot send`
     );
   }
 
@@ -110,70 +263,103 @@ export async function sendViaBaileys(
   const recipientJid = toJid(toPhone);
   const textContent = (msg.text ?? "").trim();
 
-  // Pace send & simulate presence to avoid spam flags
-  await paceOutboundSend(merchantId, recipientJid, textContent.length, sock);
+  // Pre-build payload once so a transient retry never re-downloads external media
+  let sendPayload: any;
+  if (msg.mediaUrl) {
+    const { validateAndFetchExternalMedia } = await import("@ace/shared/security/safeUrl.js");
+    const mediaBuffer = await validateAndFetchExternalMedia(msg.mediaUrl);
+    const lowerUrl = msg.mediaUrl.toLowerCase();
 
-  try {
-    let sentMsg: any = null;
-
-    if (msg.mediaUrl) {
-      const lowerUrl = msg.mediaUrl.toLowerCase();
-
-      if (lowerUrl.endsWith(".pdf") || lowerUrl.endsWith(".docx") || lowerUrl.endsWith(".doc")) {
-        // Document message
-        const fileName = lowerUrl.split("/").pop()?.split("?")[0] || "document.pdf";
-        const mimeType = lowerUrl.endsWith(".pdf") ? "application/pdf" : "application/octet-stream";
-        sentMsg = await sock.sendMessage(recipientJid, {
-          document: { url: msg.mediaUrl },
-          fileName,
-          mimetype: mimeType,
-          caption: textContent || undefined,
-        });
-      } else if (lowerUrl.endsWith(".ogg") || lowerUrl.endsWith(".opus") || lowerUrl.endsWith(".mp3") || lowerUrl.endsWith(".m4a")) {
-        // Audio message
-        sentMsg = await sock.sendMessage(recipientJid, {
-          audio: { url: msg.mediaUrl },
-          mimetype: lowerUrl.endsWith(".mp3") ? "audio/mpeg" : "audio/ogg; codecs=opus",
-          ptt: false,
-        });
-      } else {
-        // Image message with optional caption
-        sentMsg = await sock.sendMessage(recipientJid, {
-          image: { url: msg.mediaUrl },
-          caption: textContent || undefined,
-        });
-      }
-    } else if (msg.buttons && msg.buttons.length > 0) {
-      // Format buttons clearly
-      const buttonList = msg.buttons
-        .slice(0, 3)
-        .map((b: { label: string }, i: number) => `[${i + 1}] ${b.label}`)
-        .join("\n");
-      const fullText = textContent ? `${textContent}\n\n${buttonList}` : buttonList;
-      sentMsg = await sock.sendMessage(recipientJid, { text: fullText });
+    if (lowerUrl.endsWith(".pdf") || lowerUrl.endsWith(".docx") || lowerUrl.endsWith(".doc")) {
+      const fileName = lowerUrl.split("/").pop()?.split("?")[0] || "document.pdf";
+      const mimeType = lowerUrl.endsWith(".pdf") ? "application/pdf" : "application/octet-stream";
+      sendPayload = {
+        document: mediaBuffer,
+        fileName,
+        mimetype: mimeType,
+        caption: textContent || undefined,
+      };
+    } else if (lowerUrl.endsWith(".ogg") || lowerUrl.endsWith(".opus") || lowerUrl.endsWith(".mp3") || lowerUrl.endsWith(".m4a")) {
+      sendPayload = {
+        audio: mediaBuffer,
+        mimetype: lowerUrl.endsWith(".mp3") ? "audio/mpeg" : "audio/ogg; codecs=opus",
+        ptt: false,
+      };
     } else {
-      // Plain text message
-      sentMsg = await sock.sendMessage(recipientJid, { text: textContent });
+      sendPayload = {
+        image: mediaBuffer,
+        caption: textContent || undefined,
+      };
     }
-
-    // Clear typing presence after sending
-    sock.sendPresenceUpdate("paused", recipientJid).catch(() => {});
-
-    // Cache sent message in Redis for Baileys getMessage() retry handling
-    if (sentMsg?.key?.id && sentMsg?.message) {
-      await redis
-        .setex(`msg_cache:${sentMsg.key.id}`, 3600, JSON.stringify(sentMsg.message, BufferJSON.replacer))
-        .catch(err => logger.warn({ err }, "[OutboundAdapter] Failed to cache sent message in Redis"));
-    }
-
-    logger.debug(
-      { merchantId, to: toPhone, msgId: sentMsg?.key?.id, hasMedia: !!msg.mediaUrl },
-      "Message sent via Baileys and cached for retry resilience"
-    );
-  } catch (err) {
-    logger.error({ err, merchantId, to: toPhone }, "Baileys send failed");
-    throw err;
+  } else if (msg.buttons && msg.buttons.length > 0) {
+    // Format buttons clearly
+    const buttonList = msg.buttons
+      .slice(0, 3)
+      .map((b: { label: string }, i: number) => `[${i + 1}] ${b.label}`)
+      .join("\n");
+    const fullText = textContent ? `${textContent}\n\n${buttonList}` : buttonList;
+    sendPayload = { text: fullText };
+  } else {
+    sendPayload = { text: textContent };
   }
+
+  // Pace send & simulate presence to avoid spam flags
+  await paceOutboundSend(merchantId, recipientJid, textContent.length, initialSock);
+
+  const MAX_ATTEMPTS = 2;
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const sock = attempt === 1 ? initialSock : getSession(merchantId);
+    if (!isSocketLive(sock)) {
+      lastErr = new Error(`No live Baileys session for merchant ${merchantId} on send attempt ${attempt}`);
+      if (attempt < MAX_ATTEMPTS) {
+        logger.warn({ merchantId, to: toPhone, attempt }, "[OutboundAdapter] Socket not live — waiting 1.5s for retry");
+        await new Promise(r => setTimeout(r, 1500));
+        continue;
+      }
+      break;
+    }
+
+    try {
+      const sentMsg: any = await sock.sendMessage(recipientJid, sendPayload);
+
+      // Immediately mark as AI-sent synchronously in memory BEFORE any awaits
+      // so Baileys' `fromMe` echo can NEVER trigger manual-reply 24h pause.
+      if (sentMsg?.key?.id) {
+        markAiSentMessage(sentMsg.key.id);
+      }
+
+      // Cache sent message in local LRU + Redis for Baileys getMessage() retry handling
+      if (sentMsg?.key?.id && sentMsg?.message) {
+        cacheMessageForRetry(sentMsg.key.id, sentMsg.message);
+      }
+
+      recordOutboundActivity(merchantId);
+
+      // Clear typing presence after sending
+      sock.sendPresenceUpdate("paused", recipientJid).catch(() => {});
+
+      logger.debug(
+        { merchantId, to: toPhone, msgId: sentMsg?.key?.id, hasMedia: !!msg.mediaUrl, attempt },
+        "Message sent via Baileys and cached for retry resilience"
+      );
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < MAX_ATTEMPTS && isTransientSendError(err)) {
+        logger.warn(
+          { err, merchantId, to: toPhone, attempt },
+          "[OutboundAdapter] Transient Baileys send failure — retrying once in 1.5s"
+        );
+        await new Promise(r => setTimeout(r, 1500));
+        continue;
+      }
+      break;
+    }
+  }
+
+  logger.error({ err: lastErr, merchantId, to: toPhone }, "Baileys send failed");
+  throw lastErr;
 }
 
 /**
@@ -215,10 +401,11 @@ export async function markMessageAsRead(
 // ─── JID helper ───────────────────────────────────────────────────────────────
 
 function toJid(phone: string): string {
-  if (phone.endsWith("@lid") || phone.endsWith("@g.us")) {
-    return phone;
+  const trimmed = phone.trim();
+  const normalized = trimmed.includes("@") ? jidNormalizedUser(trimmed) : trimmed;
+  if (normalized.endsWith("@lid") || normalized.endsWith("@g.us")) {
+    return normalized;
   }
-  const normalized = phone.includes("@") ? jidNormalizedUser(phone) : phone;
   let bare = normalized.split("@")[0].replace(/\D/g, "");
   if (bare.startsWith("0") && bare.length === 11) {
     bare = `234${bare.slice(1)}`;

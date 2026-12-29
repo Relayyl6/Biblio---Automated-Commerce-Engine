@@ -1,14 +1,15 @@
 import React, { useEffect } from 'react';
 import { View } from 'react-native';
 import { useColorScheme } from 'nativewind';
-import Animated, { FadeIn, FadeOut, useSharedValue, useAnimatedStyle, withRepeat, withSequence, withTiming, withDelay } from 'react-native-reanimated';
+import Animated, { FadeIn, FadeOut, useSharedValue, useAnimatedStyle, withRepeat, withSequence, withTiming, withDelay, cancelAnimation } from 'react-native-reanimated';
 import { colors } from '../../theme';
 
 function Dot({ delay, color }: { delay: number; color: string }) {
   const opacity = useSharedValue(0.3);
   useEffect(() => {
     opacity.value = withDelay(delay, withRepeat(withSequence(withTiming(1, { duration: 350 }), withTiming(0.3, { duration: 350 })), -1, true));
-  }, []);
+    return () => cancelAnimation(opacity);
+  }, [delay, opacity]);
   const style = useAnimatedStyle(() => ({ opacity: opacity.value }));
   return <Animated.View style={[style, { width: 6, height: 6, borderRadius: 3, backgroundColor: color, marginHorizontal: 2 }]} />;
 }

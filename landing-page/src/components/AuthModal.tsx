@@ -63,28 +63,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setErrorMsg(null);
 
     try {
-      // Connect to merchant-api if available
-      const res = await fetch('http://localhost:3004/auth/merchant/login', {
+      const apiBase = (import.meta as any).env?.VITE_API_URL || 'http://localhost:3004';
+      const res = await fetch(`${apiBase}/auth/merchant/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone }),
-      }).catch(() => null);
+      });
 
-      if (res && res.ok) {
-        const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
         setActiveChannel('sms');
         setStep('verify');
-        setSuccessMsg(data.message || 'SMS confirmation code dispatched.');
+        setSuccessMsg(data.message || 'Verification code sent.');
       } else {
-        // Graceful local simulation if server not reachable from browser client
-        setActiveChannel('sms');
-        setStep('verify');
-        setSuccessMsg(`SMS confirmation code sent to ${phone}`);
+        setErrorMsg(data.error || 'Could not send verification code. Please try again.');
       }
     } catch {
-      setActiveChannel('sms');
-      setStep('verify');
-      setSuccessMsg(`SMS confirmation code sent to ${phone}`);
+      setErrorMsg('Unable to reach Biblo authentication service. Please check your connection and retry.');
     } finally {
       setIsLoading(false);
     }
@@ -102,26 +97,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setErrorMsg(null);
 
     try {
-      const res = await fetch('http://localhost:3004/auth/merchant/login', {
+      const apiBase = (import.meta as any).env?.VITE_API_URL || 'http://localhost:3004';
+      const res = await fetch(`${apiBase}/auth/merchant/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: email.trim().toLowerCase(), channel: 'email' }),
-      }).catch(() => null);
+      });
 
-      if (res && res.ok) {
-        const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
         setActiveChannel('email');
         setStep('verify');
-        setSuccessMsg(data.message || `Confirmation code routed to ${email} via Nodemailer`);
+        setSuccessMsg(data.message || `Verification code sent to ${email}`);
       } else {
-        setActiveChannel('email');
-        setStep('verify');
-        setSuccessMsg(`Confirmation code routed to ${email} via Nodemailer`);
+        setErrorMsg(data.error || 'Could not send email verification code.');
       }
     } catch {
-      setActiveChannel('email');
-      setStep('verify');
-      setSuccessMsg(`Confirmation code routed to ${email} via Nodemailer`);
+      setErrorMsg('Unable to reach Biblo authentication service. Please retry.');
     } finally {
       setIsLoading(false);
     }
@@ -139,26 +131,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setErrorMsg(null);
 
     try {
-      const res = await fetch('http://localhost:3004/auth/merchant/email-otp', {
+      const apiBase = (import.meta as any).env?.VITE_API_URL || 'http://localhost:3004';
+      const res = await fetch(`${apiBase}/auth/merchant/email-otp`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone, email }),
-      }).catch(() => null);
+      });
 
-      if (res && res.ok) {
-        const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
         setActiveChannel('email');
         setShowEmailFallback(false);
-        setSuccessMsg(data.message || `Confirmation code routed to ${email}`);
+        setSuccessMsg(data.message || `Confirmation code sent to ${email}`);
       } else {
-        setActiveChannel('email');
-        setShowEmailFallback(false);
-        setSuccessMsg(`Confirmation code sent to ${email}`);
+        setErrorMsg(data.error || 'Could not send fallback email code.');
       }
     } catch {
-      setActiveChannel('email');
-      setShowEmailFallback(false);
-      setSuccessMsg(`Confirmation code sent to ${email}`);
+      setErrorMsg('Unable to reach Biblo authentication service. Please retry.');
     } finally {
       setIsLoading(false);
     }
@@ -182,29 +171,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (activeChannel === 'sms' || phone) verifyPayload.phone = phone;
       if (activeChannel === 'email' || email) verifyPayload.email = email;
 
-      const res = await fetch('http://localhost:3004/auth/merchant/verify', {
+      const apiBase = (import.meta as any).env?.VITE_API_URL || 'http://localhost:3004';
+      const res = await fetch(`${apiBase}/auth/merchant/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(verifyPayload),
-      }).catch(() => null);
+      });
 
-      if (res && res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok !== false) {
         setSuccessMsg('Verification successful! Redirecting to merchant dashboard...');
         setTimeout(() => {
           onClose();
         }, 1500);
       } else {
-        // If testing standalone without backend running locally on browser port
-        setSuccessMsg('Code verified! Welcome to Biblio Autopilot.');
-        setTimeout(() => {
-          onClose();
-        }, 1500);
+        setErrorMsg(data.error || 'Invalid or expired verification code.');
       }
     } catch {
-      setSuccessMsg('Code verified! Welcome to Biblio Autopilot.');
-      setTimeout(() => {
-        onClose();
-      }, 1500);
+      setErrorMsg('Unable to verify code right now. Please check your connection and try again.');
     } finally {
       setIsLoading(false);
     }
